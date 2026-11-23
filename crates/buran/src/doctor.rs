@@ -47,14 +47,18 @@ pub struct DoctorReport {
 }
 
 /// ACT's `.mcp.json` snippet: a config suggestion printed as text, not a
-/// code branch. The brief pins the launch line against ACT docs before the
-/// command string is advertised anywhere outside doctor output; until that
-/// confirmation the snippet carries the documented-shape placeholder.
+/// code branch. The launch line is the one verified live: `act` from PATH
+/// (npm/crates.io install), a bare OCI ref so the moving tag resolves to
+/// what the local store has, and `--allow fs=**` granting the filesystem
+/// component its full declared ceiling — a person narrows it (e.g.
+/// `fs=<project dir>/**`) after the doctor's first run worked. The bare
+/// component name `act filesystem` and `npx -y act` are wrong: `act` is a
+/// binary, not an npm package, and it takes a component reference.
 const ACT_SNIPPET: &str = r#"{
   "mcpServers": {
-    "act-fs": {
-      "command": "npx",
-      "args": ["-y", "act", "filesystem", "<project dir>"]
+    "act-filesystem": {
+      "command": "act",
+      "args": ["run", "--mcp", "oci://actpkg.dev/library/filesystem", "--allow", "fs=**"]
     }
   }
 }"#;
