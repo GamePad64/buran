@@ -243,30 +243,26 @@ fn build_agent(
                 // Persistence degrades to pre-v1.5 behavior on failure: the
                 // session runs in memory, the failure is logged (Review
                 // Focus #1) — never fatal for the session itself.
-                let created_file =
-                    match state_new_session
-                        .store
-                        .create(crate::session::TranscriptMeta {
-                            model: provider_new_session.model.clone(),
-                            provider: provider_new_session.name.clone(),
-                            started_at: crate::store::rfc3339_now(),
-                            ended_at: None,
-                            cwd: req.cwd.clone(),
-                            forked_from: None,
-                            // A child spawned via `buran subagents` runs
-                            // with --subagent-of <parent>; normal
-                            // sessions have None.
-                            subagent_of: state_new_session.config.subagent_parent.clone(),
-                        }) {
-                        Ok(f) => Some(f),
-                        Err(e) => {
-                            tracing::error!(
-                                %e,
-                                "cannot create session transcript — continuing without persistence"
-                            );
-                            None
-                        }
-                    };
+                let created_file = match state_new_session.store.create(crate::store::SessionHead {
+                    model: provider_new_session.model.clone(),
+                    provider: provider_new_session.name.clone(),
+                    started_at: crate::store::rfc3339_now(),
+                    cwd: req.cwd.clone(),
+                    forked_from: None,
+                    // A child spawned via `buran subagents` runs
+                    // with --subagent-of <parent>; normal
+                    // sessions have None.
+                    subagent_of: state_new_session.config.subagent_parent.clone(),
+                }) {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        tracing::error!(
+                            %e,
+                            "cannot create session transcript — continuing without persistence"
+                        );
+                        None
+                    }
+                };
                 // The ACP session id IS the transcript filename stem (the
                 // store's uuidv7), so `loadSession` finds the transcript
                 // under the id the client already knows. Degraded sessions
@@ -321,13 +317,10 @@ fn build_agent(
                         .store
                         .open(&req.session_id.0)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    let head = records
-                        .first()
-                        .and_then(|r| match r {
-                            crate::session::TranscriptRecord::Metadata(m) => Some(m.clone()),
-                            _ => None,
-                        })
-                        .ok_or_else(|| anyhow::anyhow!("transcript has no metadata head"))?;
+                    let head = state_load
+                        .store
+                        .head(&req.session_id.0)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                     if head.cwd != req.cwd {
                         anyhow::bail!(
                             "cwd mismatch: session was created in {}, request is {} \
@@ -336,26 +329,8 @@ fn build_agent(
                             req.cwd.display()
                         );
                     }
-                    let mut history = Vec::new();
-                    let mut compaction_points = Vec::new();
-                    let mut compaction_summaries = Vec::new();
-                    for record in &records {
-                        match record {
-                            crate::session::TranscriptRecord::Message(m) => history.push(m.clone()),
-                            crate::session::TranscriptRecord::CompactionPoint {
-                                at_message,
-                                summary,
-                            } => {
-                                compaction_points.push(*at_message);
-                                compaction_summaries.push(summary.clone());
-                            }
-                            crate::session::TranscriptRecord::Metadata(_) => {}
-                            // Usage is bookkeeping, not conversation: it
-                            // must not affect the rebuilt SessionState
-                            // (Review Focus #3).
-                            crate::session::TranscriptRecord::Usage { .. } => {}
-                        }
-                    }
+                    let (history, compaction_points, compaction_summaries) =
+                        crate::atif::fold::fold_history(&records);
                     Ok(SessionHandle {
                         system_prompt: build_system_prompt(
                             &req.cwd,
@@ -562,6 +537,7 @@ fn build_agent(
 /// `turn_in_flight` (the session is taken out for the duration).
 async fn compact_session_once(
     session: &mut SessionState,
+    session_id: &str,
     writer: Option<&crate::store::WriterHandle>,
     summarizer: &crate::compact::summarizer::BuiltinSummarizer,
     keep_tokens: usize,
@@ -579,10 +555,9 @@ async fn compact_session_once(
     // compaction before the in-memory boundary moves.
     if let Some(writer) = writer {
         writer
-            .append_acked(&crate::session::TranscriptRecord::CompactionPoint {
-                at_message: cut,
-                summary: Some(summary.clone()),
-            })
+            .append_acked(&crate::atif::emit::compaction_event(
+                session_id, "manual", &summary, None, None,
+            ))
             .await
             .map_err(|e| anyhow::anyhow!("store append failed: {e}"))?;
     }
@@ -640,6 +615,7 @@ async fn run_compact_command(
         let keep = window_estimate(&session) / 2;
         let (cut, summary) = compact_session_once(
             &mut session,
+            session_id.0.as_ref(),
             writer.as_ref(),
             &summarizer,
             keep,
@@ -770,7 +746,7 @@ async fn run_prompt_turn(
             if let Some(writer) = &handle.store_file {
                 for msg in handle.session.history[starting_history_len..].iter() {
                     if let Err(e) =
-                        writer.append(&crate::session::TranscriptRecord::Message(msg.clone()))
+                        writer.append(&crate::atif::emit::message_event(&req.session_id.0, msg))
                     {
                         tracing::error!(
                             %e,
@@ -784,11 +760,8 @@ async fn run_prompt_turn(
             // Degrades like the message appends above.
             if let (Some(writer), Ok((_, Some(summary)))) = (&handle.store_file, result.as_ref())
                 && let Some(usage) = &summary.usage
-                && let Err(e) = writer.append(&crate::session::TranscriptRecord::Usage {
-                    prompt_tokens: usage.prompt_tokens,
-                    completion_tokens: usage.completion_tokens,
-                    total_tokens: usage.total_tokens,
-                })
+                && let Err(e) =
+                    writer.append(&crate::atif::emit::usage_event(&req.session_id.0, usage))
             {
                 tracing::error!(%e, "usage append failed — continuing without persistence");
             }
@@ -932,8 +905,15 @@ async fn run_auto_compact_keep(
     };
     let outcome = async {
         let keep = window_estimate(&session) / keep_divisor;
-        let (messages, _summary) =
-            compact_session_once(&mut session, writer.as_ref(), &summarizer, keep, None).await?;
+        let (messages, _summary) = compact_session_once(
+            &mut session,
+            session_id.0.as_ref(),
+            writer.as_ref(),
+            &summarizer,
+            keep,
+            None,
+        )
+        .await?;
         Ok::<usize, anyhow::Error>(messages)
     }
     .await;

@@ -6,20 +6,23 @@
 //! line ends the scan and yields whatever was found before it; listing
 //! itself never fails over body damage.
 
+use buran::atif::AtifRecord;
 use buran::llm::types::ChatMessage;
-use buran::session::{TranscriptMeta, TranscriptRecord};
-use buran::store::Store;
+use buran::store::{SessionHead, Store};
 
-fn meta(cwd: &str) -> TranscriptMeta {
-    TranscriptMeta {
+fn meta(cwd: &str) -> SessionHead {
+    SessionHead {
         model: "m".into(),
         provider: "p".into(),
         started_at: "2026-11-12T00:00:00Z".into(),
-        ended_at: None,
         cwd: cwd.into(),
         forked_from: None,
         subagent_of: None,
     }
+}
+
+fn msg_event(session: &str, m: &ChatMessage) -> AtifRecord {
+    buran::atif::emit::message_event(session, m)
 }
 
 #[test]
@@ -28,13 +31,14 @@ fn list_carries_first_user_message_as_title() {
     let store = Store::new(dir.path());
     let mut s = store.create(meta("/w")).unwrap();
     // An assistant greeting is not a title; the first USER line is.
-    s.append(&TranscriptRecord::Message(ChatMessage::assistant("hello!")))
+    s.append(&msg_event(s.id(), &ChatMessage::assistant("hello!")))
         .unwrap();
-    s.append(&TranscriptRecord::Message(ChatMessage::user(
-        "  fix the\n\tlogin bug  ",
-    )))
+    s.append(&msg_event(
+        s.id(),
+        &ChatMessage::user("  fix the\n\tlogin bug  "),
+    ))
     .unwrap();
-    s.append(&TranscriptRecord::Message(ChatMessage::user("later ask")))
+    s.append(&msg_event(s.id(), &ChatMessage::user("later ask")))
         .unwrap();
 
     let infos = store.list().unwrap();
@@ -60,14 +64,17 @@ fn title_skips_user_message_without_content_and_keeps_scanning() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path());
     let mut s = store.create(meta("/w")).unwrap();
-    s.append(&TranscriptRecord::Message(ChatMessage {
-        role: buran::llm::types::Role::User,
-        content: None,
-        tool_calls: Vec::new(),
-        tool_call_id: None,
-    }))
+    s.append(&msg_event(
+        s.id(),
+        &ChatMessage {
+            role: buran::llm::types::Role::User,
+            content: None,
+            tool_calls: Vec::new(),
+            tool_call_id: None,
+        },
+    ))
     .unwrap();
-    s.append(&TranscriptRecord::Message(ChatMessage::user("real ask")))
+    s.append(&msg_event(s.id(), &ChatMessage::user("real ask")))
         .unwrap();
     let infos = store.list().unwrap();
     assert_eq!(infos[0].title.as_deref(), Some("real ask"));
@@ -95,9 +102,9 @@ fn title_scan_stops_at_corrupt_body_without_failing_the_listing() {
     let root = dir.path();
     let store = Store::new(root);
     let mut s = store.create(meta("/w")).unwrap();
-    s.append(&TranscriptRecord::Message(ChatMessage::user("usable ask")))
+    s.append(&msg_event(s.id(), &ChatMessage::user("usable ask")))
         .unwrap();
-    let path = root.join(format!("{}.jsonl", s.id()));
+    let path = root.join(format!("{}.atif-e.jsonl", s.id()));
     let mut text = std::fs::read_to_string(&path).unwrap();
     text.push_str("{\"type\":\"message\",\"role\":\"user\",BROKEN\n");
     std::fs::write(&path, text).unwrap();
@@ -112,7 +119,7 @@ fn title_falls_back_to_nothing_when_only_corrupt_body() {
     let root = dir.path();
     let store = Store::new(root);
     let s = store.create(meta("/w")).unwrap();
-    let path = root.join(format!("{}.jsonl", s.id()));
+    let path = root.join(format!("{}.atif-e.jsonl", s.id()));
     let mut text = std::fs::read_to_string(&path).unwrap();
     text.push_str("not json at all\n");
     std::fs::write(&path, text).unwrap();

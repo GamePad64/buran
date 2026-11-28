@@ -1,7 +1,9 @@
-//! Session store: one append-only JSONL file per session (ADR 0007).
-//! The directory listing IS the catalog — no index file; any future
-//! index is a derived cache (ADR 0007 policy).
+//! Session store: one append-only file per session (ADR 0007 storage
+//! model; wire format ATIF v2.0 events per ADR 0014). The directory
+//! listing IS the catalog — no index file; any future index is a derived
+//! cache (ADR 0007 policy).
 
+mod legacy;
 mod replay;
 mod writer;
 
@@ -11,7 +13,37 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, Write};
 use std::path::{Path, PathBuf};
 
-use crate::session::{TranscriptMeta, TranscriptRecord};
+use crate::atif::AtifRecord;
+
+/// Head identity of a session, as persisted in the ATIF trajectory-patch
+/// head event (line 2) — replaces the old `TranscriptMeta` record.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SessionHead {
+    pub model: String,
+    pub provider: String,
+    /// RFC 3339 timestamp of session start.
+    pub started_at: String,
+    /// Working directory the session was created in.
+    pub cwd: std::path::PathBuf,
+    /// Session this one forked from (`parent_reason: "fork"`).
+    pub forked_from: Option<String>,
+    /// Parent session id for SUBAGENT transcripts (`parent_reason:
+    /// "subagent"`, ADR 0011).
+    pub subagent_of: Option<String>,
+}
+
+impl SessionHead {
+    /// The ATIF lineage reason for the head patch, if any.
+    fn parent_reason(&self) -> Option<&'static str> {
+        if self.forked_from.is_some() {
+            Some("fork")
+        } else if self.subagent_of.is_some() {
+            Some("subagent")
+        } else {
+            None
+        }
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -25,7 +57,7 @@ pub enum StoreError {
 
 pub struct SessionInfo {
     pub id: String,
-    pub meta: TranscriptMeta,
+    pub meta: SessionHead,
     /// First user message, whitespace-collapsed and ellipsis-capped by
     /// [`session_title`]; `None` while the session has no user message.
     /// `list` scans a bounded head prefix — the title must not cost a
@@ -93,10 +125,16 @@ impl Store {
     }
 
     fn path_for(&self, id: &str) -> PathBuf {
+        self.root.join(format!("{id}.atif-e.jsonl"))
+    }
+
+    /// A legacy (pre-0014) transcript path; kept for `open` detection and
+    /// the fork/read paths that still touch old files.
+    fn legacy_path_for(&self, id: &str) -> PathBuf {
         self.root.join(format!("{id}.jsonl"))
     }
 
-    pub fn create(&self, meta: TranscriptMeta) -> Result<SessionFile, StoreError> {
+    pub fn create(&self, head: SessionHead) -> Result<SessionFile, StoreError> {
         fs::create_dir_all(&self.root)?;
         let id = uuid::Uuid::now_v7().to_string();
         let path = self.path_for(&id);
@@ -106,18 +144,64 @@ impl Store {
             .create_new(true)
             .write(true)
             .open(&path)?;
-        let head = serde_json::to_string(&TranscriptRecord::Metadata(meta))
-            .expect("TranscriptRecord serialization cannot fail: no maps/floats");
-        file.write_all(head.as_bytes())?;
-        file.write_all(b"\n")?;
+        let meta = AtifRecord::Meta {
+            meta: crate::atif::DocumentMeta {
+                schema_version: "ATIF-v2.0".into(),
+                document_type: crate::atif::DocumentType::Events,
+                create_time: Some(head.started_at.clone()),
+            },
+        };
+        let patch = AtifRecord::Event {
+            session_id: Some(id.clone()),
+            trajectory_id: Some(id.clone()),
+            event: Box::new(crate::atif::TrajectoryEvent {
+                event_id: "head".into(),
+                timestamp: head.started_at.clone(),
+                response_id: None,
+                branch: None,
+                trajectory: Some(crate::atif::TrajectoryPatch {
+                    status: Some("running".into()),
+                    error: None,
+                    parent_trajectory_id: head.forked_from.clone().or(head.subagent_of.clone()),
+                    parent_reason: head.parent_reason().map(str::to_owned),
+                    agent: Some(crate::atif::AgentMetadata {
+                        name: "buran".into(),
+                        version: Some(env!("CARGO_PKG_VERSION").into()),
+                        model: Some(crate::atif::ModelMetadata {
+                            name: Some(head.model.clone()),
+                            provider: Some(head.provider.clone()),
+                        }),
+                    }),
+                    environments: Some(vec![crate::atif::EnvironmentDefinition {
+                        name: None,
+                        os: None,
+                        cwd: Some(head.cwd.to_string_lossy().into_owned()),
+                        vcs: None,
+                    }]),
+                    extensions: None,
+                }),
+                step: None,
+                action: None,
+            }),
+        };
+        write_line(&mut file, &meta)?;
+        write_line(&mut file, &patch)?;
         Ok(SessionFile { id, path, file })
     }
 
     /// Replays the transcript and returns an append handle positioned
     /// past the last good line. Torn final line: warning + stop (crash
     /// tolerance, ADR 0007); corrupt line elsewhere: fatal.
-    pub fn open(&self, id: &str) -> Result<(SessionFile, Vec<TranscriptRecord>), StoreError> {
-        let path = self.path_for(id);
+    pub fn open(&self, id: &str) -> Result<(SessionFile, Vec<AtifRecord>), StoreError> {
+        // Prefer the ATIF file; fall back to the legacy name (pre-0014
+        // sessions read through the legacy shim, ADR 0014 §8).
+        let path = if self.path_for(id).exists() {
+            self.path_for(id)
+        } else if self.legacy_path_for(id).exists() {
+            self.legacy_path_for(id)
+        } else {
+            return Err(StoreError::NotFound(id.to_string()));
+        };
         let records = replay::replay(&path)?;
         // Truncate any torn tail so the next append starts on a clean
         // line boundary (Review Focus #5: torn tail + append must stay
@@ -150,7 +234,11 @@ impl Store {
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let Some(stem) = name.strip_suffix(".jsonl") else {
+            let stem = name
+                .strip_suffix(".atif-e.jsonl")
+                .map(str::to_owned)
+                .or_else(|| name.strip_suffix(".jsonl").map(str::to_owned));
+            let Some(stem) = stem else {
                 continue;
             };
             let head = replay::head_meta(&entry.path())?;
@@ -160,7 +248,7 @@ impl Store {
             // never fails over body damage).
             let title = replay::first_user_title(&entry.path(), TITLE_MAX_CHARS);
             out.push(SessionInfo {
-                id: stem.to_string(),
+                id: stem,
                 subagent_of: head.subagent_of.clone(),
                 meta: head,
                 title,
@@ -175,8 +263,18 @@ impl Store {
     /// no append handle): the pre-flight read for `--fork`, which must
     /// copy the source's model/provider/cwd into the fork head without
     /// mutating or repairing the source.
-    pub fn head(&self, id: &str) -> Result<TranscriptMeta, StoreError> {
-        replay::head_meta(&self.path_for(id))
+    pub fn head(&self, id: &str) -> Result<SessionHead, StoreError> {
+        replay::head_meta(&self.path_for_or_legacy(id))
+    }
+
+    /// ATIF path if present, legacy otherwise (open's resolution, shared
+    /// with `head` so both agree on which file a session id names).
+    fn path_for_or_legacy(&self, id: &str) -> PathBuf {
+        if self.path_for(id).exists() {
+            self.path_for(id)
+        } else {
+            self.legacy_path_for(id)
+        }
     }
 
     /// Copies all records except the head; writes a fresh head carrying
@@ -184,20 +282,27 @@ impl Store {
     /// existence is checked on the path and replay runs on a read-only
     /// handle, so a torn tail on the source is NOT truncated as a side
     /// effect (a fork repairs nothing in the transcript it forks from).
-    pub fn fork(&self, id: &str, mut fork_meta: TranscriptMeta) -> Result<SessionFile, StoreError> {
-        let path = self.path_for(id);
+    pub fn fork(&self, id: &str, mut fork_head: SessionHead) -> Result<SessionFile, StoreError> {
+        let path = self.path_for_or_legacy(id);
         if !path.exists() {
             return Err(StoreError::NotFound(id.to_string()));
         }
-        fork_meta.forked_from = Some(id.to_string());
+        fork_head.forked_from = Some(id.to_string());
         // Replay BEFORE create: a corrupt mid-file source must fail the
         // fork without leaving an orphan fork file behind (a fresh head
         // alone in the catalog).
         let records = replay::replay(&path)?;
-        let mut new_file = self.create(fork_meta)?;
+        let mut new_file = self.create(fork_head)?;
         for record in records {
-            if matches!(record, TranscriptRecord::Metadata(_)) {
-                continue; // original head replaced by the fresh one
+            // The original head lines (meta + trajectory patch) are
+            // replaced by the fresh ones; everything else copies.
+            if matches!(record, AtifRecord::Meta { .. }) {
+                continue;
+            }
+            if let AtifRecord::Event { event, .. } = &record
+                && event.trajectory.is_some()
+            {
+                continue; // head trajectory patch
             }
             new_file.append(&record)?;
         }
@@ -205,7 +310,7 @@ impl Store {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), StoreError> {
-        let path = self.path_for(id);
+        let path = self.path_for_or_legacy(id);
         if !path.exists() {
             return Err(StoreError::NotFound(id.to_string()));
         }
@@ -217,6 +322,18 @@ impl Store {
     pub fn latest(&self) -> Result<Option<String>, StoreError> {
         Ok(self.list()?.pop().map(|s| s.id))
     }
+}
+
+/// One serialized ATIF record as one line. Shared by `create` (head
+/// lines) and `SessionFile::append` (turn traffic).
+fn write_line(file: &mut File, record: &AtifRecord) -> Result<(), StoreError> {
+    let line = serde_json::to_string(record).map_err(|e| StoreError::Corrupt {
+        path: PathBuf::new(),
+        reason: format!("serialize: {e}"),
+    })?;
+    file.write_all(line.as_bytes())?;
+    file.write_all(b"\n")?;
+    Ok(())
 }
 
 pub struct SessionFile {
@@ -235,7 +352,7 @@ impl SessionFile {
     /// Writes at the cursor `create`/`open` left positioned past the last
     /// good line; `write_all` advances it, so successive appends are
     /// strictly sequential.
-    pub fn append(&mut self, record: &TranscriptRecord) -> Result<(), StoreError> {
+    pub fn append(&mut self, record: &AtifRecord) -> Result<(), StoreError> {
         let line = serde_json::to_string(record).map_err(|e| StoreError::Corrupt {
             path: self.path.clone(),
             reason: format!("serialize: {e}"),

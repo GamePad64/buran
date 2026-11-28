@@ -12,6 +12,10 @@
 //! Reference: harbor RFC 0004 PR #4134 (Draft), fixture lines pinned in
 //! the tests below come verbatim from Supplemental 0004-B.
 
+pub mod emit;
+pub mod fold;
+#[cfg(test)]
+mod fold_tests;
 #[cfg(test)]
 mod tests;
 

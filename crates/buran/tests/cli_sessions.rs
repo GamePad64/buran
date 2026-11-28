@@ -184,24 +184,31 @@ fn serve_fork_creates_the_branch_file_then_serves() {
     .unwrap();
     assert!(
         text.contains(id),
-        "fork head must record forked_from={id}: {text}"
+        "fork head must record parent trajectory={id}: {text}"
     );
 
-    // A fork is "the same conversation, new branch": the fork head carries
-    // the SOURCE's model and provider (Finding 2, final review).
-    let head_line = text.lines().next().unwrap();
-    let head: serde_json::Value = serde_json::from_str(head_line).unwrap();
+    // A fork is "the same conversation, new branch": the fork head patch
+    // (line 2) carries the SOURCE's model, provider, and cwd (Finding 2,
+    // final review). Line 1 is the ATIF meta header.
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(lines.len() >= 2, "meta + head patch: {text}");
+    let head_patch: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+    let trajectory = &head_patch["event"]["trajectory"];
     assert_eq!(
-        head["model"], "seed-model",
-        "fork head must copy source model: {head_line}"
+        trajectory["agent"]["model"]["name"], "seed-model",
+        "fork head must copy source model: {{lines[1]}}"
     );
     assert_eq!(
-        head["provider"], "seed-provider",
-        "fork head must copy source provider: {head_line}"
+        trajectory["agent"]["model"]["provider"], "seed-provider",
+        "fork head must copy source provider: {{lines[1]}}"
     );
     assert_eq!(
-        head["cwd"], "/w",
-        "fork head must copy source cwd: {head_line}"
+        trajectory["environments"][0]["cwd"], "/w",
+        "fork head must copy source cwd: {{lines[1]}}"
+    );
+    assert_eq!(
+        trajectory["parent_reason"], "fork",
+        "fork lineage reason: {{lines[1]}}"
     );
 
     // Original untouched.

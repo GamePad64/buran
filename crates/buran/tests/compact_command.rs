@@ -198,13 +198,14 @@ async fn compact_command_summarizes_and_the_next_prompt_uses_the_summary() {
         "the kept tail survives"
     );
 
-    // The store canon carries the CompactionPoint (ADR 0007).
+    // The store canon carries the compaction step (ATIF Step.compaction,
+    // ADR 0014).
     let mut found = false;
     for entry in std::fs::read_dir(dir.path()).unwrap().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if name.ends_with(".jsonl")
+        if name.ends_with(".atif-e.jsonl")
             && let Ok(text) = std::fs::read_to_string(entry.path())
-            && text.contains("compaction_point")
+            && text.contains("compaction")
             && text.contains("SUMMARY: recipe discussed")
         {
             found = true;
