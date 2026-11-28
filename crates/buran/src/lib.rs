@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod agentsmd;
+pub mod atif;
 pub mod compact;
 pub mod config;
 pub mod doctor;
