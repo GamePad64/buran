@@ -111,11 +111,7 @@ fn export_consolidates_events_into_a_trajectories_document() {
     );
 
     // stop_reason + metrics consolidated on the final agent step.
-    let last_step = lines
-        .iter()
-        .rev()
-        .find(|l| l["type"] == "step")
-        .unwrap();
+    let last_step = lines.iter().rev().find(|l| l["type"] == "step").unwrap();
     assert_eq!(last_step["step"]["stop_reason"], "completed");
     assert_eq!(last_step["step"]["metrics"]["input_tokens"], 10);
 }
