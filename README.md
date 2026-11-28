@@ -153,13 +153,14 @@ The model gets two tools: **spawn** (start a child `buran serve --subagent` on a
 
 ## Sessions
 
-Every conversation persists as an append-only JSONL transcript in `~/.local/state/buran/sessions/`, named by its UUIDv7 id (filename order = chronological order; ADR 0007: the directory listing is the catalog — no index, no SQLite).
+Every conversation persists as an append-only **[ATIF v2.0](https://github.com/harbor-framework/harbor/pull/4134)** events document (`<uuidv7>.atif-e.jsonl`) in `~/.local/state/buran/sessions/` (filename order = chronological order; ADR 0007: the directory listing is the catalog — no index, no SQLite). The format is an open interchange spec (Agent Trajectory Interchange Format): turn traffic maps 1:1 onto `event` rows (steps, tool actions with colocated outputs, compaction boundaries, token metrics), buran-specific data lives under the `dev.buran.v1` extension namespace, and consolidated trajectories export for analysis tooling:
 
 ```sh
-buran sessions list            # newest first: id, started_at, title, cwd, forked_from
-buran-tui --resume latest      # most recent session
-buran-tui --fork <id>          # branch; the original is never touched
-buran sessions rm <id>         # delete
+buran sessions list                 # newest first: id, started_at, title, cwd, forked_from
+buran-tui --resume latest           # most recent session
+buran-tui --fork <id>               # branch; the original is never touched
+buran sessions rm <id>              # delete
+buran sessions export <id> [out]    # consolidated .atif.jsonl (trajectories document)
 ```
 
 Switching sessions live: **Ctrl-R** in buran-tui opens the session picker — sessions created in the current directory, newest first, titled by their first user message. `Enter` attaches via `loadSession`; the conversation replays into the view. Sessions from other directories are counted, not listed (they cannot be loaded here). A session's title is its first user message, whitespace-collapsed, capped at 80 characters.

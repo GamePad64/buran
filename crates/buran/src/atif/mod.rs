@@ -13,6 +13,7 @@
 //! the tests below come verbatim from Supplemental 0004-B.
 
 pub mod emit;
+pub mod export;
 pub mod fold;
 #[cfg(test)]
 mod fold_tests;
