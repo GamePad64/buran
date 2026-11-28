@@ -159,6 +159,18 @@ pub fn sessions_rm(id: &str) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("{e} (see buran sessions list)"))
 }
 
+/// `buran sessions export <id> [out]`: consolidate the session's events
+/// document into an ATIF v2.0 `"trajectories"` document (ADR 0014 §7).
+/// Default output: `<id>.atif.jsonl` in the current directory.
+pub fn sessions_export(id: &str, out: Option<std::path::PathBuf>) -> Result<()> {
+    let store = crate::store::Store::new(crate::store::Store::default_root());
+    let out = out.unwrap_or_else(|| std::path::PathBuf::from(format!("{id}.atif.jsonl")));
+    crate::atif::export::export(&store, id, &out)
+        .map_err(|e| anyhow::anyhow!("{e} (see buran sessions list)"))?;
+    println!("exported {id} to {}", out.display());
+    Ok(())
+}
+
 /// Doctor: run the probe, render the report to stdout.
 pub async fn doctor() -> Result<()> {
     let project_dir = std::env::current_dir().ok();
@@ -199,4 +211,14 @@ fn buran_config(
     project_dir: Option<&std::path::Path>,
 ) -> Result<crate::config::Config, crate::config::ConfigError> {
     crate::config::Config::load(project_dir, |var| std::env::var(var).ok())
+}
+
+/// Test seam for [`sessions_export`]: an explicit store root instead of
+/// the default `~/.local/state`. Not part of the CLI surface.
+pub fn sessions_export_for_test(
+    store: &crate::store::Store,
+    id: &str,
+    out: &std::path::Path,
+) -> Result<(), crate::store::StoreError> {
+    crate::atif::export::export(store, id, out)
 }

@@ -80,6 +80,12 @@ enum SessionsCommand {
     List,
     /// Delete a stored session by id
     Rm { id: String },
+    /// Export a session as a consolidated ATIF trajectories document
+    Export {
+        id: String,
+        /// Output path (default: <id>.atif.jsonl in the cwd)
+        out: Option<String>,
+    },
 }
 
 fn main() -> anyhow::Result<()> {
@@ -125,6 +131,9 @@ fn main() -> anyhow::Result<()> {
         Command::Sessions { cmd } => match cmd {
             SessionsCommand::List => buran::run::sessions_list(),
             SessionsCommand::Rm { id } => buran::run::sessions_rm(&id),
+            SessionsCommand::Export { id, out } => {
+                buran::run::sessions_export(&id, out.map(std::path::PathBuf::from))
+            }
         },
     }
 }
