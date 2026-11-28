@@ -47,11 +47,10 @@ pub fn serve(
         let new_file = store
             .fork(
                 &id,
-                crate::session::TranscriptMeta {
+                crate::store::SessionHead {
                     model: source_head.model,
                     provider: source_head.provider,
                     started_at: crate::store::rfc3339_now(),
-                    ended_at: None,
                     cwd: source_head.cwd,
                     forked_from: None, // store.fork sets the lineage
                     subagent_of: None,

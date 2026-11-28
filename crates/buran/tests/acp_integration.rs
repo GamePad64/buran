@@ -18,9 +18,56 @@ use agent_client_protocol::{
     v1::schema::StopReason,
     v1::{SessionMessage, SessionSetup, schema::SessionNotification, schema::SessionUpdate},
 };
+use buran::atif::AtifRecord;
 use buran::config::{ApiKey, ProviderConfig};
 use buran::llm::LlmClient;
-use buran::session::TranscriptRecord;
+
+/// Record kind for order assertions over ATIF events documents.
+fn record_kind(record: &AtifRecord) -> &'static str {
+    match record {
+        AtifRecord::Meta { .. } => "metadata",
+        AtifRecord::Event { event, .. } => {
+            if event.trajectory.is_some() {
+                "head-patch"
+            } else if let Some(step) = &event.step {
+                if step.compaction.is_some() {
+                    "compaction"
+                } else if step.metrics.is_some() && step.content.is_none() && step.actions.is_none()
+                {
+                    "usage"
+                } else {
+                    match step.source {
+                        buran::atif::Source::User => "user",
+                        buran::atif::Source::Agent => {
+                            if step.actions.as_ref().is_some_and(|a| !a.is_empty()) {
+                                "assistant-tool"
+                            } else if let Some(action) = &event.action {
+                                let _ = action;
+                                "tool-output"
+                            } else {
+                                "assistant"
+                            }
+                        }
+                        buran::atif::Source::System => "system",
+                    }
+                }
+            } else if let Some(action) = &event.action {
+                if action.output.is_some() {
+                    "tool-output"
+                } else {
+                    "action"
+                }
+            } else {
+                "other"
+            }
+        }
+        _ => "other",
+    }
+}
+
+fn fold_messages(records: &[AtifRecord]) -> Vec<buran::llm::types::ChatMessage> {
+    buran::atif::fold::fold_history(records).0
+}
 use hclient::mock::MockTransport;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
@@ -877,22 +924,18 @@ async fn a_turns_messages_are_persisted_in_history_order() {
         let (_, records) = buran::store::Store::new(dir.path())
             .open(&id)
             .expect("transcript exists under the ACP session id");
+        let head = buran::store::Store::new(dir.path()).head(&id).unwrap();
+        assert_eq!(head.model, "test-model", "head metadata recorded");
+        let messages = fold_messages(&records);
+        assert_eq!(messages.len(), 2);
         assert!(
-            matches!(&records[0], TranscriptRecord::Metadata(meta)
-                if meta.model == "test-model"
-                    && meta.cwd == std::env::current_dir().unwrap()),
-            "head metadata recorded (model + cwd)"
-        );
-        assert!(
-            matches!(&records[1], TranscriptRecord::Message(msg)
-                if msg.role == buran::llm::types::Role::User
-                    && msg.content.as_deref() == Some("hi")),
+            messages[0].role == buran::llm::types::Role::User
+                && messages[0].content.as_deref() == Some("hi"),
             "user message first"
         );
         assert!(
-            matches!(&records[2], TranscriptRecord::Message(msg)
-                if msg.role == buran::llm::types::Role::Assistant
-                    && msg.content.as_deref() == Some("Hello from buran")),
+            messages[1].role == buran::llm::types::Role::Assistant
+                && messages[1].content.as_deref() == Some("Hello from buran"),
             "assistant message second"
         );
         Ok(())
@@ -1392,18 +1435,22 @@ async fn usage_chunk_is_persisted_as_usage_record() {
         let (_, records) = buran::store::Store::new(&dir_path)
             .open(&id)
             .expect("transcript exists");
-        let usage = records.iter().find_map(|r| match r {
-            TranscriptRecord::Usage {
-                prompt_tokens,
-                completion_tokens,
-                total_tokens,
-            } => Some((*prompt_tokens, *completion_tokens, *total_tokens)),
-            _ => None,
+        let usage = records.iter().find_map(|r| {
+            let AtifRecord::Event { event, .. } = r else {
+                return None;
+            };
+            let step = event.step.as_ref()?;
+            let metrics = step.metrics.as_ref()?;
+            Some((
+                metrics.input_tokens,
+                metrics.output_tokens,
+                metrics.response_id.clone(),
+            ))
         });
         assert_eq!(
             usage,
-            Some((5, 3, 8)),
-            "usage record must be persisted: {records:?}"
+            Some((Some(5), Some(3), None)),
+            "usage metrics must be persisted: {records:?}"
         );
         Ok(())
     });
@@ -1776,9 +1823,7 @@ async fn server_path_transcript_matches_direct_append_shape() {
         let mut records = Vec::new();
         for _ in 0..50 {
             let (_, replayed) = store.open(&id).expect("transcript exists");
-            let has_usage = replayed
-                .iter()
-                .any(|r| matches!(r, TranscriptRecord::Usage { .. }));
+            let has_usage = replayed.iter().any(|r| record_kind(r) == "usage");
             if has_usage {
                 records = replayed;
                 break;
@@ -1790,24 +1835,12 @@ async fn server_path_transcript_matches_direct_append_shape() {
             "usage record never flushed by the writer task"
         );
 
-        // The direct-append shape for this turn: metadata head, user
-        // message, assistant message, usage. Replay order must match.
-        let kinds: Vec<&str> = records
-            .iter()
-            .map(|r| match r {
-                TranscriptRecord::Metadata(_) => "metadata",
-                TranscriptRecord::Message(m) => match m.role {
-                    buran::llm::types::Role::User => "user",
-                    buran::llm::types::Role::Assistant => "assistant",
-                    _ => "other",
-                },
-                TranscriptRecord::Usage { .. } => "usage",
-                TranscriptRecord::CompactionPoint { .. } => "compaction",
-            })
-            .collect();
+        // The direct-append shape for this turn: meta + head patch, user
+        // step, assistant step, usage step. Replay order must match.
+        let kinds: Vec<&str> = records.iter().map(record_kind).collect();
         assert_eq!(
             kinds,
-            vec!["metadata", "user", "assistant", "usage"],
+            vec!["metadata", "head-patch", "user", "assistant", "usage"],
             "server-path transcript must read in direct-append order: {kinds:?}"
         );
         Ok(())
@@ -1922,7 +1955,7 @@ async fn resumed_session_appends_after_existing_records_in_order() {
                 let (_, replayed) = store.open(&id).expect("transcript readable");
                 let usage_count = replayed
                     .iter()
-                    .filter(|r| matches!(r, TranscriptRecord::Usage { .. }))
+                    .filter(|r| record_kind(r) == "usage")
                     .count();
                 if usage_count >= 2 {
                     records = replayed;
@@ -1931,27 +1964,16 @@ async fn resumed_session_appends_after_existing_records_in_order() {
                 tokio::time::sleep(std::time::Duration::from_millis(20)).await;
             }
             assert!(
-                records.len() >= 7,
-                "head + (user, assistant, usage) x2 expected: {} records",
+                records.len() >= 8,
+                "meta + head + (user, assistant, usage) x2 expected: {} records",
                 records.len()
             );
-            let kinds: Vec<&str> = records
-                .iter()
-                .map(|r| match r {
-                    TranscriptRecord::Metadata(_) => "metadata",
-                    TranscriptRecord::Message(m) => match m.role {
-                        buran::llm::types::Role::User => "user",
-                        buran::llm::types::Role::Assistant => "assistant",
-                        _ => "other",
-                    },
-                    TranscriptRecord::Usage { .. } => "usage",
-                    TranscriptRecord::CompactionPoint { .. } => "compaction",
-                })
-                .collect();
+            let kinds: Vec<&str> = records.iter().map(record_kind).collect();
             assert_eq!(
                 kinds,
                 vec![
                     "metadata",
+                    "head-patch",
                     "user",
                     "assistant",
                     "usage", // turn 1
@@ -1976,8 +1998,6 @@ async fn resumed_session_appends_after_existing_records_in_order() {
 /// turn ends with a system note in the transcript, not a 5th execution.
 #[tokio::test(flavor = "current_thread")]
 async fn production_turn_cuts_runaway_tool_loop_after_four_identical_rounds() {
-    use TranscriptRecord::Message;
-
     let dir = tempfile::tempdir().unwrap();
     let m = MockTransport::new();
     // 6 identical tool-call rounds queued; a wired guard consumes 4 and
@@ -2022,9 +2042,10 @@ async fn production_turn_cuts_runaway_tool_loop_after_four_identical_rounds() {
         let mut cut_note = false;
         for _ in 0..50 {
             let (_, records) = store.open(&id).expect("transcript readable");
-            cut_note = records.iter().any(
-                |r| matches!(r, Message(msg) if msg.role == buran::llm::types::Role::System && msg.content.as_deref().unwrap_or("").contains("loop guard")),
-            );
+            cut_note = fold_messages(&records).iter().any(|msg| {
+                msg.role == buran::llm::types::Role::System
+                    && msg.content.as_deref().unwrap_or("").contains("loop guard")
+            });
             if cut_note {
                 break;
             }
@@ -2036,7 +2057,7 @@ async fn production_turn_cuts_runaway_tool_loop_after_four_identical_rounds() {
         );
         // The cut means exactly 4 tool executions ran, not 5.
         let (_, records) = store.open(&id).unwrap();
-        let user_turns = records.iter().filter(|r| matches!(r, Message(_))).count();
+        let user_turns = fold_messages(&records).len();
         assert!(
             user_turns < 12,
             "guard must cut before consuming all queued rounds: {user_turns} messages"

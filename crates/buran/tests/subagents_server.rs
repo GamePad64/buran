@@ -309,7 +309,11 @@ fn e2e_spawn_wait_returns_the_child_final_text_and_marks_the_transcript() {
     let mut marked_with_parent = false;
     for e in entries.flatten() {
         let text = std::fs::read_to_string(e.path()).unwrap_or_default();
-        if text.contains("subagent_of\":\"01940000-0000-7000-8000-000000000042") {
+        // ATIF head patch (ADR 0014): subagent lineage is
+        // parent_trajectory_id + parent_reason "subagent".
+        if text.contains("\"parent_reason\":\"subagent\"")
+            && text.contains("\"parent_trajectory_id\":\"01940000-0000-7000-8000-000000000042\"")
+        {
             marked_with_parent = true;
         }
     }

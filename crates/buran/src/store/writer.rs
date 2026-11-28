@@ -13,14 +13,14 @@
 use tokio::sync::{mpsc, oneshot};
 
 use super::{SessionFile, StoreError};
-use crate::session::TranscriptRecord;
+use crate::atif::AtifRecord;
 
 /// One command to the writer task: append this record, optionally
 /// reporting the write outcome back through `ack`.
 #[derive(Debug)]
 pub enum StoreCmd {
     Append {
-        record: TranscriptRecord,
+        record: AtifRecord,
         ack: Option<oneshot::Sender<Result<(), StoreError>>>,
     },
 }
@@ -35,7 +35,7 @@ impl WriterHandle {
     /// Fire-and-forget append: queued in order, no completion signal.
     /// `Err` when the writer task is gone (closed) or its queue is full
     /// (backpressure — callers with durability needs use `append_acked`).
-    pub fn append(&self, record: &TranscriptRecord) -> Result<(), StoreError> {
+    pub fn append(&self, record: &AtifRecord) -> Result<(), StoreError> {
         self.tx
             .try_send(StoreCmd::Append {
                 record: record.clone(),
@@ -56,7 +56,7 @@ impl WriterHandle {
     /// Append whose completion is reported: `Ok` once the record is on
     /// disk, `Err(StoreError)` on serialize/write failure, and an
     /// `Err(SendError)`-wrapped drop when the writer task is gone.
-    pub async fn append_acked(&self, record: &TranscriptRecord) -> Result<(), StoreError> {
+    pub async fn append_acked(&self, record: &AtifRecord) -> Result<(), StoreError> {
         let (tx, rx) = oneshot::channel();
         self.tx
             .send(StoreCmd::Append {
@@ -124,7 +124,10 @@ mod tests {
         let (tx, rx) = mpsc::channel::<StoreCmd>(4);
         drop(rx);
         let writer = WriterHandle { tx };
-        let record = TranscriptRecord::Message(crate::llm::types::ChatMessage::user("x"));
+        let record = crate::store::legacy::to_atif(&crate::session::TranscriptRecord::Message(
+            crate::llm::types::ChatMessage::user("x"),
+        ))
+        .unwrap();
         let result = writer.append_acked(&record).await;
         assert!(result.is_err(), "send to dead task must error: {result:?}");
     }

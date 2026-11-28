@@ -1,16 +1,15 @@
 //! Lifecycle: chronological listing, fork isolation + lineage, latest,
 //! remove. Fork MUST never modify the original (spec Review Focus #3).
 
+use buran::atif::AtifRecord;
 use buran::llm::types::ChatMessage;
-use buran::session::{TranscriptMeta, TranscriptRecord};
-use buran::store::Store;
+use buran::store::{SessionHead, Store};
 
-fn meta(cwd: &str) -> TranscriptMeta {
-    TranscriptMeta {
+fn meta(cwd: &str) -> SessionHead {
+    SessionHead {
         model: "m".into(),
         provider: "p".into(),
         started_at: "2026-11-12T00:00:00Z".into(),
-        ended_at: None,
         cwd: cwd.into(),
         forked_from: None,
         subagent_of: None,
@@ -18,7 +17,11 @@ fn meta(cwd: &str) -> TranscriptMeta {
 }
 
 fn bytes_of(dir: &tempfile::TempDir, id: &str) -> Vec<u8> {
-    std::fs::read(dir.path().join(format!("{id}.jsonl"))).unwrap()
+    std::fs::read(dir.path().join(format!("{id}.atif-e.jsonl"))).unwrap()
+}
+
+fn user_event(session: &str, text: &str) -> AtifRecord {
+    buran::atif::emit::message_event(session, &ChatMessage::user(text))
 }
 
 #[test]
@@ -40,16 +43,13 @@ fn fork_copies_records_never_touches_the_original_and_records_lineage() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path());
     let mut orig = store.create(meta("/proj")).unwrap();
-    orig.append(&TranscriptRecord::Message(ChatMessage::user("q")))
-        .unwrap();
-    orig.append(&TranscriptRecord::Message(ChatMessage::assistant("a")))
-        .unwrap();
+    orig.append(&user_event(orig.id(), "q")).unwrap();
+    orig.append(&user_event(orig.id(), "a")).unwrap();
 
     let original_bytes = bytes_of(&dir, orig.id());
 
     let mut fork = store.fork(orig.id(), meta("/proj")).unwrap();
-    fork.append(&TranscriptRecord::Message(ChatMessage::user("branch q")))
-        .unwrap();
+    fork.append(&user_event(fork.id(), "branch q")).unwrap();
 
     // Original byte-identical after fork + fork-file appends.
     assert_eq!(
@@ -59,15 +59,16 @@ fn fork_copies_records_never_touches_the_original_and_records_lineage() {
     );
 
     let (_, fork_records) = store.open(fork.id()).unwrap();
-    assert_eq!(fork_records.len(), 4, "fork head + q + a + branch q");
-    assert!(
-        matches!(&fork_records[0], TranscriptRecord::Metadata(m)
-            if m.forked_from.as_deref() == Some(orig.id())),
+    assert_eq!(fork_records.len(), 5, "meta + fork head + q + a + branch q");
+    let head = store.head(fork.id()).unwrap();
+    assert_eq!(
+        head.forked_from.as_deref(),
+        Some(orig.id()),
         "lineage recorded"
     );
 
     let (_, orig_records) = store.open(orig.id()).unwrap();
-    assert_eq!(orig_records.len(), 3, "original replay unchanged");
+    assert_eq!(orig_records.len(), 4, "original replay unchanged");
 }
 
 #[test]
@@ -99,8 +100,7 @@ fn head_reads_the_source_meta_without_touching_the_file() {
     let store = Store::new(dir.path());
     let mut orig = store.create(meta("/proj")).unwrap();
     let original_bytes = bytes_of(&dir, orig.id());
-    orig.append(&TranscriptRecord::Message(ChatMessage::user("q")))
-        .unwrap();
+    orig.append(&user_event(orig.id(), "q")).unwrap();
 
     let head = store.head(orig.id()).unwrap();
     assert_eq!(head.model, "m");
@@ -109,7 +109,7 @@ fn head_reads_the_source_meta_without_touching_the_file() {
 
     // A torn final line on top of the appended body must not be repaired
     // by a head() read: the file keeps every byte it had.
-    let path = dir.path().join(format!("{}.jsonl", orig.id()));
+    let path = dir.path().join(format!("{}.atif-e.jsonl", orig.id()));
     use std::io::Write;
     let mut file = std::fs::OpenOptions::new()
         .append(true)
@@ -136,12 +136,11 @@ fn fork_of_a_corrupt_source_leaves_no_orphan_session_file() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path());
     let mut orig = store.create(meta("/")).unwrap();
-    orig.append(&TranscriptRecord::Message(ChatMessage::user("keep")))
-        .unwrap();
+    orig.append(&user_event(orig.id(), "keep")).unwrap();
     // Corrupt line followed by a valid one — fatal mid-file corruption
     // for replay (a torn tail alone would be tolerated instead).
     use std::io::Write;
-    let path = dir.path().join(format!("{}.jsonl", orig.id()));
+    let path = dir.path().join(format!("{}.atif-e.jsonl", orig.id()));
     let mut file = std::fs::OpenOptions::new()
         .append(true)
         .open(&path)
@@ -149,7 +148,8 @@ fn fork_of_a_corrupt_source_leaves_no_orphan_session_file() {
     writeln!(file, r#"{{"nonsense":true}}"#).unwrap();
     writeln!(
         file,
-        r#"{{"type":"message","role":"user","content":"after"}}"#
+        "{}",
+        serde_json::to_string(&user_event(orig.id(), "after")).unwrap()
     )
     .unwrap();
     drop(file);
