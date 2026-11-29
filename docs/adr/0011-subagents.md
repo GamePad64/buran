@@ -37,6 +37,15 @@ The design chat (2026-11-18) settled the shape; see
   owner-approved in chat): relaying permission asks through two ACP
   channels is a subsystem of its own, deferred to v2.1. A subagent is a
   short-lived worker in a trusted cwd.
+  **Known risk (injection hygiene, spec 2026-11-20):** `allow_all` +
+  injected instructions in a child's tool output means the child can act
+  on the injection without a permission prompt — the sharpest edge of
+  buran's injection surface. Mitigated only by the data-marker framing
+  (ADR-adjacent: `injection.rs` frames tool results as data, the system
+  prompt carries the contract). The full fix is the v2.1 permission
+  relay; until then, delegating over UNTRUSTED content (web pages,
+  foreign repositories) with subagents enabled is the user's accepted
+  risk.
 
 ## Consequences
 

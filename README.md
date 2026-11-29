@@ -149,7 +149,7 @@ enabled = true
 max_children = 4        # optional; provider override available too
 ```
 
-The model gets two tools: **spawn** (start a child `buran serve --subagent` on a subtask, returns an id) and **wait** (collect the child's final text). Children inherit the parent's provider, MCP servers, and skills; `[subagents].provider` overrides the model. Depth ≤ 2 is mechanical — a child's config has the `subagents` entry filtered out. Child transcripts are marked `subagent_of` and show as `[subagent]` in `buran sessions list`. Children run tool calls with `allow_all` (v2); see ADR 0011.
+The model gets two tools: **spawn** (start a child `buran serve --subagent` on a subtask, returns an id) and **wait** (collect the child's final text). Children inherit the parent's provider, MCP servers, and skills; `[subagents].provider` overrides the model. Depth ≤ 2 is mechanical — a child's config has the `subagents` entry filtered out. Child transcripts are marked `subagent_of` and show as `[subagent]` in `buran sessions list`. Children run tool calls with `allow_all` (v2); see ADR 0011 — delegating over untrusted content (web pages, foreign repos) with subagents enabled is an accepted risk until the v2.1 permission relay.
 
 ## Sessions
 

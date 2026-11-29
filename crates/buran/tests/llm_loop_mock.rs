@@ -739,15 +739,22 @@ mod hooks_edge_tests {
         answerer.abort();
         assert_eq!(summary.finish, FinishReason::Stop);
 
-        // The tool result in history is NOT blanked.
+        // The tool result in history is NOT blanked. Framing (injection
+        // hygiene) applies AFTER the hook, so fail-open means the
+        // ORIGINAL text inside the data frame.
         let tool_msg = session
             .history
             .iter()
             .find(|m| m.role == Role::Tool)
             .expect("tool message in history");
+        let content = tool_msg.content.as_deref().unwrap_or_default();
         assert!(
-            tool_msg.content.as_deref() == Some("file body"),
+            content.contains("file body"),
             "empty-stdout exit-0 hook must fail-open with the original: {tool_msg:?}"
+        );
+        assert!(
+            content.starts_with("<tool-data>") && content.ends_with("</tool-data>"),
+            "the frame wraps the fail-open original: {content}"
         );
     }
 }

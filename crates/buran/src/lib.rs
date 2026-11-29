@@ -5,6 +5,7 @@ pub mod compact;
 pub mod config;
 pub mod doctor;
 pub mod hooks;
+pub mod injection;
 pub mod llm;
 pub mod mcp;
 pub mod run;
