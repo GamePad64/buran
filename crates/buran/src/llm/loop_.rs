@@ -580,7 +580,16 @@ impl AgentLoop {
                         } else {
                             output.text
                         };
-                        ChatMessage::tool(call.id.clone(), final_text)
+                        // Injection hygiene (spec 2026-11-20): untrusted
+                        // tool text enters history FRAMED as data — bidi/
+                        // zero-width stripped, `<tool-data>` markers around
+                        // it, inner close-tags escaped (the system prompt's
+                        // framing contract points here). The ACP client's
+                        // ToolCallFinished above deliberately carries the
+                        // ORIGINAL text: humans see truth, the model sees
+                        // the frame.
+                        let framed_text = crate::injection::frame_tool_result(&final_text);
+                        ChatMessage::tool(call.id.clone(), framed_text)
                     }
                 };
                 session.history.push(tool_message);
