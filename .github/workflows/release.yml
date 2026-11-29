@@ -37,13 +37,13 @@ jobs:
 
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: ${{ matrix.target }}
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2.9.3
         with:
           key: ${{ matrix.target }}
 
@@ -68,10 +68,10 @@ jobs:
       # the naming (third run).
       - name: Install zig (all Linux musl targets)
         if: runner.os == 'Linux' && contains(matrix.target, 'musl')
-        uses: mlugg/setup-zig@v2
+        uses: mlugg/setup-zig@v2.2.1
       - name: Install cargo-zigbuild (all Linux musl targets)
         if: runner.os == 'Linux' && contains(matrix.target, 'musl')
-        uses: taiki-e/install-action@v2
+        uses: taiki-e/install-action@v2.90.11
         with:
           tool: cargo-zigbuild
 
@@ -110,6 +110,6 @@ jobs:
           echo "ARCHIVE=$out" >> "$GITHUB_ENV"
 
       - name: Upload to release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: ${{ env.ARCHIVE }}
