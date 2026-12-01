@@ -17,10 +17,13 @@
 use std::str::FromStr;
 use std::time::Duration;
 
+use std::sync::Mutex as StdMutex;
+
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    InitializeRequest, NewSessionRequest, SessionNotification,
+    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PermissionOption,
+    PromptRequest, RequestPermissionRequest, SessionId, SessionNotification, ToolCallUpdate,
 };
 use agent_client_protocol::{AcpAgent, Client, on_receive_notification};
 use tokio::sync::mpsc;
@@ -70,8 +73,15 @@ pub struct AgentProcess {
 /// `agent_bin` string already carries the subcommand, and the SDK's
 /// `.args()` appends (mirrors `buran-tui`'s `serve_args` rule: a "serve"
 /// prefix here would spawn `buran serve serve --resume ...`).
-pub fn agent_args(cwd: &std::path::Path, resume: Option<&str>) -> Vec<String> {
-    let mut args = vec!["--cwd".to_string(), cwd.display().to_string()];
+///
+/// The working directory is NOT passed on the command line: `buran
+/// serve` has no `--cwd` flag (the agent's session cwd comes from the
+/// ACP `session/new` params the hub sends after the handshake, and
+/// `Config::load` resolves against the process cwd the child inherits),
+/// so only resume/fork selection goes on the command line. `cwd` stays
+/// in the signature for the tests that pin the arg shape.
+pub fn agent_args(_cwd: &std::path::Path, resume: Option<&str>) -> Vec<String> {
+    let mut args = Vec::new();
     if let Some(id) = resume {
         args.push("--resume".into());
         args.push(id.to_string());
@@ -188,6 +198,132 @@ pub async fn spawn_agent(
     })
 }
 
+/// Spawn from a registry entry: the entry's `agent_bin` (shell-split; a
+/// `serve` subcommand inside the string is the owner's contract — the
+/// SDK's `args()` APPENDS, so `agent_args` must not repeat it) plus its
+/// cwd. `resume` is the hub session id: the fresh child replays the
+/// stored ATIF transcript on `session/load` (Task 9 resurrection).
+pub async fn spawn_process(
+    entry: &crate::registry::SessionEntry,
+    delegator: &crate::capabilities::Delegator,
+    bundled_fs_fallback: bool,
+) -> Result<std::sync::Arc<ProcessLink>, AgentError> {
+    let cwd = std::path::PathBuf::from(&entry.cwd);
+    let process = spawn_agent(
+        &cwd,
+        Some(&entry.id),
+        &entry.agent_bin,
+        delegator,
+        bundled_fs_fallback,
+    )
+    .await?;
+    Ok(std::sync::Arc::new(ProcessLink::new(process)))
+}
+
+/// The mux-facing adapter over a real spawned [`AgentProcess`]: typed ACP
+/// requests in, JSON envelopes out (the update pump serializes
+/// notifications), so the mux stays transport-agnostic.
+pub struct ProcessLink {
+    connection: ConnectionTo<agent_client_protocol::Agent>,
+    updates: StdMutex<Option<mpsc::Receiver<SessionNotification>>>,
+}
+
+impl ProcessLink {
+    fn new(process: AgentProcess) -> Self {
+        Self {
+            connection: process.connection,
+            updates: StdMutex::new(Some(process.updates)),
+        }
+    }
+}
+
+impl crate::session_mux::AgentLink for ProcessLink {
+    fn prompt(
+        &self,
+        session_id: String,
+        blocks: Vec<serde_json::Value>,
+    ) -> crate::session_mux::BoxedAgentFuture<Result<serde_json::Value, String>> {
+        let connection = self.connection.clone();
+        Box::pin(async move {
+            // Blocks arrive as loose JSON; v1 prompts are text-content
+            // blocks, so re-shape with the typed constructor where the
+            // shape matches and pass anything else through raw (a
+            // non-text block would have been rejected upstream).
+            let prompt = blocks
+                .into_iter()
+                .map(serde_json::from_value::<ContentBlock>)
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(|e| format!("malformed prompt block: {e}"))?;
+            let response = connection
+                .send_request(PromptRequest::new(SessionId::new(session_id), prompt))
+                .block_task()
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&response).map_err(|e| e.to_string())
+        })
+    }
+
+    fn request_permission(
+        &self,
+        session_id: String,
+        params: crate::session_mux::PermissionRequestParams,
+        outcome: serde_json::Value,
+    ) -> crate::session_mux::BoxedAgentFuture<Result<serde_json::Value, String>> {
+        let connection = self.connection.clone();
+        Box::pin(async move {
+            // The hub broadcast a normalized question; answer it with the
+            // typed request carrying the winning outcome as its option.
+            let tool_call = serde_json::from_value::<ToolCallUpdate>(params.request.clone())
+                .map_err(|e| format!("malformed tool call: {e}"))?;
+            let options = serde_json::from_value::<Vec<PermissionOption>>(
+                outcome.get("options").cloned().unwrap_or_default(),
+            )
+            .map_err(|e| format!("malformed permission options: {e}"))?;
+            let request =
+                RequestPermissionRequest::new(SessionId::new(session_id), tool_call, options);
+            let response = connection
+                .send_request(request)
+                .block_task()
+                .await
+                .map_err(|e| e.to_string())?;
+            serde_json::to_value(&response).map_err(|e| e.to_string())
+        })
+    }
+
+    fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
+        let mut rx = self.updates.lock().expect("updates lock").take()?;
+        let (tx, out) = mpsc::channel(256);
+        tokio::spawn(async move {
+            while let Some(notification) = rx.recv().await {
+                // A serialize failure drops one update rather than
+                // killing the pump; a closed sink means the owner
+                // stopped reading (pump replaced after a load) — stop.
+                match serde_json::to_value(&notification) {
+                    Ok(value) => {
+                        if tx.send(value).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(_) => continue,
+                }
+            }
+        });
+        Some(out)
+    }
+
+    fn cancel(
+        &self,
+        session_id: String,
+    ) -> crate::session_mux::BoxedAgentFuture<Result<(), String>> {
+        let connection = self.connection.clone();
+        Box::pin(async move {
+            connection
+                .send_notification(CancelNotification::new(SessionId::new(session_id)))
+                .map_err(|e| e.to_string())
+        })
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -195,10 +331,10 @@ mod tests {
     #[test]
     fn agent_args_shape() {
         let args = agent_args(std::path::Path::new("/tmp/proj"), Some("abc"));
-        assert_eq!(args, vec!["--cwd", "/tmp/proj", "--resume", "abc"]);
+        assert_eq!(args, vec!["--resume", "abc"]);
         assert_eq!(
             agent_args(std::path::Path::new("/p"), None),
-            vec!["--cwd", "/p"]
+            Vec::<String>::new()
         );
     }
 
