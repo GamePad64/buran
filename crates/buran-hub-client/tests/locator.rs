@@ -5,7 +5,9 @@
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
-use buran_hub_client::locator::test_hooks::{Env, locate_with_env, spawn_with_override};
+use buran_hub_client::locator::test_hooks::{
+    Env, locate_with_env, record_socket_if_alive, spawn_with_override,
+};
 use buran_hub_client::locator::{HubProvenance, locate};
 
 /// Binds a real unix socket at `path` and keeps it accepting for the test's
@@ -86,14 +88,32 @@ async fn env_var_used_when_no_explicit() {
 #[tokio::test]
 async fn locator_ignores_dead_pid_record() {
     let tmp = tempfile::tempdir().unwrap();
+    // Dead pid → the record's socket must be rejected outright.
     let record = tmp.path().join("hub.json");
     std::fs::write(
         &record,
         r#"{"socket": "/nonexistent/hub.sock", "pid": 999999999, "version": "1.0.0"}"#,
     )
     .unwrap();
+    assert_eq!(record_socket_if_alive(&record), None);
+
+    // Live pid (this process) → the socket path is surfaced.
+    let live = tmp.path().join("hub-live.json");
+    std::fs::write(
+        &live,
+        format!(
+            r#"{{"socket": "/tmp/live.sock", "pid": {}, "version": "1.0.0"}}"#,
+            std::process::id()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        record_socket_if_alive(&live),
+        Some(PathBuf::from("/tmp/live.sock"))
+    );
+
+    // End-to-end: dead pid → record socket skipped → private spawn of the stub.
     let stub = write_stub_hub(tmp.path());
-    // Dead pid → record socket is skipped → private spawn of the stub.
     let (conn, prov) = spawn_with_override(&record, &stub, &[]).await.unwrap();
     assert!(matches!(prov, HubProvenance::PrivateHub(_)));
     conn.close();
@@ -161,7 +181,6 @@ async fn systemd_fake_starts_hub() {
             home: Some(tmp.path().to_path_buf()),
             unit_dir: Some(unit_dir),
         },
-        tmp.path().join("fallback.sock"),
     )
     .await
     .unwrap();
