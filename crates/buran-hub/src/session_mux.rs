@@ -97,6 +97,9 @@ pub trait AgentLink: Send + Sync + 'static {
     /// Take the agent's update stream (once per agent connection).
     /// `None` when already taken.
     fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>>;
+
+    /// Ask the agent to abort its current turn (ACP `session/cancel`).
+    fn cancel(&self, session_id: String) -> BoxedAgentFuture<Result<(), String>>;
 }
 
 /// Per-session mux state.
@@ -110,15 +113,13 @@ struct SessionCore {
 }
 
 /// A pending permission question: the oneshot the winning reply resolves.
-/// The session id and original params are kept for the agent forward that
-/// follows the win (`request_permission` re-reads them after the oneshot
-/// fires) — the id key itself is the map key.
+/// The original params ride the oneshot so `request_permission` forwards
+/// exactly the broadcast question to the agent after the win — the
+/// request id itself is the map key.
 struct PendingPerm {
-    #[allow(dead_code)] // consumed by the Task 6 agent-forward path
-    session_id: String,
-    #[allow(dead_code)] // same as above
+    /// The broadcast question, forwarded to the agent after the win.
     params: PermissionRequestParams,
-    outcome_tx: oneshot::Sender<serde_json::Value>,
+    outcome_tx: oneshot::Sender<(serde_json::Value, PermissionRequestParams)>,
 }
 
 /// The session multiplexer. Cheap to clone; share across connection tasks.
@@ -192,9 +193,16 @@ impl SessionMux {
         self.default_agent.clone()
     }
 
-    /// Spawn the broadcast pump for a session at most once.
+    /// Spawn the broadcast pump for a session at most once. The
+    /// `pump_started` cell is set ONLY after a pump actually spawns, so a
+    /// subscribe that races ahead of `attach` (no agent yet) does not
+    /// permanently poison the session's pump.
+    ///
+    /// INVARIANT (M-3, no code change this round): with a single default
+    /// agent and take-once update streams, only the first pumping session
+    /// sees updates — Task 6 gives each session its own agent.
     async fn ensure_pump(&self, session_id: &str, core: &Arc<SessionCore>) {
-        if core.pump_started.set(()).is_err() {
+        if core.pump_started.get().is_some() {
             return;
         }
         let Some(agent) = self.agent_for(session_id).await else {
@@ -204,12 +212,15 @@ impl SessionMux {
             return;
         };
         let mux = self.clone();
-        let core = core.clone();
+        let pump_core = Arc::clone(core);
         tokio::spawn(async move {
             while let Some(update) = updates.recv().await {
-                mux.broadcast_to(&core, &update).await;
+                mux.broadcast_to(&pump_core, &update).await;
             }
         });
+        // Mark started only now: a concurrent racer that lost
+        // `take_updates` returns without poisoning the cell.
+        let _ = core.pump_started.set(());
     }
 
     /// Subscribe a client to a session's updates.
@@ -243,8 +254,14 @@ impl SessionMux {
 
     /// Broadcast a permission question to all subscribers and await the
     /// first `_buran/permissionReply`. The winner's outcome is the only
-    /// response the agent sees; the losing subscribers receive a
-    /// `_buran/permissionResolved` notification.
+    /// response the agent sees; ALL subscribers (winners and losers) then
+    /// receive a `_buran/permissionResolved` notification — including on
+    /// agent-forward failure, so no subscriber keeps a forever-unanswerable
+    /// prompt (I-1).
+    ///
+    /// INVARIANTS (no code change this round): the hub mints request ids
+    /// (M-2, Task 6); the turn lock is released if the prompt future is
+    /// dropped mid-turn — Task 6's supervisor must abort tracked turns.
     pub async fn request_permission(
         &self,
         session_id: &str,
@@ -256,7 +273,6 @@ impl SessionMux {
         self.pending_perms.lock().await.insert(
             params.request_id,
             PendingPerm {
-                session_id: session_id.to_string(),
                 params: params.clone(),
                 outcome_tx,
             },
@@ -271,32 +287,50 @@ impl SessionMux {
         )
         .await;
 
-        let outcome = outcome_rx.await.map_err(|_| MuxError::AlreadyResolved)?;
+        // First reply wins (the map removal in `permission_reply` is the
+        // atomic decision point). The params ride the oneshot so the
+        // forward uses exactly the broadcast question.
+        let (outcome, forwarded_params) =
+            outcome_rx.await.map_err(|_| MuxError::AlreadyResolved)?;
 
-        // First reply won: the agent gets exactly one response.
+        // Forward to the agent; on ANY exit path from here on, subscribers
+        // must learn the question is settled.
         let agent = self
             .agent_for(session_id)
             .await
-            .ok_or_else(|| MuxError::UnknownSession(session_id.to_string()))?;
-        agent
-            .request_permission(session_id.to_string(), params.clone(), outcome.clone())
-            .await
-            .map_err(MuxError::Agent)?;
+            .ok_or_else(|| MuxError::UnknownSession(session_id.to_string()));
+        let forward: Result<Result<serde_json::Value, String>, String> = match agent {
+            Ok(agent) => Ok(agent
+                .request_permission(session_id.to_string(), forwarded_params, outcome.clone())
+                .await),
+            Err(error) => Err(error.to_string()),
+        };
 
-        // Tell every subscriber (in particular the losers) that the
-        // question is settled.
+        // Tell every subscriber the question is settled — with the winning
+        // choice on success, or an error marker when the forward failed
+        // (subscribers must dismiss their pending prompt either way).
+        let settled_choice = match &forward {
+            Ok(Ok(_)) => outcome.clone(),
+            Ok(Err(error)) => serde_json::json!({ "error": error }),
+            Err(error) => serde_json::json!({ "error": error }),
+        };
         self.broadcast_to(
             &core,
             &serde_json::json!({
                 "method": PERMISSION_RESOLVED_METHOD,
                 "params": {
                     "requestId": params.request_id,
-                    "choice": outcome,
+                    "choice": settled_choice,
                 },
             }),
         )
         .await;
-        Ok(outcome)
+
+        match forward {
+            Ok(Ok(_)) => Ok(outcome),
+            Ok(Err(error)) => Err(MuxError::Agent(error)),
+            Err(error) => Err(MuxError::Agent(error)),
+        }
     }
 
     /// A subscriber's answer to a broadcast permission question. The first
@@ -314,7 +348,7 @@ impl SessionMux {
             .ok_or(MuxError::AlreadyResolved)?;
         // A send only fails when `request_permission` was dropped outright
         // (hub shutdown); removing the entry already closed the race.
-        let _ = pending.outcome_tx.send(outcome);
+        let _ = pending.outcome_tx.send((outcome, pending.params));
         Ok(())
     }
 
@@ -325,12 +359,17 @@ impl SessionMux {
     }
 
     /// Fan `update` out to a core's subscribers, dropping closed channels.
+    ///
+    /// Fan-out semantics (M-1): `try_send` against each subscriber's
+    /// bounded (256-slot) channel. A subscriber whose channel is FULL
+    /// silently skips THIS update (it is not evicted and keeps receiving
+    /// later ones); a subscriber whose channel is CLOSED is removed from
+    /// the fan-out entirely. Nothing here can stall the pump — backpressure
+    /// is the subscriber's problem.
     async fn broadcast_to(&self, core: &SessionCore, update: &serde_json::Value) {
         let mut subscribers = core.subscribers.lock().await;
         subscribers.retain(|_, tx| !tx.is_closed());
         for tx in subscribers.values() {
-            // Bounded channel with headroom; a full subscriber channel is
-            // dropped from the fan-out rather than stalling the pump.
             let _ = tx.try_send(update.clone());
         }
     }
@@ -361,6 +400,10 @@ impl AgentLink for NullAgent {
     fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
         None
     }
+
+    fn cancel(&self, _session_id: String) -> BoxedAgentFuture<Result<(), String>> {
+        Box::pin(async { Err("no agent".into()) })
+    }
 }
 
 #[cfg(test)]
@@ -377,6 +420,9 @@ mod tests {
         updates_rx: StdMutex<Option<mpsc::Receiver<serde_json::Value>>>,
         permission_answers: StdMutex<Vec<serde_json::Value>>,
         turn_delay: Duration,
+        /// Cancel flag: `prompt` polls it to end its turn early. Arc'd so
+        /// the prompt future can own a handle across awaits.
+        cancelled: Arc<StdMutex<bool>>,
     }
 
     impl MockAgent {
@@ -386,6 +432,7 @@ mod tests {
                 updates_tx: tx,
                 updates_rx: StdMutex::new(Some(rx)),
                 permission_answers: StdMutex::new(Vec::new()),
+                cancelled: Arc::new(StdMutex::new(false)),
                 turn_delay: Duration::from_millis(50),
             }
         }
@@ -403,8 +450,15 @@ mod tests {
         ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
             let tx = self.updates_tx.clone();
             let delay = self.turn_delay;
+            // The flag lives behind an Arc so the prompt future can own a
+            // handle across awaits; `cancel` sets it and each poll point
+            // in the turn checks it.
+            let cancelled = Arc::clone(&self.cancelled);
             Box::pin(async move {
                 for i in 1..=3 {
+                    if *cancelled.lock().unwrap() {
+                        return Ok(serde_json::json!({ "stopReason": "cancelled" }));
+                    }
                     let _ = tx
                         .send(serde_json::json!({
                             "sessionUpdate": "agent_message_chunk",
@@ -413,6 +467,10 @@ mod tests {
                         .await;
                 }
                 tokio::time::sleep(delay).await;
+                // A cancel that lands during the delay ends the turn early.
+                if *cancelled.lock().unwrap() {
+                    return Ok(serde_json::json!({ "stopReason": "cancelled" }));
+                }
                 Ok(serde_json::json!({ "stopReason": "end_turn" }))
             })
         }
@@ -432,6 +490,11 @@ mod tests {
 
         fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
             self.updates_rx.lock().unwrap().take()
+        }
+
+        fn cancel(&self, _session_id: String) -> BoxedAgentFuture<Result<(), String>> {
+            *self.cancelled.lock().unwrap() = true;
+            Box::pin(async { Ok(()) })
         }
     }
 
@@ -548,6 +611,68 @@ mod tests {
         // A late reply for the same id is rejected.
         let err = mux.permission_reply(7, deny()).await.unwrap_err();
         assert!(matches!(err, MuxError::AlreadyResolved));
+    }
+
+    #[tokio::test]
+    async fn forward_failure_still_broadcasts_resolved_marker() {
+        // An unattached mux has no default agent, so after the reply wins,
+        // the agent forward fails (UnknownSession path).
+        let mux = Arc::new(SessionMux::unattached());
+        let mut s1 = mux.subscribe("s1", client_ref("c1")).await;
+
+        // The forward fails because the mux is unattached (`agent_for`
+        // returns None after the win).
+        let request = {
+            let mux = mux.clone();
+            tokio::spawn(async move { mux.request_permission("s1", params(9)).await })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        mux.permission_reply(9, allow_once()).await.unwrap();
+
+        // The caller sees the forward error...
+        assert!(request.await.unwrap().is_err());
+
+        // ...but the subscriber still learns the question is settled, with
+        // an error marker instead of a choice — no forever-pending prompt.
+        let resolved = wait_for_resolved(&mut s1, 9).await;
+        assert!(
+            resolved["params"]["choice"].get("error").is_some(),
+            "expected error marker, got {resolved}"
+        );
+    }
+
+    #[tokio::test]
+    async fn subscribe_before_attach_pumps_after_attach() {
+        // I-2 regression: subscribing before any agent exists must not
+        // poison the session's pump — after attach, updates flow.
+        let mux = Arc::new(SessionMux::unattached());
+        let mut s1 = mux.subscribe("s1", client_ref("c1")).await;
+        mux.attach("s1", Arc::new(MockAgent::new())).await;
+        mux.prompt("s1", vec![text_block("late attach")])
+            .await
+            .unwrap();
+        let updates = collect(&mut s1, 3).await;
+        assert_eq!(updates[0]["sessionUpdate"], "agent_message_chunk");
+    }
+
+    #[tokio::test]
+    async fn cancel_terminates_the_turn_early() {
+        let mock = Arc::new(MockAgent::new());
+        let mux = Arc::new(SessionMux::with_default(mock.clone()));
+        let _s = mux.subscribe("s1", client_ref("c1")).await;
+        let turn = {
+            let mux = mux.clone();
+            tokio::spawn(async move { mux.prompt("s1", vec![text_block("long")]).await })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        mux.agent_for("s1")
+            .await
+            .unwrap()
+            .cancel("s1".into())
+            .await
+            .unwrap();
+        let result = turn.await.unwrap().unwrap();
+        assert_eq!(result["stopReason"], "cancelled");
     }
 
     #[tokio::test]
