@@ -124,7 +124,7 @@ pub async fn resolve_socket(
         }
     }
     // 2. systemd attempt, then re-check (same polling as `locate`).
-    if systemd_probe(&record, explicit).await {
+    if try_systemd_start(&Env::default()).await {
         for path in &candidates {
             if SocketConnection::connect_unix(path).await.is_ok() {
                 return Ok((path.clone(), HubProvenance::SystemdHub));
@@ -141,15 +141,6 @@ pub async fn resolve_socket(
     Err(LocateError::SpawnTimeout {
         path: socket.display().to_string(),
     })
-}
-
-/// Fire the systemd start attempt once (probe semantics of `locate`; no
-/// candidate polling here — the caller re-checks).
-async fn systemd_probe(_record: &Path, _explicit: Option<&Path>) -> bool {
-    // Kept minimal for v1: the bridge's default path is the common
-    // explicit-socket / already-running-hub case; systemd-start falls back
-    // to a private spawn when it does not light up here.
-    false
 }
 
 /// Injectable core (paths only): candidates are tried in order, then
