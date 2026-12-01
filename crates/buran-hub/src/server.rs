@@ -146,10 +146,17 @@ async fn shutdown_signal() {
 }
 
 /// Global id source for hub→client JSON-RPC requests (fs/terminal
-/// delegation). Distinct from per-connection client request ids only for
-/// readability; correlation is per connection anyway.
+/// delegation). The id space is OFFSET from subscriber-initiated ids: a
+/// subscriber's own request ids start at 1, so a method-less message with a
+/// small id must NEVER be consulted against the delegation pending map
+/// (before the offset, subscriber id 1 in flight collided with hub
+/// delegation id 1 and the subscriber's response was swallowed by the
+/// delegation waiter).
+pub const HUB_RPC_ID_OFFSET: u64 = 1_000_000;
+
 fn next_rpc_id() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    static NEXT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(HUB_RPC_ID_OFFSET);
     NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
@@ -186,31 +193,57 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
     let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
 
     loop {
-        // Drain whatever the responder queued (fast, non-blocking) before
-        // blocking on the socket read. An empty queue (`Empty`) is the
-        // normal case — NOT an end-of-connection signal; only a closed
-        // channel (`Disconnected`) ends the loop, and that coincides with
-        // this task ending anyway.
-        while let Ok(ToClient::Request { frame, reply_tx }) = from_responder.try_recv() {
-            let request_id = extract_request_id(&frame);
-            if let Ok(mut p) = pending.lock() {
-                p.insert(request_id, reply_tx);
+        // BOTH directions wait concurrently: a delegation request enqueued
+        // while this loop is parked in the socket read must still go out
+        // promptly (an idle-but-healthy subscriber must not stall the
+        // delegation for DELEGATION_TIMEOUT just because it sends nothing).
+        let incoming = tokio::select! {
+            queued = from_responder.recv() => {
+                match queued {
+                    Some(ToClient::Request { frame, reply_tx }) => {
+                        let request_id = match extract_request_id(&frame) {
+                            Some(id) => id,
+                            None => {
+                                // Malformed frame: fail this attempt
+                                // honestly rather than correlating id 0.
+                                let _ = reply_tx.send(Err(
+                                    "delegation frame failed to serialize".into(),
+                                ));
+                                continue;
+                            }
+                        };
+                        if let Ok(mut p) = pending.lock() {
+                            p.insert(request_id, reply_tx);
+                        }
+                        // Bounded write: a stuck subscriber fails its own
+                        // delegation attempt instead of stalling this loop
+                        // forever.
+                        let write = framing::write_frame(&mut writer, &frame);
+                        if tokio::time::timeout(crate::capabilities::DELEGATION_TIMEOUT, write)
+                            .await
+                            .is_err()
+                            && let Some(reply_tx) = take_pending(&pending, request_id)
+                        {
+                            let _ = reply_tx.send(Err("write to subscriber timed out".into()));
+                        }
+                        // Serve the next event immediately.
+                        continue;
+                    }
+                    // Responder senders dropped: no more delegation
+                    // requests; keep serving subscriber traffic.
+                    None => None,
+                }
             }
-            // Bounded write: a stuck subscriber fails its own delegation
-            // attempt instead of stalling this loop forever.
-            let write = framing::write_frame(&mut writer, &frame);
-            if tokio::time::timeout(crate::capabilities::DELEGATION_TIMEOUT, write)
-                .await
-                .is_err()
-                && let Some(reply_tx) = take_pending(&pending, request_id)
-            {
-                let _ = reply_tx.send(Err("write to subscriber timed out".into()));
-            }
-        }
+            frame = framing::read_frame(&mut reader) => match frame {
+                Ok(p) => Some(p),
+                Err(_) => break,
+            },
+        };
 
-        let payload = match framing::read_frame(&mut reader).await {
-            Ok(p) => p,
-            Err(_) => break,
+        let payload = match incoming {
+            Some(p) => p,
+            // Channel closed mid-loop: nothing more to proxy.
+            None => break,
         };
         let message: serde_json::Value = match serde_json::from_slice(&payload) {
             Ok(v) => v,
@@ -220,9 +253,17 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
             }
         };
 
-        // A response to a hub→client delegation request?
+        // A response to a hub→client delegation request? Only ids in the
+        // hub's OFFSET id space can be delegation correlations — a
+        // subscriber response carrying its own small id (its own request
+        // id space) must flow to the dispatch path untouched, never be
+        // consumed by the pending map.
         if message.get("method").is_none() {
-            if let Some(request_id) = message.get("id").and_then(|i| i.as_u64()) {
+            if let Some(request_id) = message
+                .get("id")
+                .and_then(|i| i.as_u64())
+                .filter(|id| *id >= HUB_RPC_ID_OFFSET)
+            {
                 let result = if let Some(err) = message.get("error") {
                     Err(err.to_string())
                 } else {
@@ -236,7 +277,7 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
                 }
                 continue;
             }
-            // A response with no in-flight id: ignore (late reply after a
+            // A response with no hub-range id: ignore (late reply after a
             // timeout already failed the attempt).
             continue;
         }
@@ -327,11 +368,13 @@ fn make_responder(
 }
 
 /// Pull the numeric id out of an already-serialized request envelope.
-fn extract_request_id(frame: &[u8]) -> u64 {
+/// `None` for malformed frames — never correlate id 0 (a malformed frame
+/// must fail its own delegation attempt, not hijack a hypothetical slot).
+fn extract_request_id(frame: &[u8]) -> Option<u64> {
     serde_json::from_slice::<serde_json::Value>(frame)
-        .ok()
-        .and_then(|v| v.get("id").and_then(|i| i.as_u64()))
-        .unwrap_or(0)
+        .ok()?
+        .get("id")?
+        .as_u64()
 }
 
 /// Remove and return one pending reply slot.
@@ -515,7 +558,186 @@ async fn mint_session_id(conn: &Arc<Mutex<PerConnection>>) -> String {
 mod tests {
     use super::*;
 
+    use buran_hub_client::framing;
     use buran_hub_client::transport::SocketConnection;
+
+    /// A subscriber half speaking hub framing over an in-process socket
+    /// pair (no tempdir, no real accept loop).
+    struct TestSubscriber {
+        stream: tokio::net::UnixStream,
+    }
+
+    impl TestSubscriber {
+        async fn write_frame(&mut self, payload: &[u8]) {
+            framing::write_frame(&mut self.stream, payload)
+                .await
+                .unwrap();
+        }
+
+        async fn read_frame(&mut self) -> serde_json::Value {
+            let frame = framing::read_frame(&mut self.stream).await.unwrap();
+            serde_json::from_slice(&frame).unwrap()
+        }
+
+        /// Perform the `b'J'` dialect handshake as the client side.
+        async fn handshake(&mut self) {
+            use tokio::io::AsyncWriteExt;
+            self.stream
+                .write_all(&[framing::DIALECT_BYTE])
+                .await
+                .unwrap();
+            let mut answer = [0u8; 1];
+            tokio::io::AsyncReadExt::read_exact(&mut self.stream, &mut answer)
+                .await
+                .unwrap();
+            assert_eq!(answer[0], framing::DIALECT_BYTE);
+        }
+    }
+
+    /// Spawn `serve_connection` over a socket pair with a fresh HubState;
+    /// returns (state, subscriber end). `serve_connection` performs the
+    /// handshake on its end.
+    async fn paired_subscriber() -> (HubState, TestSubscriber) {
+        let (hub_end, sub_end) = tokio::net::UnixStream::pair().unwrap();
+        let state = HubState::new(crate::registry::Registry::new().handle());
+        tokio::spawn(serve_connection(hub_end, state.clone()));
+        let mut sub = TestSubscriber { stream: sub_end };
+        sub.handshake().await;
+        (state, sub)
+    }
+
+    /// Register the subscriber as the sole fs delegate, the way a real
+    /// `initialize` does (bound responder reachable through the delegator).
+    async fn initialize_fs_subscriber(sub: &mut TestSubscriber) {
+        sub.write_frame(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": 1,
+                    "clientCapabilities": {"fs": {"readTextFile": true}}}
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await;
+        let reply = sub.read_frame().await;
+        assert_eq!(reply["id"], 1);
+    }
+
+    /// Idle subscriber: the hub-initiated delegation request must be
+    /// written to the socket PROMPTLY (far inside DELEGATION_TIMEOUT)
+    /// even though the subscriber sends nothing after `initialize`.
+    /// Regression: the loop parked in `read_frame` and only drained the
+    /// delegation queue when the subscriber happened to send, stalling
+    /// healthy idle subscribers to timeout.
+    #[tokio::test]
+    async fn idle_subscriber_receives_delegation_promptly() {
+        let (state, mut sub) = paired_subscriber().await;
+        initialize_fs_subscriber(&mut sub).await;
+
+        // Fire the delegation concurrently; it will time out (the
+        // subscriber never answers), which is the slow part we must NOT
+        // gate the request write behind.
+        let delegating = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                state
+                    .delegator
+                    .fs_read("s1", "/tmp/a.txt")
+                    .await
+                    .unwrap_err()
+            })
+        };
+        let request =
+            tokio::time::timeout(std::time::Duration::from_millis(1500), sub.read_frame())
+                .await
+                .expect("delegation request never reached the idle subscriber");
+        assert_eq!(request["method"], "fs/read_text_file");
+        assert!(
+            request["id"].as_u64().unwrap() >= HUB_RPC_ID_OFFSET,
+            "hub-initiated ids live in the offset id space"
+        );
+        delegating.abort();
+    }
+
+    /// Concurrent collision: the subscriber's OWN request id 1 is in
+    /// flight while a hub delegation (offset id 1_000_001) fires; the
+    /// subscriber's response must be routed to its dispatch reply, NOT
+    /// consumed by the delegation waiter (and vice versa).
+    #[tokio::test]
+    async fn subscriber_and_hub_ids_do_not_collide() {
+        let (state, mut sub) = paired_subscriber().await;
+        initialize_fs_subscriber(&mut sub).await;
+
+        // Subscriber fires its own request id 1 — one that the hub
+        // dispatch handles slowly? All dispatch arms are fast; use
+        // `session/prompt` on an unknown session... also fast. Instead:
+        // the collision scenario is about RESPONSE ROUTING, so we can
+        // interleave: subscriber sends its id-1 request, then the hub
+        // fires a delegation; the subscriber then answers the DELEGATION
+        // and receives the reply for its own id 1.
+        sub.write_frame(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1,
+                "method": "session/new", "params": {"cwd": "/tmp"}
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await;
+        // Hub-side delegation while the subscriber's id-1 request is
+        // being processed (its response not yet written).
+        let delegating = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                // Answer the delegation request when it arrives, with the
+                // HUB id, and observe the resolved contents.
+                state.delegator.fs_read("s1", "/tmp/b.txt").await
+            })
+        };
+
+        // First frame back is EITHER the session/new reply or the
+        // delegation request — both must arrive; the delegation answer we
+        // send must carry the HUB id (offset space) so routing is exact.
+        let mut got_session_reply = false;
+        let mut got_delegation = false;
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(3), sub.read_frame())
+                .await
+                .expect("frames stalled");
+            if frame.get("method").is_some() {
+                let id = frame["id"].as_u64().expect("delegation id");
+                assert!(id >= HUB_RPC_ID_OFFSET, "delegation id in hub space");
+                got_delegation = true;
+                // Answer it; the result flows to the delegator waiter.
+                sub.write_frame(
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": "delegated-contents"
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .await;
+            } else if frame["id"] == 1 && frame.get("method").is_none() {
+                // The subscriber's own reply. Before the offset fix, this
+                // could be swallowed by the delegation pending map if the
+                // hub had fired delegation id 1.
+                assert!(
+                    frame.get("result").is_some(),
+                    "subscriber's own id-1 reply must not be an error: {frame}"
+                );
+                got_session_reply = true;
+            }
+        }
+        assert!(got_session_reply, "subscriber's own reply arrived");
+        assert!(got_delegation, "hub delegation request arrived");
+        let contents = tokio::time::timeout(std::time::Duration::from_secs(3), delegating)
+            .await
+            .expect("delegation never resolved")
+            .unwrap()
+            .expect("delegation answered");
+        assert_eq!(contents, "\"delegated-contents\"");
+    }
 
     /// A subscriber's `initialize` with fs client capabilities registers
     /// it with the delegator: `has_fs_delegate()` flips, and the
