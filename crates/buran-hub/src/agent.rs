@@ -53,7 +53,7 @@ type ReadySlot = std::sync::Arc<
     std::sync::Mutex<
         Option<
             tokio::sync::oneshot::Sender<
-                Result<ConnectionTo<agent_client_protocol::Agent>, String>,
+                Result<(ConnectionTo<agent_client_protocol::Agent>, String), String>,
             >,
         >,
     >,
@@ -66,6 +66,10 @@ type ReadySlot = std::sync::Arc<
 pub struct AgentProcess {
     pub connection: ConnectionTo<agent_client_protocol::Agent>,
     pub updates: mpsc::Receiver<SessionNotification>,
+    /// The agent's own ACP session id (its transcript uuidv7). The hub
+    /// addresses sessions by ITS ids, so every request is translated
+    /// hub→agent and every notification agent→hub (see `ProcessLink`).
+    pub agent_session_id: String,
 }
 
 /// Assemble the agent's selection arguments. Pure so the arg shape is
@@ -122,7 +126,7 @@ pub async fn spawn_agent(
     // this take-once slot (first send wins; both the main_fn and the task
     // wrapper report).
     let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<
-        Result<ConnectionTo<agent_client_protocol::Agent>, String>,
+        Result<(ConnectionTo<agent_client_protocol::Agent>, String), String>,
     >();
     let main_fn_slot: ReadySlot = std::sync::Arc::new(std::sync::Mutex::new(Some(ready_tx)));
     let wrapper_slot: ReadySlot = main_fn_slot.clone();
@@ -163,11 +167,17 @@ pub async fn spawn_agent(
                         .client_capabilities(advertised.clone());
                     connection.send_request(init).block_task().await?;
 
+                    // The agent MINTS its own session id (its transcript
+                    // uuidv7); the hub's session id is a DIFFERENT
+                    // namespace. Capture the agent's id at handshake so
+                    // ProcessLink can translate hub→agent on requests and
+                    // agent→hub on notifications.
                     let request = NewSessionRequest::new(cwd.to_path_buf());
-                    connection.send_request(request).block_task().await?;
+                    let new_session = connection.send_request(request).block_task().await?;
+                    let agent_session = new_session.session_id.0.to_string();
 
                     if let Some(tx) = main_fn_slot.lock().unwrap().take() {
-                        let _ = tx.send(Ok(connection.clone()));
+                        let _ = tx.send(Ok((connection.clone(), agent_session)));
                     }
 
                     // Park until the child exits: returning tears the
@@ -190,11 +200,12 @@ pub async fn spawn_agent(
         .map_err(|_| AgentError::Timeout)?
         .map_err(|_| AgentError::Handshake("connection dropped before ready".into()))?;
 
-    let connection = outcome.map_err(AgentError::Handshake)?;
+    let (connection, agent_session_id) = outcome.map_err(AgentError::Handshake)?;
 
     Ok(AgentProcess {
         connection,
         updates: update_rx,
+        agent_session_id,
     })
 }
 
@@ -203,21 +214,62 @@ pub async fn spawn_agent(
 /// SDK's `args()` APPENDS, so `agent_args` must not repeat it) plus its
 /// cwd. `resume` is the hub session id: the fresh child replays the
 /// stored ATIF transcript on `session/load` (Task 9 resurrection).
+/// `resume = None` is the FRESH-SESSION spawn (Task 13): `session/new`
+/// starts the child without `--resume` — the transcript does not exist
+/// yet, and the child mints its own at its `session/new` handshake.
 pub async fn spawn_process(
     entry: &crate::registry::SessionEntry,
     delegator: &crate::capabilities::Delegator,
     bundled_fs_fallback: bool,
+    death: Option<tokio::sync::broadcast::Sender<String>>,
+) -> Result<std::sync::Arc<ProcessLink>, AgentError> {
+    spawn_process_with(
+        entry,
+        delegator,
+        bundled_fs_fallback,
+        Some(&entry.id),
+        death,
+    )
+    .await
+}
+
+/// `spawn_process` with an explicit resume choice (the fresh-session
+/// spawn passes `None`).
+pub async fn spawn_process_with(
+    entry: &crate::registry::SessionEntry,
+    delegator: &crate::capabilities::Delegator,
+    bundled_fs_fallback: bool,
+    resume: Option<&str>,
+    death: Option<tokio::sync::broadcast::Sender<String>>,
 ) -> Result<std::sync::Arc<ProcessLink>, AgentError> {
     let cwd = std::path::PathBuf::from(&entry.cwd);
     let process = spawn_agent(
         &cwd,
-        Some(&entry.id),
+        resume,
         &entry.agent_bin,
         delegator,
         bundled_fs_fallback,
     )
     .await?;
-    Ok(std::sync::Arc::new(ProcessLink::new(process)))
+    // Child-death watcher (Task 13): the SDK publishes every
+    // termination (crash, clean EOF, kill) on `terminated()`. Announcing
+    // through the mux's death channel is what lets the hub flip the
+    // registry to Dead and free the session for `session/load` WITHOUT
+    // a prompt having to fail first — the spec's "killing an agent
+    // process produces a Dead entry" verbatim.
+    if let Some(death) = death {
+        let watcher = process.connection.clone();
+        let hub_session_id = entry.id.clone();
+        tokio::spawn(async move {
+            let termination = watcher.terminated().await;
+            tracing::debug!(session_id = %hub_session_id, ?termination, "agent death watcher fired");
+            let _ = death.send(hub_session_id);
+        });
+    }
+    Ok(std::sync::Arc::new(ProcessLink::with_hub_session(
+        process,
+        entry.id.clone(),
+    )))
 }
 
 /// The mux-facing adapter over a real spawned [`AgentProcess`]: typed ACP
@@ -226,13 +278,33 @@ pub async fn spawn_process(
 pub struct ProcessLink {
     connection: ConnectionTo<agent_client_protocol::Agent>,
     updates: StdMutex<Option<mpsc::Receiver<SessionNotification>>>,
+    /// The agent's session id (fixed for the life of this child).
+    agent_session_id: String,
+    /// The hub-side session id this link serves (requests carry it; the
+    /// update pump stamps it onto every rewritten notification).
+    hub_session_id: String,
 }
 
 impl ProcessLink {
-    fn new(process: AgentProcess) -> Self {
+    /// The session id on the WIRE (hub session → agent session): the
+    /// child only knows its own transcript id; the hub id exists only in
+    /// the hub's maps.
+    fn wire_session(&self, _hub_session_id: &str) -> String {
+        self.agent_session_id.clone()
+    }
+}
+
+impl ProcessLink {
+    /// The production constructor: carries the HUB session id this link
+    /// serves, so the update pump can rewrite the agent's notifications
+    /// (which carry the AGENT's session id) back into the hub namespace
+    /// the clients subscribed under.
+    pub fn with_hub_session(process: AgentProcess, hub_session_id: String) -> Self {
         Self {
             connection: process.connection,
             updates: StdMutex::new(Some(process.updates)),
+            agent_session_id: process.agent_session_id,
+            hub_session_id,
         }
     }
 }
@@ -244,6 +316,8 @@ impl crate::session_mux::AgentLink for ProcessLink {
         blocks: Vec<serde_json::Value>,
     ) -> crate::session_mux::BoxedAgentFuture<Result<serde_json::Value, String>> {
         let connection = self.connection.clone();
+        // Hub id in, AGENT id on the wire (the child only knows its own).
+        let session_id = self.wire_session(&session_id);
         Box::pin(async move {
             // Blocks arrive as loose JSON; v1 prompts are text-content
             // blocks, so re-shape with the typed constructor where the
@@ -270,6 +344,7 @@ impl crate::session_mux::AgentLink for ProcessLink {
         outcome: serde_json::Value,
     ) -> crate::session_mux::BoxedAgentFuture<Result<serde_json::Value, String>> {
         let connection = self.connection.clone();
+        let session_id = self.wire_session(&session_id);
         Box::pin(async move {
             // The hub broadcast a normalized question; answer it with the
             // typed request carrying the winning outcome as its option.
@@ -293,13 +368,19 @@ impl crate::session_mux::AgentLink for ProcessLink {
     fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
         let mut rx = self.updates.lock().expect("updates lock").take()?;
         let (tx, out) = mpsc::channel(256);
+        // Namespace translation (Task 13): the agent signs every
+        // notification with ITS session id; subscribers filtered by the
+        // HUB id. Rewrite `sessionId` (flat `SessionNotification`
+        // serialization) to the hub id — one fixed mapping per link.
+        let hub_session_id = self.hub_session_id.clone();
         tokio::spawn(async move {
             while let Some(notification) = rx.recv().await {
                 // A serialize failure drops one update rather than
                 // killing the pump; a closed sink means the owner
                 // stopped reading (pump replaced after a load) — stop.
                 match serde_json::to_value(&notification) {
-                    Ok(value) => {
+                    Ok(mut value) => {
+                        value["sessionId"] = serde_json::json!(hub_session_id.clone());
                         if tx.send(value).await.is_err() {
                             break;
                         }
@@ -316,10 +397,37 @@ impl crate::session_mux::AgentLink for ProcessLink {
         session_id: String,
     ) -> crate::session_mux::BoxedAgentFuture<Result<(), String>> {
         let connection = self.connection.clone();
+        let session_id = self.wire_session(&session_id);
         Box::pin(async move {
             connection
                 .send_notification(CancelNotification::new(SessionId::new(session_id)))
                 .map_err(|e| e.to_string())
+        })
+    }
+
+    fn forward_method(
+        &self,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> crate::session_mux::BoxedAgentFuture<Result<(), String>> {
+        let connection = self.connection.clone();
+        let method = method.to_string();
+        let params = params.clone();
+        Box::pin(async move {
+            // Untyped round-trip: the SDK's raw request carries any
+            // method; the agent's typed handlers answer
+            // `session/set_mode` (the v1 dialect has no
+            // `session/set_model` request type — buran extension — so an
+            // untyped forward is the only honest transport for it).
+            let untyped = agent_client_protocol::UntypedMessage::new(&method, params)
+                .map_err(|e| e.to_string())?;
+            let response = connection
+                .send_request(untyped)
+                .block_task()
+                .await
+                .map_err(|e| e.to_string())?;
+            drop(response);
+            Ok(())
         })
     }
 }
