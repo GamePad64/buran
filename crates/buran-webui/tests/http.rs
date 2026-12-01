@@ -335,6 +335,57 @@ async fn token_configured_accepts_bearer_and_query() {
 }
 
 #[tokio::test]
+async fn token_accepts_lowercase_bearer_scheme() {
+    // RFC 9110 §11.2: the auth-scheme is case-insensitive.
+    let mut st = test_state().await;
+    st.web_token = Some("sekrit".into());
+    let app = buran_webui::router(st.clone());
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions")
+                .header("Authorization", "bearer sekrit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    // Mixed case too.
+    let app = buran_webui::router(st);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions")
+                .header("Authorization", "BEARER sekrit")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn token_query_value_is_percent_decoded() {
+    let mut st = test_state().await;
+    // A token with characters that must be escaped in a query string.
+    st.web_token = Some("s k/rit%2".into());
+    let app = buran_webui::router(st);
+    let res = app
+        .oneshot(
+            Request::builder()
+                // %20→space, %2F→slash, trailing %25→% (invalid-pair pass-through check).
+                .uri("/api/sessions?token=s%20k%2Frit%252")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn token_configured_statics_stay_open_but_ws_gated() {
     let mut st = test_state().await;
     st.web_token = Some("sekrit".into());
