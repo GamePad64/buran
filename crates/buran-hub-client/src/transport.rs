@@ -1,0 +1,247 @@
+//! Unix-socket transport for hub clients (TUI, WebUI bridge).
+//!
+//! `HubConnection` pairs a framed JSON writer with a reader pump: `send`
+//! writes a request and waits for the matching response id; `next_update`
+//! surfaces notifications (`session/update`-shaped) tagged with their
+//! session id. Tests use in-memory duplex streams; real sockets arrive with
+//! the hub server (Task 3/4).
+
+use std::path::Path;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::net::UnixStream;
+use tokio::sync::mpsc;
+
+use crate::framing;
+use crate::protocol::HubRequest;
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConnectError {
+    #[error("failed to connect to hub socket at {path}: {source}")]
+    Connect {
+        path: String,
+        source: std::io::Error,
+    },
+    #[error("hub closed the connection during dialect handshake")]
+    Handshake,
+}
+
+/// A `session/update`-shaped notification tagged with its session id.
+#[derive(Debug, Clone)]
+pub struct HubUpdate {
+    pub session_id: String,
+    pub payload: serde_json::Value,
+}
+
+enum Event {
+    Response(serde_json::Value),
+    Update(HubUpdate),
+}
+
+/// Minimal framed-JSON connection to the hub.
+pub struct HubConnection<W: AsyncWriteExt + Unpin + Send> {
+    writer: WriteHalf<W>,
+    next_id: i64,
+    events: mpsc::Receiver<Event>,
+}
+
+/// Connection over a real unix socket (production).
+pub type SocketConnection = HubConnection<UnixStream>;
+
+impl<W: AsyncWriteExt + Unpin + Send> HubConnection<W> {
+    /// Send a request and await the correlated JSON-RPC response result.
+    pub async fn send(&mut self, req: HubRequest) -> anyhow::Result<serde_json::Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let mut envelope = serde_json::to_value(&req)?;
+        envelope["jsonrpc"] = serde_json::json!("2.0");
+        envelope["id"] = serde_json::json!(id);
+        let payload = serde_json::to_vec(&envelope)?;
+        framing::write_frame(&mut self.writer, &payload).await?;
+        loop {
+            match self.events.recv().await {
+                Some(Event::Response(v)) => {
+                    if v.get("id") == Some(&serde_json::json!(id)) {
+                        if let Some(err) = v.get("error") {
+                            anyhow::bail!("hub request failed: {err}");
+                        }
+                        return Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null));
+                    }
+                    // A response for an earlier, already-abandoned request;
+                    // v1 has only one in-flight request, so this is not reachable.
+                }
+                Some(Event::Update(_)) => continue,
+                None => anyhow::bail!("hub connection closed"),
+            }
+        }
+    }
+
+    /// Read the next notification update, or `None` when the hub disconnects.
+    pub async fn next_update(&mut self) -> Option<HubUpdate> {
+        loop {
+            match self.events.recv().await {
+                Some(Event::Update(u)) => return Some(u),
+                Some(Event::Response(_)) => continue,
+                None => return None,
+            }
+        }
+    }
+
+    /// Close the connection.
+    pub fn close(self) {}
+}
+
+impl SocketConnection {
+    /// Connect over a unix socket, performing the `b'J'` dialect handshake.
+    pub async fn connect_unix(path: &Path) -> Result<SocketConnection, ConnectError> {
+        let mut stream =
+            UnixStream::connect(path)
+                .await
+                .map_err(|source| ConnectError::Connect {
+                    path: path.display().to_string(),
+                    source,
+                })?;
+        stream
+            .write_all(&[framing::DIALECT_BYTE])
+            .await
+            .map_err(|_| ConnectError::Handshake)?;
+        let mut answer = [0u8; 1];
+        stream
+            .read_exact(&mut answer)
+            .await
+            .map_err(|_| ConnectError::Handshake)?;
+        if answer[0] != framing::DIALECT_BYTE {
+            return Err(ConnectError::Handshake);
+        }
+        let (reader, writer) = tokio::io::split(stream);
+        let events = spawn_pump(reader);
+        Ok(SocketConnection {
+            writer,
+            next_id: 1,
+            events,
+        })
+    }
+}
+
+impl HubConnection<tokio::io::DuplexStream> {
+    /// In-memory pair for tests: `((connection, pump handle), mock hub)`.
+    pub fn pair() -> (
+        (HubConnection<tokio::io::DuplexStream>, PumpHandle),
+        MockHub,
+    ) {
+        let (client_side, hub_side) = tokio::io::duplex(64);
+        let (_cr, cw) = tokio::io::split(client_side);
+        let (hr, hw) = tokio::io::split(hub_side);
+        let conn = HubConnection {
+            writer: cw,
+            next_id: 1,
+            events: spawn_pump(_cr),
+        };
+        (
+            (conn, PumpHandle::default()),
+            MockHub {
+                reader: hr,
+                writer: hw,
+            },
+        )
+    }
+}
+
+/// Spawn the reader pump: decodes frames and routes responses vs updates.
+fn spawn_pump<R>(mut reader: ReadHalf<R>) -> mpsc::Receiver<Event>
+where
+    R: AsyncRead + Unpin + Send + 'static,
+{
+    let (tx, rx) = mpsc::channel(64);
+    tokio::spawn(async move {
+        while let Ok(frame) = framing::read_frame(&mut reader).await {
+            let v: serde_json::Value =
+                serde_json::from_slice(&frame).unwrap_or(serde_json::Value::Null);
+            let event = if v.get("method").is_some() {
+                let session_id = v["params"]["sessionId"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                Event::Update(HubUpdate {
+                    session_id,
+                    payload: v,
+                })
+            } else {
+                Event::Response(v)
+            };
+            if tx.send(event).await.is_err() {
+                break;
+            }
+        }
+    });
+    rx
+}
+
+/// Keeps the connection's reader pump alive; dropping the connection's
+/// receiver ends it naturally, this type only names the other half in `pair`.
+#[derive(Default)]
+pub struct PumpHandle {
+    _private: (),
+}
+
+/// Mock hub endpoint for in-memory tests: read requests, write frames.
+pub struct MockHub {
+    reader: ReadHalf<tokio::io::DuplexStream>,
+    writer: WriteHalf<tokio::io::DuplexStream>,
+}
+
+impl MockHub {
+    pub async fn read_frame(&mut self) -> anyhow::Result<Vec<u8>> {
+        Ok(framing::read_frame(&mut self.reader).await?)
+    }
+
+    pub async fn write_frame(&mut self, payload: &[u8]) -> anyhow::Result<()> {
+        Ok(framing::write_frame(&mut self.writer, payload).await?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn send_round_trips_request() {
+        let ((mut conn, _handle), mut hub) = HubConnection::pair();
+        tokio::spawn(async move {
+            let frame = hub.read_frame().await.unwrap();
+            let req: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+            let resp = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": req["id"],
+                "result": {"sessions": []}
+            });
+            hub.write_frame(&serde_json::to_vec(&resp).unwrap())
+                .await
+                .unwrap();
+        });
+        let result = conn.send(HubRequest::ListSessions).await.unwrap();
+        assert_eq!(result["sessions"], serde_json::json!([]));
+    }
+
+    #[tokio::test]
+    async fn next_update_yields_notification() {
+        let ((mut conn, _handle), mut hub) = HubConnection::pair();
+        tokio::spawn(async move {
+            let update = serde_json::json!({
+                "jsonrpc": "2.0",
+                "method": "session/update",
+                "params": {
+                    "sessionId": "s1",
+                    "update": {"sessionUpdate": "agent_message_chunk"}
+                }
+            });
+            hub.write_frame(&serde_json::to_vec(&update).unwrap())
+                .await
+                .unwrap();
+        });
+        let update = conn.next_update().await;
+        assert!(update.is_some());
+        let HubUpdate { session_id, .. } = update.unwrap();
+        assert_eq!(session_id, "s1");
+    }
+}

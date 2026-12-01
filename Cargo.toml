@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/buran", "crates/buran-core", "crates/buran-tui"]
+members = ["crates/buran", "crates/buran-core", "crates/buran-tui", "crates/buran-hub-client"]
 
 [workspace.package]
 version = "1.11.0"
@@ -9,7 +9,7 @@ license = "MIT"
 repository = "https://github.com/GamePad64/buran"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal", "net"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"

@@ -467,6 +467,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "buran-hub-client"
+version = "1.11.0"
+dependencies = [
+ "anyhow",
+ "serde",
+ "serde_json",
+ "thiserror 2.0.21",
+ "tokio",
+]
+
+[[package]]
 name = "buran-tui"
 version = "1.11.0"
 dependencies = [

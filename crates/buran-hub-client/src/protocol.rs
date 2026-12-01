@@ -1,0 +1,121 @@
+//! Hub protocol types: JSON-RPC envelopes over the hub socket.
+//!
+//! v1 dialect is length-delimited JSON (see `framing`). Requests serialize as
+//! JSON-RPC envelopes (`method` + `params`, camelCase fields) so the hub can
+//! forward them nearly verbatim to attached agents; `_buran/` methods are
+//! buran-specific extensions.
+
+use serde::{Deserialize, Serialize};
+
+/// A client-to-hub request. Serializes as `{ "method": ..., "params": ... }`;
+/// the connection layer adds `jsonrpc` and `id`.
+#[derive(Debug, Clone)]
+pub enum HubRequest {
+    NewSession(SessionNewParams),
+    LoadSession {
+        session_id: String,
+    },
+    Prompt {
+        session_id: String,
+        blocks: Vec<serde_json::Value>,
+    },
+    Cancel {
+        session_id: String,
+    },
+    SetSessionMode {
+        session_id: String,
+        mode_id: String,
+    },
+    SetSessionModel {
+        session_id: String,
+        model_id: String,
+    },
+    PermissionReply {
+        request_id: i64,
+        outcome: serde_json::Value,
+    },
+    ListSessions,
+}
+
+impl HubRequest {
+    /// JSON-RPC method name on the wire.
+    pub fn method(&self) -> &'static str {
+        match self {
+            HubRequest::NewSession(_) => "session/new",
+            HubRequest::LoadSession { .. } => "session/load",
+            HubRequest::Prompt { .. } => "session/prompt",
+            HubRequest::Cancel { .. } => "session/cancel",
+            HubRequest::SetSessionMode { .. } => "session/set_mode",
+            HubRequest::SetSessionModel { .. } => "session/set_model",
+            HubRequest::PermissionReply { .. } => "_buran/permissionReply",
+            HubRequest::ListSessions => "_buran/hubListSessions",
+        }
+    }
+
+    /// Request params as a JSON value (object, or null for `ListSessions`).
+    pub fn params(&self) -> serde_json::Value {
+        match self {
+            HubRequest::NewSession(p) => serde_json::to_value(p).expect("params serialize"),
+            HubRequest::LoadSession { session_id } => {
+                serde_json::json!({ "sessionId": session_id })
+            }
+            HubRequest::Prompt { session_id, blocks } => {
+                serde_json::json!({ "sessionId": session_id, "blocks": blocks })
+            }
+            HubRequest::Cancel { session_id } => serde_json::json!({ "sessionId": session_id }),
+            HubRequest::SetSessionMode {
+                session_id,
+                mode_id,
+            } => serde_json::json!({ "sessionId": session_id, "modeId": mode_id }),
+            HubRequest::SetSessionModel {
+                session_id,
+                model_id,
+            } => serde_json::json!({ "sessionId": session_id, "modelId": model_id }),
+            HubRequest::PermissionReply {
+                request_id,
+                outcome,
+            } => serde_json::json!({ "request_id": request_id, "outcome": outcome }),
+            HubRequest::ListSessions => serde_json::Value::Null,
+        }
+    }
+}
+
+impl Serialize for HubRequest {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let mut s = serializer.serialize_struct("HubRequest", 2)?;
+        s.serialize_field("method", self.method())?;
+        s.serialize_field("params", &self.params())?;
+        s.end()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionNewParams {
+    pub cwd: String,
+    #[serde(default)]
+    pub mcp_servers: Vec<serde_json::Value>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn list_sessions_serializes_extension_method() {
+        let req = HubRequest::ListSessions;
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["method"], "_buran/hubListSessions");
+    }
+
+    #[test]
+    fn permission_reply_carries_outcome() {
+        let req = HubRequest::PermissionReply {
+            request_id: 7,
+            outcome: serde_json::json!({"optionId": "allow", "kind": "allow_once"}),
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["method"], "_buran/permissionReply");
+        assert_eq!(v["params"]["request_id"], 7);
+    }
+}
