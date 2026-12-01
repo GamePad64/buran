@@ -1,7 +1,7 @@
 //! Tests for `buran-hub install` (Task 8): unit content and the real
 //! install flow against a fake `systemctl`.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use buran_hub::install::{InstallEnv, install_with_env, unit_content};
 
@@ -82,7 +82,3 @@ fn install_writes_unit_and_enables() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
-
-/// Silence the unused-import warning for PathBuf on non-Linux targets.
-#[allow(dead_code)]
-fn _keep(_p: PathBuf) {}
