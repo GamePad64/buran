@@ -204,16 +204,17 @@ type DispatchResult = Result<serde_json::Value, String>;
 
 /// Session bookkeeping local to one client connection: maps the
 /// connection's session ids to their registry entries' agent children
-/// (Task 6 fills agent attachment in; the registry wiring is live now).
+/// (agent attachment per session is a Task 7+ item; registry wiring is
+/// live now).
 struct PerConnection {
     next_id: u64,
-    #[allow(dead_code)] // Task 6 consumes the mapping when agents attach.
+    #[allow(dead_code)] // consumed when per-session agents attach.
     sessions: std::collections::HashMap<String, SessionEntry>,
 }
 
-/// The dispatch table over the FIXED method list. `session/*` methods
-/// currently register the session and echo plausible results; Task 6
-/// replaces the stubs with real agent forwarding.
+/// The dispatch table over the FIXED method list. `session/prompt` and
+/// `session/cancel` forward through the mux; the remaining `session/*`
+/// stubs are filled by later tasks.
 async fn dispatch(
     method: &str,
     params: &serde_json::Value,

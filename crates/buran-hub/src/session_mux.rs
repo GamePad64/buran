@@ -160,7 +160,7 @@ struct PendingPerm {
 pub struct SessionMux {
     /// Agent used for sessions without a specific attachment.
     default_agent: Option<Arc<dyn AgentLink>>,
-    /// Per-session agent overrides (Task 6 attaches spawned processes).
+    /// Per-session agent overrides (spawned processes attach here).
     agents: Arc<tokio::sync::Mutex<HashMap<String, Arc<dyn AgentLink>>>>,
     sessions: Arc<tokio::sync::Mutex<HashMap<String, Arc<SessionCore>>>>,
     /// Pending permission questions, keyed by hub-wide request id
@@ -259,9 +259,10 @@ impl SessionMux {
     /// subscribe that races ahead of `attach` (no agent yet) does not
     /// permanently poison the session's pump.
     ///
-    /// INVARIANT (M-3, no code change this round): with a single default
-    /// agent and take-once update streams, only the first pumping session
-    /// sees updates — Task 6 gives each session its own agent.
+    /// INVARIANT (M-3, unresolved): with a single default agent and
+    /// take-once update streams, only the first pumping session sees
+    /// updates — per-session agents (each session spawning its own
+    /// `AgentProcess`) is the fix; deferred to Task 7+ (see the report).
     async fn ensure_pump(&self, session_id: &str, core: &Arc<SessionCore>) {
         if core.pump_started.get().is_some() {
             return;
@@ -346,9 +347,9 @@ impl SessionMux {
     /// agent-forward failure, so no subscriber keeps a forever-unanswerable
     /// prompt (I-1).
     ///
-    /// INVARIANTS (no code change this round): the hub mints request ids
-    /// (M-2, Task 6); the turn lock is released if the prompt future is
-    /// dropped mid-turn — Task 6's supervisor must abort tracked turns.
+    /// Invariant M-2: the hub mints the permission request id (any id the
+    /// caller supplied is overwritten), so concurrent questions never
+    /// collide regardless of what the agent sent.
     pub async fn request_permission(
         &self,
         session_id: &str,
