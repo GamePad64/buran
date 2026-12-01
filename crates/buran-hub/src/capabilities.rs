@@ -176,6 +176,11 @@ impl Delegator {
     }
 
     /// Try each candidate in order, `DELEGATION_TIMEOUT` per attempt.
+    ///
+    /// The chain is snapshotted before the first attempt: a client removed
+    /// by `client_gone` mid-attempt may still win if its responder
+    /// completes after the removal. Benign — the client served the request
+    /// before disconnecting; its answer is simply the one we got.
     async fn delegate(
         &self,
         method: &str,
