@@ -13,6 +13,20 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2.9.3
+      # The webui embeds the built SPA (rust-embed): the frontend must be
+      # built BEFORE cargo tests so the assets directory has real content
+      # and the release binary carries the dashboard.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/buran-webui/frontend/package-lock.json
+      - run: npm ci
+        working-directory: crates/buran-webui/frontend
+      - run: npm run build
+        working-directory: crates/buran-webui/frontend
+      - run: npx vitest run
+        working-directory: crates/buran-webui/frontend
       - run: cargo fmt --check
       - run: cargo clippy --all-targets -- -D warnings
       - run: cargo test --workspace

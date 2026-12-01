@@ -192,6 +192,39 @@ The client may call only `initialize / newSession / loadSession / prompt / stop 
 - **HTTP**: `buran serve --listen 127.0.0.1:8080` serves ACP over HTTP/1.1 + WebSocket on `/acp` (plus `GET /health`) via the official [`agent-client-protocol-http`](https://crates.io/crates/agent-client-protocol-http) stack — one connection per ACP session, each with its own MCP children (ADR 0010). Works natively on Windows, macOS, Linux. HTTP/2 is a deliberate later amendment; TLS and auth beyond loopback belong to the reverse proxy in front (caddy/nginx), not to buran.
 - **Unix socket / TCP without HTTP**: stdio is transport-agnostic, so `socat UNIX-LISTEN:buran.sock,fork EXEC:buran serve` (or `TCP-LISTEN:...`) fronts it with zero code — the Unix recipe; Windows has `--listen` instead.
 
+## Hub: one session, many clients
+
+`buran-hub` is the session hub (ADR 0015): it owns every `buran serve` agent process and multiplexes the TUI, the WebUI, and Zed onto shared live sessions. Clients connect over a unix socket; the hub fans `session/update` out to every subscriber, admits one prompt per session at a time (a second concurrent prompt gets `-32000 session busy`), and resolves permission questions first-reply-wins — the first subscriber to answer decides, every other dialog closes via a `_buran/permissionResolved` notification.
+
+```bash
+cargo install --path crates/buran-hub        # the hub binary
+cargo install --path crates/buran-webui      # the web UI (serves the embedded SPA)
+
+buran-hub install                            # write + start the systemd user unit
+systemctl --user status buran-hub            # long-lived hub with a live hub.json
+```
+
+On startup the hub writes `~/.local/state/buran/hub.json` (`{socket, pid, version, started_at}`) and removes it on clean exit; the locator treats a record whose pid is dead as absent, and clients fall back to spawning a private hub (no systemd needed — `buran-tui` works anywhere).
+
+**Sharing a session live.** Start `buran-tui` twice: both attach to the same hub, and both see the identical `session/update` stream. Approving a tool call in one closes the permission dialog in the other. If the agent process dies (crash, OOM kill), the registry entry flips to `Dead` and `session/load` spawns a fresh `buran serve --resume <id>` — the conversation replays from the ATIF transcript into every attached client.
+
+**Zed (or any stdio ACP client).** `buran-hub attach` is a stdio ↔ unix-socket bridge; point Zed's custom ACP agent at it:
+
+```json
+{
+  "agent": {
+    "buran": {
+      "command": "buran-hub",
+      "args": ["attach"]
+    }
+  }
+}
+```
+
+Zed's `initialize` capabilities flow through the bridge into the hub's delegator: when the agent asks `fs/read_text_file`, the hub forwards the request to Zed (the session owner) or the longest-connected capable subscriber, falling back to the agent's bundled fs MCP server when no capable client is attached (ADR 0005).
+
+**WebUI.** `buran-webui --listen 127.0.0.1:8090` serves the Svelte SPA (embedded at build time, `npm run build` before `cargo build`) with the dashboard, a live transcript, prompts, and approve/deny — all against the same hub. Browser-side fs requests are path-restricted to the session cwd; non-loopback binds without `--web-token` auto-generate a token.
+
 ## HTTP: hclient
 
 All outbound HTTP goes through [hclient](https://github.com/GamePad64/hclient) — sans-io at the core, native transport (tokio + rustls), its own SSE decoding for streaming responses, and `hclient-mock` for tests. No reqwest, no hand-rolled SSE, no provider SDKs. The `--listen` server side is the official ACP HTTP transport crate, not a buran-built stack.
