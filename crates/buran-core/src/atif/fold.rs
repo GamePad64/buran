@@ -5,7 +5,7 @@
 //! system steps with `compaction` → compaction boundaries.
 
 use crate::atif::{AtifRecord, Source, Step};
-use crate::llm::types::{ChatMessage, Role, ToolCallReq};
+use crate::llm::{ChatMessage, Role, ToolCallReq};
 
 /// Fold records into `(history, compaction_points, compaction_summaries)`
 /// — the three pieces `SessionState` is built from.
@@ -81,8 +81,8 @@ fn fold_step(
                     .iter()
                     .map(|action| ToolCallReq {
                         id: action.action_id.clone(),
-                        ty: crate::llm::types::FunctionType::Function,
-                        function: crate::llm::types::FunctionCall {
+                        ty: crate::llm::FunctionType::Function,
+                        function: crate::llm::FunctionCall {
                             name: action.name.clone().unwrap_or_default(),
                             arguments: action
                                 .arguments

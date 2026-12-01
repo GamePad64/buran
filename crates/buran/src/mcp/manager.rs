@@ -9,7 +9,7 @@ use rmcp::service::{RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 
 use super::registry::{ToolCatalog, ToolEntry};
-use crate::config::McpServerConfig;
+use buran_core::config::McpServerConfig;
 
 /// One rmcp client session with a spawned MCP server process.
 pub type McpClient = RunningService<RoleClient, ()>;

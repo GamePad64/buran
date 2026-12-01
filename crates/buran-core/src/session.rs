@@ -6,7 +6,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::llm::types::ChatMessage;
+use crate::llm::ChatMessage;
 
 /// One line of a persisted session transcript.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

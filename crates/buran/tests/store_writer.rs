@@ -1,9 +1,9 @@
 //! Store writer task: ordering, acks, failure surfacing, byte-identity
 //! with direct `SessionFile::append` output.
 
-use buran::atif::AtifRecord;
-use buran::llm::types::ChatMessage;
-use buran::store::{SessionHead, Store, WriterHandle};
+use buran_core::atif::AtifRecord;
+use buran_core::llm::types::ChatMessage;
+use buran_core::store::{SessionHead, Store, WriterHandle};
 
 fn meta() -> SessionHead {
     SessionHead {
@@ -17,13 +17,13 @@ fn meta() -> SessionHead {
 }
 
 fn msg(session: &str, n: usize) -> AtifRecord {
-    buran::atif::emit::message_event(session, &ChatMessage::user(format!("m{n}")))
+    buran_core::atif::emit::message_event(session, &ChatMessage::user(format!("m{n}")))
 }
 
 fn usage(session: &str) -> AtifRecord {
-    buran::atif::emit::usage_event(
+    buran_core::atif::emit::usage_event(
         session,
-        &buran::llm::types::Usage {
+        &buran_core::llm::types::Usage {
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,
@@ -58,7 +58,7 @@ async fn ten_appends_land_in_order() {
             panic!("record {i} must be an event: {record:?}");
         };
         let step = event.step.as_ref().expect("a step");
-        let text = buran::atif::fold::step_text(step);
+        let text = buran_core::atif::fold::step_text(step);
         assert_eq!(text, expected, "order must be preserved");
     }
 }

@@ -125,7 +125,7 @@ mod tests {
         drop(rx);
         let writer = WriterHandle { tx };
         let record = crate::store::legacy::to_atif(&crate::session::TranscriptRecord::Message(
-            crate::llm::types::ChatMessage::user("x"),
+            crate::llm::ChatMessage::user("x"),
         ))
         .unwrap();
         let result = writer.append_acked(&record).await;

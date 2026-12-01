@@ -1,8 +1,9 @@
 [workspace]
 resolver = "3"
-members = ["crates/buran", "crates/buran-tui"]
+members = ["crates/buran", "crates/buran-core", "crates/buran-tui"]
 
 [workspace.package]
+version = "1.11.0"
 edition = "2024"
 license = "MIT"
 repository = "https://github.com/GamePad64/buran"

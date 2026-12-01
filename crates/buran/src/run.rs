@@ -35,7 +35,7 @@ pub fn serve(
         });
         return Ok(());
     }
-    let store = crate::store::Store::new(crate::store::Store::default_root());
+    let store = buran_core::store::Store::new(buran_core::store::Store::default_root());
     let effective = if let Some(id) = fork {
         // A CLI fork is "the same conversation, new branch": the fork head
         // carries the source's model/provider/cwd (read-only, no open —
@@ -47,10 +47,10 @@ pub fn serve(
         let new_file = store
             .fork(
                 &id,
-                crate::store::SessionHead {
+                buran_core::store::SessionHead {
                     model: source_head.model,
                     provider: source_head.provider,
-                    started_at: crate::store::rfc3339_now(),
+                    started_at: buran_core::store::rfc3339_now(),
                     cwd: source_head.cwd,
                     forked_from: None, // store.fork sets the lineage
                     subagent_of: None,
@@ -89,8 +89,9 @@ fn serve_stdio(
 ) -> Result<()> {
     if subagent {
         let project = std::env::current_dir().ok();
-        let mut config = crate::config::Config::load(project.as_deref(), |v| std::env::var(v).ok())
-            .map_err(|e| anyhow::anyhow!("{e}"))?;
+        let mut config =
+            buran_core::config::Config::load(project.as_deref(), |v| std::env::var(v).ok())
+                .map_err(|e| anyhow::anyhow!("{e}"))?;
         // The child marks its transcript head with the parent session id
         // (ADR 0011): store the marker where newSession writes the head.
         config.subagent_parent = subagent_of;
@@ -103,13 +104,13 @@ fn serve_stdio(
         {
             p.base_url = base_url.to_string();
             p.model = model.to_string();
-            p.api_key = crate::config::ApiKey::FromEnv(api_key_env.to_string());
+            p.api_key = buran_core::config::ApiKey::FromEnv(api_key_env.to_string());
         }
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
         return rt.block_on(crate::acp::serve_with_config(
-            crate::config::filter_for_subagent(config),
+            buran_core::config::filter_for_subagent(config),
         ));
     }
     // Parent path: normal serve. newSession exports BURAN_SESSION_ID in
@@ -121,7 +122,7 @@ fn serve_stdio(
 /// Pure CLI command — `serve` is not running, so stdout is free for
 /// human output (the stdout ban applies under `serve` only).
 pub fn sessions_list() -> Result<()> {
-    let store = crate::store::Store::new(crate::store::Store::default_root());
+    let store = buran_core::store::Store::new(buran_core::store::Store::default_root());
     let infos = store.list().map_err(|e| anyhow::anyhow!("{e}"))?;
     if infos.is_empty() {
         println!("no stored sessions");
@@ -153,7 +154,7 @@ pub fn sessions_list() -> Result<()> {
 }
 
 pub fn sessions_rm(id: &str) -> Result<()> {
-    let store = crate::store::Store::new(crate::store::Store::default_root());
+    let store = buran_core::store::Store::new(buran_core::store::Store::default_root());
     store
         .remove(id)
         .map_err(|e| anyhow::anyhow!("{e} (see buran sessions list)"))
@@ -163,9 +164,9 @@ pub fn sessions_rm(id: &str) -> Result<()> {
 /// document into an ATIF v2.0 `"trajectories"` document (ADR 0014 §7).
 /// Default output: `<id>.atif.jsonl` in the current directory.
 pub fn sessions_export(id: &str, out: Option<std::path::PathBuf>) -> Result<()> {
-    let store = crate::store::Store::new(crate::store::Store::default_root());
+    let store = buran_core::store::Store::new(buran_core::store::Store::default_root());
     let out = out.unwrap_or_else(|| std::path::PathBuf::from(format!("{id}.atif.jsonl")));
-    crate::atif::export::export(&store, id, &out)
+    buran_core::atif::export::export(&store, id, &out)
         .map_err(|e| anyhow::anyhow!("{e} (see buran sessions list)"))?;
     println!("exported {id} to {}", out.display());
     Ok(())
@@ -209,16 +210,16 @@ pub fn mcp_list() -> Result<()> {
 /// Loads config the way the CLI sees it: real HOME, real env.
 fn buran_config(
     project_dir: Option<&std::path::Path>,
-) -> Result<crate::config::Config, crate::config::ConfigError> {
-    crate::config::Config::load(project_dir, |var| std::env::var(var).ok())
+) -> Result<buran_core::config::Config, buran_core::config::ConfigError> {
+    buran_core::config::Config::load(project_dir, |var| std::env::var(var).ok())
 }
 
 /// Test seam for [`sessions_export`]: an explicit store root instead of
 /// the default `~/.local/state`. Not part of the CLI surface.
 pub fn sessions_export_for_test(
-    store: &crate::store::Store,
+    store: &buran_core::store::Store,
     id: &str,
     out: &std::path::Path,
-) -> Result<(), crate::store::StoreError> {
-    crate::atif::export::export(store, id, out)
+) -> Result<(), buran_core::store::StoreError> {
+    buran_core::atif::export::export(store, id, out)
 }

@@ -3,7 +3,7 @@
 //! action output updates, metrics-only steps, compaction steps.
 
 use crate::atif::{Action, AtifRecord, ContentPart, Source, Step, TrajectoryEvent};
-use crate::llm::types::{ChatMessage, Role, Usage};
+use crate::llm::{ChatMessage, Role, Usage};
 use crate::store::rfc3339_now;
 
 /// Monotonic event id within this process (per-session id space —

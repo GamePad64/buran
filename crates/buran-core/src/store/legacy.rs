@@ -132,8 +132,8 @@ pub(super) fn to_atif(record: &TranscriptRecord) -> Option<AtifRecord> {
 /// One ChatMessage → one step event. The folded-history reconstruction
 /// (server/loadSession) consumes these through the same fold as native
 /// ATIF events.
-pub(super) fn message_event(message: &crate::llm::types::ChatMessage) -> AtifRecord {
-    use crate::llm::types::Role;
+pub(super) fn message_event(message: &crate::llm::ChatMessage) -> AtifRecord {
+    use crate::llm::Role;
     let source = match message.role {
         Role::System => Source::System,
         Role::User => Source::User,

@@ -4,7 +4,7 @@
 //! one MCP probe pass; `doctor()` itself is only a renderer, so tests
 //! assert on `DoctorReport` values, never on printed text.
 
-use buran::doctor::{DoctorReport, run_doctor};
+use buran_agent::doctor::{DoctorReport, run_doctor};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -171,7 +171,7 @@ async fn report_is_renderable() {
     // The renderer must accept a report end-to-end; this pins the
     // `doctor()` -> `render_report` seam without asserting on text.
     let report = DoctorReport::default();
-    let text = buran::doctor::render_report(&report);
+    let text = buran_agent::doctor::render_report(&report);
     assert!(text.contains("provider"), "renderer names every section");
 }
 

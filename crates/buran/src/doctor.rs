@@ -8,7 +8,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use crate::config::Config;
+use buran_core::config::Config;
 
 /// One MCP server's probe outcome.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -96,7 +96,7 @@ pub async fn run_doctor(
         api_key_present: p.api_key.resolve().is_ok(),
     });
 
-    let skills = crate::skills::scan(&config.skills_dirs)
+    let skills = buran_core::skills::scan(&config.skills_dirs)
         .into_iter()
         .map(|s| s.name)
         .collect();
@@ -157,7 +157,7 @@ pub async fn run_doctor(
 }
 
 /// `command` + args, one line for the report.
-fn server_command_line(server: &crate::config::McpServerConfig) -> String {
+fn server_command_line(server: &buran_core::config::McpServerConfig) -> String {
     let mut line = server.command.clone();
     for arg in &server.args {
         line.push(' ');
