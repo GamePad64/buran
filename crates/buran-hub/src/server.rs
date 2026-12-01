@@ -30,13 +30,34 @@ pub struct HubState {
     pub registry: RegistryHandle,
     /// Session multiplexer: fan-out, busy prompts, first-wins permissions.
     pub mux: Arc<crate::session_mux::SessionMux>,
+    /// fs/terminal delegation to capable subscriber clients.
+    pub delegator: Arc<crate::capabilities::Delegator>,
+    /// Whether spawned agents may serve fs from their bundled MCP fallback
+    /// (the buran-core config line) when no delegate exists.
+    pub bundled_fs_fallback: bool,
 }
 
 impl HubState {
     pub fn new(registry: RegistryHandle) -> Self {
+        Self::with_delegator(
+            registry,
+            Arc::new(crate::capabilities::Delegator::new()),
+            true,
+        )
+    }
+
+    /// Explicit constructor (tests inject a delegator; production wires
+    /// the hub's shared one).
+    pub fn with_delegator(
+        registry: RegistryHandle,
+        delegator: Arc<crate::capabilities::Delegator>,
+        bundled_fs_fallback: bool,
+    ) -> Self {
         Self {
             registry,
             mux: Arc::new(crate::session_mux::SessionMux::unattached()),
+            delegator,
+            bundled_fs_fallback,
         }
     }
 }
@@ -250,7 +271,19 @@ async fn dispatch(
                 Err(error) => Err(error.to_string()),
             }
         }
-        "session/cancel" => Ok(serde_json::Value::Null),
+        "session/cancel" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            state
+                .mux
+                .cancel(&session_id)
+                .await
+                .map(|()| serde_json::Value::Null)
+                .map_err(|error| error.to_string())
+        }
         "session/set_mode" => Ok(serde_json::Value::Null),
         "session/set_model" => Ok(serde_json::Value::Null),
         "_buran/permissionReply" => {
@@ -388,13 +421,16 @@ mod tests {
             .unwrap();
         assert_eq!(result["sessions"][0]["id"], "s1");
 
-        // Unknown methods produce a JSON-RPC error, not a hang.
-        assert!(
-            conn.send(buran_hub_client::protocol::HubRequest::Cancel {
+        // `session/cancel` for an unknown session answers promptly with a
+        // JSON-RPC error (wired to the mux's cancel) — never a hang.
+        let outcome = conn
+            .send(buran_hub_client::protocol::HubRequest::Cancel {
                 session_id: "missing".into(),
             })
-            .await
-            .is_ok()
+            .await;
+        assert!(
+            outcome.is_err(),
+            "unknown session cancel must error: {outcome:?}"
         );
 
         // Graceful shutdown removes the state record: the running task is
