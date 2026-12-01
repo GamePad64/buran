@@ -21,6 +21,10 @@ pub struct Env {
     pub path_prepend: Option<PathBuf>,
     /// `HOME` override for locating `~/.config/systemd/user/...` (tests).
     pub home: Option<PathBuf>,
+    /// `XDG_CONFIG_HOME` override: preferred over `home` for the unit
+    /// path, matching `buran_hub::install` (which writes the unit there)
+    /// and systemd's own user-unit lookup.
+    pub config_home: Option<PathBuf>,
     /// Unit-directory override (tests); production gates on
     /// `$HOME/.config/systemd/user/buran-hub.service` existing.
     pub unit_dir: Option<PathBuf>,
@@ -160,6 +164,14 @@ pub mod test_hooks {
 
     pub use super::record_socket_if_alive;
 
+    /// The unit path `try_systemd_start` would gate on for `env`; exposed
+    /// so the install test can pin install/locator path agreement.
+    /// The unit path `try_systemd_start` would gate on for `env`; exposed
+    /// so the install test can pin install/locator path agreement.
+    pub fn systemd_unit_path(env: &Env) -> Option<PathBuf> {
+        super::unit_path(env)
+    }
+
     use super::*;
 
     /// Locate a hub with fully injected environment (systemd fake tests).
@@ -254,19 +266,38 @@ fn pid_alive(pid: u64) -> bool {
         .unwrap_or(false)
 }
 
+/// Unit path the systemd gate uses: `unit_dir` override, else
+/// XDG_CONFIG_HOME, else `$HOME/.config` — same order as
+/// `buran_hub::install::config_root`.
+pub(crate) fn unit_path(env: &Env) -> Option<PathBuf> {
+    if let Some(dir) = &env.unit_dir {
+        return Some(dir.join("buran-hub.service"));
+    }
+    let config = env.config_home.clone().or_else(|| {
+        std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(base) = config {
+        return Some(base.join("systemd/user/buran-hub.service"));
+    }
+    env.home
+        .clone()
+        .or_else(home_dir)
+        .map(|h| h.join(".config/systemd/user/buran-hub.service"))
+}
+
 /// Start the hub via systemd when the unit is installed and `systemctl`
 /// exists on the (possibly injected) `PATH`. Any failure returns `false` so
 /// the locator falls through to a private spawn; readiness is judged by the
 /// caller's reconnect.
 async fn try_systemd_start(env: &Env) -> bool {
-    let unit = match &env.unit_dir {
-        Some(dir) => dir.join("buran-hub.service"),
-        None => {
-            let Some(home) = env.home.clone().or_else(home_dir) else {
-                return false;
-            };
-            home.join(".config/systemd/user/buran-hub.service")
-        }
+    // Resolution order mirrors `buran_hub::install::config_root`
+    // (XDG_CONFIG_HOME first, then $HOME/.config): the install gate and
+    // the locate gate must look at the same file.
+    let Some(unit) = unit_path(env) else {
+        return false;
     };
     if !unit.exists() {
         return false;

@@ -61,6 +61,19 @@ fn install_writes_unit_and_enables() {
     let unit = std::fs::read_to_string(&unit_path).unwrap();
     assert!(unit.contains("ExecStart=/home/u/.local/bin/buran-hub serve"));
 
+    // Pin the install/locator gate agreement: with the same XDG_CONFIG_HOME
+    // injection, the locator must gate on exactly the file install wrote.
+    // (Path resolution pairing is documented at install.rs `config_root`
+    // and locator.rs `unit_path`.)
+    let locator_unit = buran_hub_client::locator::test_hooks::systemd_unit_path(
+        &buran_hub_client::locator::test_hooks::Env {
+            config_home: Some(tmp.join("config")),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(locator_unit, unit_path, "locator gate must match install");
+
     let calls = std::fs::read_to_string(&log).unwrap();
     let calls: Vec<Vec<String>> = calls
         .lines()

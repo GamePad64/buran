@@ -180,6 +180,7 @@ async fn systemd_fake_starts_hub() {
             path_prepend: Some(bin_dir),
             home: Some(tmp.path().to_path_buf()),
             unit_dir: Some(unit_dir),
+            ..Default::default()
         },
     )
     .await
