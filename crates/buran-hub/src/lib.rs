@@ -6,4 +6,5 @@ pub mod agent;
 pub mod capabilities;
 pub mod registry;
 pub mod server;
+pub mod session_mux;
 pub mod state_file;

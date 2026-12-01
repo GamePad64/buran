@@ -28,6 +28,17 @@ use crate::state_file;
 #[derive(Clone)]
 pub struct HubState {
     pub registry: RegistryHandle,
+    /// Session multiplexer: fan-out, busy prompts, first-wins permissions.
+    pub mux: Arc<crate::session_mux::SessionMux>,
+}
+
+impl HubState {
+    pub fn new(registry: RegistryHandle) -> Self {
+        Self {
+            registry,
+            mux: Arc::new(crate::session_mux::SessionMux::unattached()),
+        }
+    }
 }
 
 /// Run the hub on `socket` until SIGINT/SIGTERM. Writes the `hub.json`
@@ -71,7 +82,7 @@ async fn run_inner(socket: &Path, record: &Path, registry: RegistryHandle) -> an
     state_file::write(socket, Some(record))?;
     tracing::info!(socket = %socket.display(), "hub listening");
 
-    let state = HubState { registry };
+    let state = HubState::new(registry);
     let mut shutdown = std::pin::pin!(shutdown_signal());
 
     loop {
@@ -220,11 +231,45 @@ async fn dispatch(
                 .to_string();
             Ok(serde_json::json!({ "sessionId": session_id }))
         }
-        "session/prompt" => Ok(serde_json::json!({ "stopReason": "end_turn" })),
+        "session/prompt" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let blocks = params
+                .get("blocks")
+                .and_then(|b| b.as_array())
+                .cloned()
+                .unwrap_or_default();
+            match state.mux.prompt(&session_id, blocks).await {
+                Ok(result) => Ok(result),
+                Err(crate::session_mux::MuxError::Busy) => {
+                    Err("session is busy with another turn".to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        }
         "session/cancel" => Ok(serde_json::Value::Null),
         "session/set_mode" => Ok(serde_json::Value::Null),
         "session/set_model" => Ok(serde_json::Value::Null),
-        "_buran/permissionReply" => Ok(serde_json::Value::Null),
+        "_buran/permissionReply" => {
+            let request_id = params
+                .get("request_id")
+                .and_then(|r| r.as_i64())
+                .unwrap_or_default();
+            let outcome = params
+                .get("outcome")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            match state.mux.permission_reply(request_id, outcome).await {
+                Ok(()) => Ok(serde_json::Value::Null),
+                Err(crate::session_mux::MuxError::AlreadyResolved) => {
+                    Err("permission request already resolved".to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        }
         // The one method with real behavior already: list the registry.
         "_buran/hubListSessions" => {
             let sessions = state.registry.list().await;
