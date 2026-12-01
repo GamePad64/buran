@@ -2,7 +2,7 @@
 
 use super::fold::fold_history;
 use super::{Action, AtifRecord, ContentPart, Source, Step, TrajectoryEvent};
-use crate::llm::types::Role;
+use crate::llm::Role;
 
 fn user_step(text: &str) -> AtifRecord {
     event(Step {

@@ -6,9 +6,9 @@
 //! line ends the scan and yields whatever was found before it; listing
 //! itself never fails over body damage.
 
-use buran::atif::AtifRecord;
-use buran::llm::types::ChatMessage;
-use buran::store::{SessionHead, Store};
+use buran_core::atif::AtifRecord;
+use buran_core::llm::types::ChatMessage;
+use buran_core::store::{SessionHead, Store};
 
 fn meta(cwd: &str) -> SessionHead {
     SessionHead {
@@ -22,7 +22,7 @@ fn meta(cwd: &str) -> SessionHead {
 }
 
 fn msg_event(session: &str, m: &ChatMessage) -> AtifRecord {
-    buran::atif::emit::message_event(session, m)
+    buran_core::atif::emit::message_event(session, m)
 }
 
 #[test]
@@ -67,7 +67,7 @@ fn title_skips_user_message_without_content_and_keeps_scanning() {
     s.append(&msg_event(
         s.id(),
         &ChatMessage {
-            role: buran::llm::types::Role::User,
+            role: buran_core::llm::types::Role::User,
             content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,
@@ -83,12 +83,12 @@ fn title_skips_user_message_without_content_and_keeps_scanning() {
 #[test]
 fn title_caps_at_max_chars_with_ellipsis() {
     assert_eq!(
-        buran::store::session_title("short", 40),
+        buran_core::store::session_title("short", 40),
         "short",
         "under the cap stays verbatim"
     );
     let long = "a".repeat(100);
-    let titled = buran::store::session_title(&long, 40);
+    let titled = buran_core::store::session_title(&long, 40);
     assert_eq!(titled.chars().count(), 40, "cap includes the ellipsis");
     assert!(titled.ends_with('…'), "ellipsis marks the cut");
     assert_eq!(&titled[..titled.len() - '…'.len_utf8()], &long[..39]);

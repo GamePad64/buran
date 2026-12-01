@@ -12,7 +12,7 @@
 
 use crate::llm::LlmClient;
 use crate::llm::client::ChatEvent;
-use crate::llm::types::{ChatMessage, ChatRequest, Role};
+use buran_core::llm::types::{ChatMessage, ChatRequest, Role};
 
 /// Output budget default (estimated tokens) when a caller has no better
 /// number: compaction summaries stay compact.

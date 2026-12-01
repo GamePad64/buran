@@ -1,7 +1,7 @@
 //! Hook runner: fail-open, timeout with process reaping, non-UTF8 lossy.
 //! The runner is pure plumbing — the JSON contract lives in the call sites.
 
-use buran::hooks::run_hook;
+use buran_agent::hooks::run_hook;
 use std::time::Duration;
 
 fn event() -> serde_json::Value {

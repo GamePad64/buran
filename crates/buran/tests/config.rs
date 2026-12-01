@@ -1,4 +1,4 @@
-use buran::config::{ApiKey, Config, PermissionPolicy};
+use buran_core::config::{ApiKey, Config, PermissionPolicy};
 use std::path::PathBuf;
 
 #[test]
@@ -415,7 +415,7 @@ command = "/bin/true"
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
     assert_eq!(cfg.mcp_servers.len(), 2);
 
-    let filtered = buran::config::filter_for_subagent(cfg);
+    let filtered = buran_core::config::filter_for_subagent(cfg);
     assert_eq!(
         filtered
             .mcp_servers

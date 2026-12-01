@@ -2,7 +2,7 @@
 //! collect in tree order → canonicalize → dedup keeping first occurrence,
 //! order preserved).
 
-use buran::agentsmd::load_system_instructions_with;
+use buran_agent::agentsmd::load_system_instructions_with;
 use std::path::Path;
 
 fn write(dir: &Path, name: &str, text: &str) {

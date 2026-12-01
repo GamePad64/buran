@@ -11,8 +11,8 @@ use agent_client_protocol::{
     v1::schema::{SessionNotification, SessionUpdate},
     v1::{SessionMessage, SessionSetup},
 };
-use buran::config::{ApiKey, Config, PermissionPolicy, ProviderConfig};
-use buran::llm::LlmClient;
+use buran_agent::llm::LlmClient;
+use buran_core::config::{ApiKey, Config, PermissionPolicy, ProviderConfig};
 use hclient::Client as Http;
 use hclient::mock::MockTransport;
 
@@ -134,7 +134,7 @@ async fn compact_command_summarizes_and_the_next_prompt_uses_the_summary() {
     m.push_response_frames(sse(vec![Box::leak(turn2.into_boxed_str())]));
     let m2 = m.clone();
 
-    let agent = buran::acp::agent_builder_with_config(
+    let agent = buran_agent::acp::agent_builder_with_config(
         test_config(Some(dir.path().to_path_buf())),
         move |_p| {
             Ok(LlmClient::with_transport(
@@ -232,7 +232,7 @@ async fn compact_failure_leaves_conversation_untouched() {
     m.push_response_frames(sse(vec![Box::leak(turn2.into_boxed_str())]));
     let m2 = m.clone();
 
-    let agent = buran::acp::agent_builder_with_config(
+    let agent = buran_agent::acp::agent_builder_with_config(
         test_config(Some(dir.path().to_path_buf())),
         move |_p| {
             Ok(LlmClient::with_transport(
@@ -317,7 +317,7 @@ async fn auto_compact_fires_after_a_turn_crossing_the_threshold() {
     config.compaction.reserve = 128_000;
     config.provider.as_mut().unwrap().context_window = Some(128_000);
 
-    let agent = buran::acp::agent_builder_with_config(config, move |_p| {
+    let agent = buran_agent::acp::agent_builder_with_config(config, move |_p| {
         Ok(LlmClient::with_transport(
             provider(),
             Http::builder(m2.clone()).build().unwrap(),
@@ -388,14 +388,15 @@ async fn compaction_summarizer_section_routes_summary_to_the_alternate_provider(
     let m2 = m.clone();
 
     let mut config = test_config(Some(dir.path().to_path_buf()));
-    config.compaction.summarizer = Some(buran::config::SummarizerProvider {
+    config.compaction.summarizer = Some(buran_core::config::SummarizerProvider {
         base_url: "http://cheap.test/v1".into(),
         model: "cheap-model".into(),
         api_key_env: "CHEAP_KEY".into(),
     });
 
-    let agent =
-        buran::acp::agent_builder_with_config(config, move |p: &buran::config::ProviderConfig| {
+    let agent = buran_agent::acp::agent_builder_with_config(
+        config,
+        move |p: &buran_core::config::ProviderConfig| {
             // The factory honors the provider it is handed: the session
             // provider and the summarizer provider produce clients with
             // DIFFERENT base URLs — that distinction is the test's subject.
@@ -403,9 +404,10 @@ async fn compaction_summarizer_section_routes_summary_to_the_alternate_provider(
                 p.clone(),
                 Http::builder(m2.clone()).build().unwrap(),
             ))
-        })
-        .await
-        .expect("agent builder");
+        },
+    )
+    .await
+    .expect("agent builder");
 
     let client = Client.v1().connect_with(agent, async |cx| {
         initialize(&cx).await?;
@@ -485,15 +487,17 @@ async fn length_turn_recovers_with_one_compact_and_retry() {
     let m2 = m.clone();
 
     let config = test_config(Some(dir.path().to_path_buf()));
-    let agent =
-        buran::acp::agent_builder_with_config(config, move |p: &buran::config::ProviderConfig| {
+    let agent = buran_agent::acp::agent_builder_with_config(
+        config,
+        move |p: &buran_core::config::ProviderConfig| {
             Ok(LlmClient::with_transport(
                 p.clone(),
                 Http::builder(m2.clone()).build().unwrap(),
             ))
-        })
-        .await
-        .expect("agent builder");
+        },
+    )
+    .await
+    .expect("agent builder");
 
     let client = Client.v1().connect_with(agent, async |cx| {
         initialize(&cx).await?;

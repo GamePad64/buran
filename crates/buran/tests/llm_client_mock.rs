@@ -4,9 +4,9 @@
 //! internally), so these tests run under `#[tokio::test]` even though the
 //! transport itself is fully scripted.
 
-use buran::config::{ApiKey, ProviderConfig};
-use buran::llm::types::{ChatRequest, FinishReason};
-use buran::llm::{ChatEvent, LlmClient};
+use buran_agent::llm::{ChatEvent, LlmClient};
+use buran_core::config::{ApiKey, ProviderConfig};
+use buran_core::llm::types::{ChatRequest, FinishReason};
 
 fn provider() -> ProviderConfig {
     ProviderConfig {
@@ -166,7 +166,7 @@ async fn tool_call_deltas_stream_verbatim() {
                 name_fragment: None,
                 args_fragment: Some("\":\"x\"}".into()),
             },
-            ChatEvent::Done(Some(buran::llm::types::FinishReason::ToolCalls)),
+            ChatEvent::Done(Some(buran_core::llm::types::FinishReason::ToolCalls)),
         ]
     );
 }
@@ -211,7 +211,7 @@ async fn mixed_content_and_tool_calls_in_one_chunk_survive() {
     assert_eq!(
         events.last(),
         Some(&ChatEvent::Done(Some(
-            buran::llm::types::FinishReason::ToolCalls
+            buran_core::llm::types::FinishReason::ToolCalls
         )))
     );
 }
@@ -328,7 +328,7 @@ async fn exhausted_attempts_return_terminal_error() {
     let req = ChatRequest::new("test-model", vec![]);
     let err = llm.stream_chat(&req).await.unwrap_err();
     assert!(
-        matches!(err, buran::llm::LlmError::Api { .. }),
+        matches!(err, buran_agent::llm::LlmError::Api { .. }),
         "terminal error must surface: {err}"
     );
     assert!(
@@ -360,7 +360,7 @@ async fn non_retryable_400_is_not_retried() {
     let req = ChatRequest::new("test-model", vec![]);
     let err = llm.stream_chat(&req).await.unwrap_err();
     assert!(
-        matches!(err, buran::llm::LlmError::Api { status: 400, .. }),
+        matches!(err, buran_agent::llm::LlmError::Api { status: 400, .. }),
         "{err}"
     );
     assert_eq!(m.requests().len(), 1, "no retry on 400");

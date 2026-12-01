@@ -24,11 +24,11 @@ use agent_client_protocol::{
 use tokio::sync::{mpsc, watch};
 
 use crate::compact::summarizer::Summarizer as _;
-use crate::config::{Config, PermissionPolicy, ProviderConfig};
 use crate::llm::loop_::{AgentLoop, PermissionDecision, SessionState, TurnEvent, TurnSummary};
-use crate::llm::types::FinishReason;
 use crate::llm::{LlmClient, LlmError};
 use crate::mcp::McpManager;
+use buran_core::config::{Config, PermissionPolicy, ProviderConfig};
+use buran_core::llm::types::FinishReason;
 
 /// LLM client factory: production builds real clients, tests inject mocks.
 pub type LlmFactory = Arc<dyn Fn(&ProviderConfig) -> Result<LlmClient, LlmError> + Send + Sync>;
@@ -36,14 +36,14 @@ pub type LlmFactory = Arc<dyn Fn(&ProviderConfig) -> Result<LlmClient, LlmError>
 /// One live ACP session.
 struct SessionHandle {
     system_prompt: String,
-    skills: Vec<crate::skills::SkillDescription>,
+    skills: Vec<buran_core::skills::SkillDescription>,
     session: SessionState,
     cancel_tx: watch::Sender<bool>,
     /// Handle to this session's store-writer task (owns the transcript
     /// file; hardening v1.5.1 Task 13). `None` when the store refused the
     /// file at `newSession` time (persistence degrades, the session still
     /// runs fully in memory — sessions store spec).
-    store_file: Option<crate::store::WriterHandle>,
+    store_file: Option<buran_core::store::WriterHandle>,
     /// In-flight prompt guard: `mem::take(&mut handle.session)` hands the
     /// history to a running turn; a second concurrent prompt would find it
     /// empty and fork the conversation. MVP is one turn per session — the
@@ -67,7 +67,7 @@ enum PromptError {
 /// one sessions store per process.
 struct ServerState {
     config: Config,
-    store: crate::store::Store,
+    store: buran_core::store::Store,
     mcp: Arc<McpManager>,
     llm_factory: LlmFactory,
     /// Shared with the per-turn event pump (`tokio::spawn` needs `'static`),
@@ -144,11 +144,11 @@ pub async fn agent_builder_with_config(
 
     let mcp = McpManager::start(&config.mcp_servers, std::time::Duration::from_secs(10)).await?;
 
-    let store = crate::store::Store::new(
+    let store = buran_core::store::Store::new(
         config
             .sessions_dir
             .clone()
-            .unwrap_or_else(crate::store::Store::default_root),
+            .unwrap_or_else(buran_core::store::Store::default_root),
     );
 
     let provider_window = config
@@ -164,7 +164,7 @@ pub async fn agent_builder_with_config(
             name: "compaction-summarizer".into(),
             base_url: s.base_url.clone(),
             model: s.model.clone(),
-            api_key: crate::config::ApiKey::FromEnv(s.api_key_env.clone()),
+            api_key: buran_core::config::ApiKey::FromEnv(s.api_key_env.clone()),
             context_window: None,
         });
     let state = Arc::new(ServerState {
@@ -236,33 +236,36 @@ fn build_agent(
                     &state_new_session.config.skills_dirs,
                     &state_new_session.config.agentsmd.files,
                 );
-                let skills = crate::skills::scan(&state_new_session.config.skills_dirs);
+                let skills = buran_core::skills::scan(&state_new_session.config.skills_dirs);
                 let (cancel_tx, _) = watch::channel(false);
                 // Transcript head: model/provider/cwd pin the session's
                 // identity for `loadSession` later (sessions store spec).
                 // Persistence degrades to pre-v1.5 behavior on failure: the
                 // session runs in memory, the failure is logged (Review
                 // Focus #1) — never fatal for the session itself.
-                let created_file = match state_new_session.store.create(crate::store::SessionHead {
-                    model: provider_new_session.model.clone(),
-                    provider: provider_new_session.name.clone(),
-                    started_at: crate::store::rfc3339_now(),
-                    cwd: req.cwd.clone(),
-                    forked_from: None,
-                    // A child spawned via `buran subagents` runs
-                    // with --subagent-of <parent>; normal
-                    // sessions have None.
-                    subagent_of: state_new_session.config.subagent_parent.clone(),
-                }) {
-                    Ok(f) => Some(f),
-                    Err(e) => {
-                        tracing::error!(
-                            %e,
-                            "cannot create session transcript — continuing without persistence"
-                        );
-                        None
-                    }
-                };
+                let created_file =
+                    match state_new_session
+                        .store
+                        .create(buran_core::store::SessionHead {
+                            model: provider_new_session.model.clone(),
+                            provider: provider_new_session.name.clone(),
+                            started_at: buran_core::store::rfc3339_now(),
+                            cwd: req.cwd.clone(),
+                            forked_from: None,
+                            // A child spawned via `buran subagents` runs
+                            // with --subagent-of <parent>; normal
+                            // sessions have None.
+                            subagent_of: state_new_session.config.subagent_parent.clone(),
+                        }) {
+                        Ok(f) => Some(f),
+                        Err(e) => {
+                            tracing::error!(
+                                %e,
+                                "cannot create session transcript — continuing without persistence"
+                            );
+                            None
+                        }
+                    };
                 // The ACP session id IS the transcript filename stem (the
                 // store's uuidv7), so `loadSession` finds the transcript
                 // under the id the client already knows. Degraded sessions
@@ -330,14 +333,14 @@ fn build_agent(
                         );
                     }
                     let (history, compaction_points, compaction_summaries) =
-                        crate::atif::fold::fold_history(&records);
+                        buran_core::atif::fold::fold_history(&records);
                     Ok(SessionHandle {
                         system_prompt: build_system_prompt(
                             &req.cwd,
                             &state_load.config.skills_dirs,
                             &state_load.config.agentsmd.files,
                         ),
-                        skills: crate::skills::scan(&state_load.config.skills_dirs),
+                        skills: buran_core::skills::scan(&state_load.config.skills_dirs),
                         session: SessionState {
                             history,
                             compaction_points,
@@ -368,7 +371,7 @@ fn build_agent(
                         // live and the next prompt works.
                         for message in &handle.session.history {
                             let update = match message.role {
-                                crate::llm::types::Role::User => {
+                                buran_core::llm::types::Role::User => {
                                     let Some(content) = message.content.as_deref() else {
                                         continue;
                                     };
@@ -376,7 +379,7 @@ fn build_agent(
                                         ContentBlock::Text(TextContent::new(content.to_string())),
                                     ))
                                 }
-                                crate::llm::types::Role::Assistant
+                                buran_core::llm::types::Role::Assistant
                                     if let Some(content) = message.content.as_deref() =>
                                 {
                                     SessionUpdate::AgentMessageChunk(ContentChunk::new(
@@ -538,7 +541,7 @@ fn build_agent(
 async fn compact_session_once(
     session: &mut SessionState,
     session_id: &str,
-    writer: Option<&crate::store::WriterHandle>,
+    writer: Option<&buran_core::store::WriterHandle>,
     summarizer: &crate::compact::summarizer::BuiltinSummarizer,
     keep_tokens: usize,
     instructions: Option<&str>,
@@ -546,7 +549,7 @@ async fn compact_session_once(
     let Some(cut) = crate::compact::cut_span(&session.history, keep_tokens) else {
         anyhow::bail!("nothing to compact: history is within budget");
     };
-    let span: Vec<crate::llm::types::ChatMessage> = session.history[..cut].to_vec();
+    let span: Vec<buran_core::llm::types::ChatMessage> = session.history[..cut].to_vec();
     let summary = summarizer
         .summarize(&span, instructions, 512)
         .await
@@ -555,7 +558,7 @@ async fn compact_session_once(
     // compaction before the in-memory boundary moves.
     if let Some(writer) = writer {
         writer
-            .append_acked(&crate::atif::emit::compaction_event(
+            .append_acked(&buran_core::atif::emit::compaction_event(
                 session_id, "manual", &summary, None, None,
             ))
             .await
@@ -745,9 +748,10 @@ async fn run_prompt_turn(
             // degradation), the conversation lives in memory.
             if let Some(writer) = &handle.store_file {
                 for msg in handle.session.history[starting_history_len..].iter() {
-                    if let Err(e) =
-                        writer.append(&crate::atif::emit::message_event(&req.session_id.0, msg))
-                    {
+                    if let Err(e) = writer.append(&buran_core::atif::emit::message_event(
+                        &req.session_id.0,
+                        msg,
+                    )) {
                         tracing::error!(
                             %e,
                             "transcript append failed — continuing without persistence"
@@ -760,8 +764,10 @@ async fn run_prompt_turn(
             // Degrades like the message appends above.
             if let (Some(writer), Ok((_, Some(summary)))) = (&handle.store_file, result.as_ref())
                 && let Some(usage) = &summary.usage
-                && let Err(e) =
-                    writer.append(&crate::atif::emit::usage_event(&req.session_id.0, usage))
+                && let Err(e) = writer.append(&buran_core::atif::emit::usage_event(
+                    &req.session_id.0,
+                    usage,
+                ))
             {
                 tracing::error!(%e, "usage append failed — continuing without persistence");
             }
@@ -945,7 +951,7 @@ struct TurnContext {
     text: String,
     session: SessionState,
     system_prompt: String,
-    skills: Vec<crate::skills::SkillDescription>,
+    skills: Vec<buran_core::skills::SkillDescription>,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -1195,7 +1201,7 @@ fn build_system_prompt(
         Some(project_dir),
         instruction_files,
     ));
-    let skills = crate::skills::scan(skills_dirs);
+    let skills = buran_core::skills::scan(skills_dirs);
     if !skills.is_empty() {
         if !prompt.trim().is_empty() {
             prompt.push('\n');
@@ -1287,7 +1293,7 @@ pub async fn serve_with(
 
 /// Serve with an EXPLICIT config: the subagent path, which pre-filters
 /// the MCP registry (`filter_for_subagent`) before this call.
-pub async fn serve_with_config(config: crate::config::Config) -> anyhow::Result<()> {
+pub async fn serve_with_config(config: buran_core::config::Config) -> anyhow::Result<()> {
     let builder = agent_builder_with_config(config, LlmClient::new).await?;
     builder
         .connect_to(Stdio::new())

@@ -9,7 +9,7 @@
 
 pub mod summarizer;
 
-use crate::llm::types::{ChatMessage, Role};
+use buran_core::llm::types::{ChatMessage, Role};
 
 /// Characters per estimated token (ADR 0006).
 const CHARS_PER_TOKEN: usize = 4;
@@ -124,7 +124,7 @@ pub fn cut_span(history: &[ChatMessage], keep_tokens: usize) -> Option<CutPoint>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::llm::types::ToolCallReq;
+    use buran_core::llm::types::ToolCallReq;
 
     #[test]
     fn token_estimate_counts_content_and_call_shells() {
@@ -132,8 +132,8 @@ mod tests {
         assert_eq!(est_tokens(&m), 100);
         let call = ChatMessage::assistant_with_tool_calls(vec![ToolCallReq {
             id: "12345678".into(),
-            ty: crate::llm::types::FunctionType::Function,
-            function: crate::llm::types::FunctionCall {
+            ty: buran_core::llm::types::FunctionType::Function,
+            function: buran_core::llm::types::FunctionCall {
                 name: "read_file".to_string(), // 9 chars
                 arguments: "{}".into(),
             },

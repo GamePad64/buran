@@ -3,6 +3,5 @@
 
 pub mod client;
 pub mod loop_;
-pub mod types;
 
 pub use client::{ChatEvent, ChatStream, LlmClient, LlmError};

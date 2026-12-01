@@ -1,9 +1,9 @@
 //! Lifecycle: chronological listing, fork isolation + lineage, latest,
 //! remove. Fork MUST never modify the original (spec Review Focus #3).
 
-use buran::atif::AtifRecord;
-use buran::llm::types::ChatMessage;
-use buran::store::{SessionHead, Store};
+use buran_core::atif::AtifRecord;
+use buran_core::llm::types::ChatMessage;
+use buran_core::store::{SessionHead, Store};
 
 fn meta(cwd: &str) -> SessionHead {
     SessionHead {
@@ -21,7 +21,7 @@ fn bytes_of(dir: &tempfile::TempDir, id: &str) -> Vec<u8> {
 }
 
 fn user_event(session: &str, text: &str) -> AtifRecord {
-    buran::atif::emit::message_event(session, &ChatMessage::user(text))
+    buran_core::atif::emit::message_event(session, &ChatMessage::user(text))
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn remove_deletes_the_file_and_notfound_on_repeat() {
     let f = store.create(meta("/")).unwrap();
     store.remove(f.id()).unwrap();
     assert!(matches!(store.remove(f.id()),
-        Err(buran::store::StoreError::NotFound(id)) if id == f.id()));
+        Err(buran_core::store::StoreError::NotFound(id)) if id == f.id()));
 }
 
 #[test]
@@ -124,7 +124,7 @@ fn head_reads_the_source_meta_without_touching_the_file() {
     assert!(
         matches!(
             store.head("01940000-0000-7000-8000-000000000009"),
-            Err(buran::store::StoreError::NotFound(_))
+            Err(buran_core::store::StoreError::NotFound(_))
         ),
         "unknown id is NotFound"
     );

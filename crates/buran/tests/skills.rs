@@ -1,4 +1,4 @@
-use buran::skills::{self, SkillDescription};
+use buran_core::skills::{self, SkillDescription};
 use std::path::PathBuf;
 
 fn fixtures_dir() -> PathBuf {

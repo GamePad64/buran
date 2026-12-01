@@ -5,8 +5,8 @@
 
 use std::time::Duration;
 
-use buran::config::{ApiKey, ProviderConfig};
-use buran::llm::LlmClient;
+use buran_agent::llm::LlmClient;
+use buran_core::config::{ApiKey, ProviderConfig};
 use hclient::mock::MockTransport;
 use serde_json::{Value, json};
 
@@ -52,12 +52,12 @@ fn hello_body() -> String {
 
 /// Test config: mock provider, no MCP servers, Ask policy — mirrors the
 /// stdio integration suite's `test_config`.
-fn test_config() -> buran::config::Config {
-    buran::config::Config {
+fn test_config() -> buran_core::config::Config {
+    buran_core::config::Config {
         provider: Some(provider()),
         mcp_servers: Vec::new(),
         skills_dirs: Vec::new(),
-        permission: buran::config::PermissionPolicy::Ask,
+        permission: buran_core::config::PermissionPolicy::Ask,
         permission_timeout: Duration::from_secs(2),
         sessions_dir: None,
         compaction: Default::default(),
@@ -77,7 +77,7 @@ async fn spawn_listen() -> (std::net::SocketAddr, MockTransport) {
     m.push_response_frames(sse(vec![Box::leak(hello_body().into_boxed_str())]));
     let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let m2 = m.clone();
-    let bound = buran::acp::serve_listen_with(addr, test_config(), move |_provider| {
+    let bound = buran_agent::acp::serve_listen_with(addr, test_config(), move |_provider| {
         Ok(LlmClient::with_transport(
             provider(),
             hclient::Client::builder(m2.clone()).build().unwrap(),

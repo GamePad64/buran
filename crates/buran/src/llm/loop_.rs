@@ -18,11 +18,11 @@ use std::sync::Arc;
 use tokio::sync::{mpsc, watch};
 
 use super::client::{ChatEvent, LlmClient};
-use super::types::{
+use crate::mcp::{McpError, ToolOutput};
+use buran_core::llm::types::{
     ChatMessage, ChatRequest, FinishReason, FunctionCall, FunctionType, ToolCallReq, ToolDef,
     ToolDefFn, Usage,
 };
-use crate::mcp::{McpError, ToolOutput};
 
 /// How tools reach the loop. `McpManager` implements it in production;
 /// tests stub it. Object-safe via boxed futures (`Arc<dyn ToolCaller>`).
@@ -196,7 +196,7 @@ pub struct AgentLoop {
     on_turn_end: Option<String>,
     /// Per-hook wall-clock cap, seconds (from `[hooks] timeout_secs`).
     hook_timeout_secs: u64,
-    skills: Vec<crate::skills::SkillDescription>,
+    skills: Vec<buran_core::skills::SkillDescription>,
 }
 
 impl AgentLoop {
@@ -217,7 +217,7 @@ impl AgentLoop {
     }
 
     /// Registers the skills loadable via the `<skill>` tag convention.
-    pub fn with_skills(mut self, skills: Vec<crate::skills::SkillDescription>) -> Self {
+    pub fn with_skills(mut self, skills: Vec<buran_core::skills::SkillDescription>) -> Self {
         self.skills = skills;
         self
     }
@@ -621,7 +621,7 @@ impl AgentLoop {
             return None;
         }
         let skill = self.skills.iter().find(|s| s.name == name)?;
-        let body = crate::skills::load_body(skill).ok()?;
+        let body = buran_core::skills::load_body(skill).ok()?;
         let mut message = String::from("The user loaded the skill `");
         message.push_str(name);
         message.push_str("`. Follow its instructions:\n\n");

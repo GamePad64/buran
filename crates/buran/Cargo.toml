@@ -1,12 +1,17 @@
 [package]
-name = "buran"
-version = "1.11.0"
+name = "buran-agent"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 description = "Lightweight ACP agent harness: one binary, zero built-in tools, everything via MCP"
 
+[[bin]]
+name = "buran"
+path = "src/main.rs"
+
 [dependencies]
+buran-core = { path = "../buran-core" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

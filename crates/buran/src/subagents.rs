@@ -28,12 +28,12 @@ pub struct AgentState {
 type ChildTable = Arc<Mutex<HashMap<String, Arc<AgentState>>>>;
 
 pub struct SubagentsServer {
-    config: crate::config::Config,
+    config: buran_core::config::Config,
     children: ChildTable,
 }
 
 impl SubagentsServer {
-    pub fn new(config: crate::config::Config) -> Self {
+    pub fn new(config: buran_core::config::Config) -> Self {
         Self {
             config,
             children: Arc::new(Mutex::new(HashMap::new())),
@@ -165,12 +165,12 @@ impl SubagentsServer {
 
 /// The newest transcript id in the config's sessions root — the parent
 /// session (see spawn_child's comment for why this is the channel).
-fn latest_session_id(config: &crate::config::Config) -> anyhow::Result<String> {
-    let store = crate::store::Store::new(
+fn latest_session_id(config: &buran_core::config::Config) -> anyhow::Result<String> {
+    let store = buran_core::store::Store::new(
         config
             .sessions_dir
             .clone()
-            .unwrap_or_else(crate::store::Store::default_root),
+            .unwrap_or_else(buran_core::store::Store::default_root),
     );
     store
         .latest()
@@ -397,7 +397,7 @@ impl ServerHandler for SubagentsServer {
 
 /// Entry: `buran subagents` — load config, require `[subagents].enabled`,
 /// serve MCP over stdio.
-pub fn run(config: crate::config::Config) -> anyhow::Result<()> {
+pub fn run(config: buran_core::config::Config) -> anyhow::Result<()> {
     if !config.subagents.enabled {
         anyhow::bail!("subagents are disabled: add [subagents] enabled = true to the config");
     }

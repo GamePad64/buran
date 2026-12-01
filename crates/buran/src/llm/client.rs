@@ -11,8 +11,8 @@ use std::collections::VecDeque;
 
 use hclient::sse::{DEFAULT_MAX_EVENT_SIZE, SseEvent, SseStream};
 
-use super::types::{ApiErrorBody, ChatChunk, ChatRequest, FinishReason, Usage};
-use crate::config::ProviderConfig;
+use buran_core::config::ProviderConfig;
+use buran_core::llm::types::{ApiErrorBody, ChatChunk, ChatRequest, FinishReason, Usage};
 
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {

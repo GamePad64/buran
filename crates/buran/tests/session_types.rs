@@ -1,8 +1,8 @@
 //! Transcript record types: serde round-trips so v1.5 can serialize
 //! sessions to canonical JSONL without redesign (spec open question 4).
 
-use buran::llm::types::ChatMessage;
-use buran::session::{TranscriptMeta, TranscriptRecord};
+use buran_core::llm::types::ChatMessage;
+use buran_core::session::{TranscriptMeta, TranscriptRecord};
 
 #[test]
 fn message_record_round_trips() {
@@ -74,7 +74,7 @@ fn record_meta() -> TranscriptMeta {
 #[test]
 fn debug_chunk_parse() {
     let frame = r#"{"choices":[{"delta":{"content":"partial prose"}},{"delta":{},"finish_reason":"length"}]}"#;
-    let chunk: Result<buran::llm::types::ChatChunk, _> = serde_json::from_str(frame);
+    let chunk: Result<buran_core::llm::types::ChatChunk, _> = serde_json::from_str(frame);
     match chunk {
         Ok(c) => println!(
             "CHOICES: {:?}",

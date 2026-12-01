@@ -6,11 +6,11 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use buran::config::{ApiKey, ProviderConfig};
-use buran::llm::LlmClient;
-use buran::llm::loop_::{AgentLoop, PermissionDecision, SessionState, ToolCaller, TurnEvent};
-use buran::llm::types::{FinishReason, Role};
-use buran::mcp::{McpError, ToolOutput};
+use buran_agent::llm::LlmClient;
+use buran_agent::llm::loop_::{AgentLoop, PermissionDecision, SessionState, ToolCaller, TurnEvent};
+use buran_agent::mcp::{McpError, ToolOutput};
+use buran_core::config::{ApiKey, ProviderConfig};
+use buran_core::llm::types::{FinishReason, Role};
 use hclient::mock::MockTransport;
 
 fn provider() -> ProviderConfig {
@@ -97,12 +97,12 @@ async fn full_turn_text_tool_then_final_text() {
     let tools = Arc::new(StubCaller::default());
     // Catalog entry matching the scripted tool call: server "fs", tool
     // "read" → wire name fs__read.
-    let entry = buran::mcp::ToolEntry {
+    let entry = buran_agent::mcp::ToolEntry {
         server: "fs".into(),
-        tool: buran::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
+        tool: buran_agent::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
     };
     let loop_ = AgentLoop::new(llm, tools.clone(), "be helpful".to_string())
-        .with_catalog(&buran::mcp::ToolCatalog::new(vec![entry]));
+        .with_catalog(&buran_agent::mcp::ToolCatalog::new(vec![entry]));
     let mut session = SessionState::default();
 
     let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
@@ -331,12 +331,12 @@ async fn same_tool_streak_guard_cuts_after_n_identical_rounds() {
 
     let llm = LlmClient::with_transport(provider(), hclient::Client::builder(m).build().unwrap());
     let tools = Arc::new(StubCaller::default());
-    let entry = buran::mcp::ToolEntry {
+    let entry = buran_agent::mcp::ToolEntry {
         server: "fs".into(),
-        tool: buran::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
+        tool: buran_agent::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
     };
     let loop_ = AgentLoop::new(llm, tools.clone(), "be helpful".to_string())
-        .with_catalog(&buran::mcp::ToolCatalog::new(vec![entry]))
+        .with_catalog(&buran_agent::mcp::ToolCatalog::new(vec![entry]))
         .with_same_tool_streak_guard(4);
     let mut session = SessionState::default();
 
@@ -389,12 +389,12 @@ async fn streak_guard_threshold_is_configurable() {
 
     let llm = LlmClient::with_transport(provider(), hclient::Client::builder(m).build().unwrap());
     let tools = Arc::new(StubCaller::default());
-    let entry = buran::mcp::ToolEntry {
+    let entry = buran_agent::mcp::ToolEntry {
         server: "fs".into(),
-        tool: buran::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
+        tool: buran_agent::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
     };
     let loop_ = AgentLoop::new(llm, tools.clone(), "be helpful".to_string())
-        .with_catalog(&buran::mcp::ToolCatalog::new(vec![entry]))
+        .with_catalog(&buran_agent::mcp::ToolCatalog::new(vec![entry]))
         .with_same_tool_streak_guard(2);
     let mut session = SessionState::default();
 
@@ -455,12 +455,12 @@ async fn streak_guard_ignores_tool_calls_with_differing_args() {
 
     let llm = LlmClient::with_transport(provider(), hclient::Client::builder(m).build().unwrap());
     let tools = Arc::new(StubCaller::default());
-    let entry = buran::mcp::ToolEntry {
+    let entry = buran_agent::mcp::ToolEntry {
         server: "fs".into(),
-        tool: buran::mcp::McpTool::new("read", "read file", serde_json::Map::new()),
+        tool: buran_agent::mcp::McpTool::new("read", "read file", serde_json::Map::new()),
     };
     let loop_ = AgentLoop::new(llm, tools.clone(), "be helpful".to_string())
-        .with_catalog(&buran::mcp::ToolCatalog::new(vec![entry]))
+        .with_catalog(&buran_agent::mcp::ToolCatalog::new(vec![entry]))
         .with_same_tool_streak_guard(4);
     let mut session = SessionState::default();
     let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
@@ -497,7 +497,7 @@ mod hooks_tests {
     //! hook fails open with the original.
 
     use super::*;
-    use buran::llm::loop_::{PermissionDecision, SessionState, TurnEvent};
+    use buran_agent::llm::loop_::{PermissionDecision, SessionState, TurnEvent};
 
     fn tool_call_frame() -> &'static str {
         concat!(
@@ -535,9 +535,9 @@ mod hooks_tests {
         });
 
         // Catalog entry matching the scripted tool call (wire name fs__read).
-        let entry = buran::mcp::ToolEntry {
+        let entry = buran_agent::mcp::ToolEntry {
             server: "fs".into(),
-            tool: buran::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
+            tool: buran_agent::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
         };
         // The hook: a real `sh -c` process rewriting the JSON "result"
         // field — exactly the contract the loop consumes.
@@ -556,7 +556,7 @@ mod hooks_tests {
             Arc::new(caller),
             "be helpful".to_string(),
         )
-        .with_catalog(&buran::mcp::ToolCatalog::new(vec![entry]))
+        .with_catalog(&buran_agent::mcp::ToolCatalog::new(vec![entry]))
         .with_post_tool_use(hook);
         let mut session = SessionState::default();
         let _summary = loop_
@@ -705,9 +705,9 @@ mod hooks_edge_tests {
         let m2 = m.clone();
 
         let caller = Arc::new(StubCaller::default());
-        let entry = buran::mcp::ToolEntry {
+        let entry = buran_agent::mcp::ToolEntry {
             server: "fs".into(),
-            tool: buran::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
+            tool: buran_agent::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
         };
         let loop_ = AgentLoop::new(
             LlmClient::with_transport(
@@ -717,7 +717,7 @@ mod hooks_edge_tests {
             caller,
             "be helpful".to_string(),
         )
-        .with_catalog(&buran::mcp::ToolCatalog::new(vec![entry]))
+        .with_catalog(&buran_agent::mcp::ToolCatalog::new(vec![entry]))
         // Silent exit-0 hook.
         .with_post_tool_use(Some("true".into()));
 

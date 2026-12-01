@@ -428,13 +428,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
-name = "buran"
+name = "buran-agent"
 version = "1.11.0"
 dependencies = [
  "agent-client-protocol",
  "agent-client-protocol-http",
  "anyhow",
  "axum",
+ "buran-core",
  "clap",
  "futures",
  "hclient",
@@ -448,6 +449,20 @@ dependencies = [
  "toml",
  "tracing",
  "tracing-subscriber",
+ "uuid",
+]
+
+[[package]]
+name = "buran-core"
+version = "1.11.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "toml",
+ "tracing",
  "uuid",
 ]
 

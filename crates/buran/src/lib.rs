@@ -1,15 +1,10 @@
 pub mod acp;
 pub mod agentsmd;
-pub mod atif;
 pub mod compact;
-pub mod config;
 pub mod doctor;
 pub mod hooks;
 pub mod injection;
 pub mod llm;
 pub mod mcp;
 pub mod run;
-pub mod session;
-pub mod skills;
-pub mod store;
 pub mod subagents;

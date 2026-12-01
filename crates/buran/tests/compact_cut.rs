@@ -6,8 +6,8 @@
 //! wire correctness, not policy). `cut_span` is pure: same history,
 //! same budget, same cut.
 
-use buran::compact::cut_span;
-use buran::llm::types::{ChatMessage, FunctionCall, ToolCallReq};
+use buran_agent::compact::cut_span;
+use buran_core::llm::types::{ChatMessage, FunctionCall, ToolCallReq};
 
 fn u(text: &str) -> ChatMessage {
     ChatMessage::user(text)
@@ -25,7 +25,7 @@ fn big(tag: &str) -> ChatMessage {
 fn assistant_with_call(id: &str) -> ChatMessage {
     ChatMessage::assistant_with_tool_calls(vec![ToolCallReq {
         id: id.into(),
-        ty: buran::llm::types::FunctionType::Function,
+        ty: buran_core::llm::types::FunctionType::Function,
         function: FunctionCall {
             name: "read_file".into(),
             arguments: "{}".into(),
@@ -83,7 +83,7 @@ fn cut_never_starts_on_a_dangling_tool_result() {
     let cut = cut_span(&history, 4).expect("span exists");
     let kept = &history[cut..];
     for msg in kept {
-        if msg.role == buran::llm::types::Role::Tool {
+        if msg.role == buran_core::llm::types::Role::Tool {
             panic!("kept span starts with a dangling tool result: cut={cut}");
         }
         if !msg.tool_calls.is_empty() {

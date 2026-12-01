@@ -4,8 +4,8 @@
 //! (ADR 0001) and the projection has exactly one definition — replay
 //! (loadSession), the loop, and tests all read the same window.
 
-use buran::llm::loop_::SessionState;
-use buran::llm::types::{ChatMessage, Role};
+use buran_agent::llm::loop_::SessionState;
+use buran_core::llm::types::{ChatMessage, Role};
 
 #[test]
 fn window_without_compaction_is_the_full_history() {
