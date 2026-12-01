@@ -219,16 +219,16 @@ fn hub_child_pids(pid: u32) -> Vec<u32> {
 /// group leaders; killing the group takes bundled-MCP children with it,
 /// mirroring a real crash).
 fn kill_pid_group(pid: i32) {
+    // libc's kill(2) with a negative pid targets the whole process GROUP
+    // (the SDK spawns agents as group leaders; killing the group takes
+    // bundled-MCP children with it, mirroring a real crash). Plain libc
+    // instead of inline asm: the asm! version was x86_64-only and broke
+    // the aarch64-linux build (final-fix minor 1).
+    unsafe extern "C" {
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
     unsafe {
-        std::arch::asm!(
-            "syscall",
-            inlateout("rax") 62usize => _, // __NR_kill
-            in("rdi") -pid,
-            in("rsi") 9usize,              // SIGKILL
-            out("rcx") _,
-            out("r11") _,
-            options(nostack)
-        );
+        kill(-pid, 9); // SIGKILL
     }
 }
 

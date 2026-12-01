@@ -8,14 +8,12 @@ use std::sync::Arc;
 
 use tokio::sync::Mutex;
 
-/// Default socket path: `$XDG_RUNTIME_DIR/buran/hub.sock` (the brief pins
-/// this exact location for the runtime-directory case).
-pub fn default_socket_path() -> std::path::PathBuf {
-    match std::env::var("XDG_RUNTIME_DIR") {
-        Ok(dir) if !dir.is_empty() => std::path::PathBuf::from(dir).join("buran").join("hub.sock"),
-        _ => std::path::PathBuf::from("/tmp/buran/hub.sock"),
-    }
-}
+/// Default socket path. Final-fix M2: ONE canonical implementation lives
+/// in `buran_hub_client::locator` (the client and the hub must agree on
+/// where to meet); the hub re-exports it. (The pre-fix hub copy fell back
+/// to `/tmp/buran/hub.sock` while the locator fell back to the state dir
+/// — two "defaults" that disagreed.)
+pub use buran_hub_client::locator::default_socket_path;
 
 /// Lifecycle state of one hub-managed session.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
@@ -29,7 +27,9 @@ pub enum SessionState {
 /// One registered session.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
 pub struct SessionEntry {
-    /// Hub-wide session id (uuid v7, minted by the hub at session creation).
+    /// Hub-wide session id: `hub-<millis>-<n>` (per-connection counter,
+    /// minted by `server::mint_session_id`; NOT uuidv7 — ids sort
+    /// chronologically because the millis prefix dominates).
     pub id: String,
     /// Working directory the session's agent was spawned with.
     pub cwd: String,
@@ -139,5 +139,15 @@ mod tests {
         unsafe {
             std::env::remove_var("XDG_RUNTIME_DIR");
         }
+        // Without the runtime dir, the SHARED locator implementation
+        // (not a hub-local copy) picks the state dir — the same place a
+        // locating client looks, which is the M2 point.
+        assert!(
+            default_socket_path()
+                .to_string_lossy()
+                .ends_with("buran/hub.sock"),
+            "{:?}",
+            default_socket_path()
+        );
     }
 }

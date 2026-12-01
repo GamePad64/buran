@@ -6,3 +6,4 @@
 
 # Frontend build artifacts
 frontend/node_modules/
+test-results/

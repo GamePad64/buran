@@ -222,7 +222,9 @@ fn update_to_events(update: &HubUpdate, reply_tx: &ReplySink) -> Vec<ClientEvent
         }
         Some("_buran/permissionResolved") => {
             out.push(ClientEvent::PermissionResolved {
-                request_id: params["params"]["requestId"].as_i64().unwrap_or_default(),
+                // M1: snake_case, matching `_buran/permissionRequest`
+                // and the webui consumer.
+                request_id: params["params"]["request_id"].as_i64().unwrap_or_default(),
             });
         }
         _ => {}

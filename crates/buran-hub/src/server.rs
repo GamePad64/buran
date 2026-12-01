@@ -48,6 +48,27 @@ pub fn take_pending_agent(session_id: &str) -> Option<Arc<dyn AgentLink>> {
         .remove(session_id)
 }
 
+/// The mux clone the loader's spawn path uses for the B1 inbound-request
+/// handlers. `HubState::new` builds the loader closure before the mux is
+/// Arc'd, so the Arc is parked here once and taken per spawn. A `None`
+/// (before the slot is set) degrades the inbound-request handlers to
+/// honest errors rather than a panic.
+static MUX_LOADER_SLOT: StdMutex<Option<Arc<crate::session_mux::SessionMux>>> = StdMutex::new(None);
+
+fn set_mux_loader_slot(mux: Arc<crate::session_mux::SessionMux>) {
+    *MUX_LOADER_SLOT.lock().expect("mux slot lock") = Some(mux);
+}
+
+fn take_mux_loader_slot() -> crate::session_mux::SessionMux {
+    let arc = MUX_LOADER_SLOT
+        .lock()
+        .expect("mux slot lock")
+        .as_ref()
+        .expect("mux loader slot set at HubState::new")
+        .clone();
+    (*arc).clone()
+}
+
 /// Server state shared across connection tasks.
 #[derive(Clone)]
 pub struct HubState {
@@ -86,6 +107,10 @@ impl HubState {
         let delegator_for_load = Arc::clone(&delegator);
         let fallback_for_load = bundled_fs_fallback;
         let death_channel = mux.death_sender();
+        // The loader closure is built BEFORE the mux is Arc'd (it belongs
+        // to the mux itself), so the B1 inbound-request handlers get the
+        // mux through this take-once slot, set right after `mux_arc`
+        // exists below.
         mux.set_loader(Arc::new(move |session_id: String| {
             let registry = registry_for_load.clone();
             let delegator = Arc::clone(&delegator_for_load);
@@ -103,8 +128,13 @@ impl HubState {
                 // at Live while the child died must still resurrect.
                 let spawned = crate::agent::spawn_process(
                     &entry,
-                    &delegator,
+                    Arc::clone(&delegator),
                     fallback_for_load,
+                    // A clone of the SAME shared mux state (parked in the
+                    // slot after `mux_arc`): the inbound-request handlers
+                    // (B1) must broadcast to the same subscribers the
+                    // live session uses.
+                    take_mux_loader_slot(),
                     Some(death_channel.clone()),
                 )
                 .await;
@@ -128,6 +158,9 @@ impl HubState {
             })
         }));
         let mux_arc = Arc::new(mux);
+        // Park the finished mux for the loader's spawn path (B1: the
+        // inbound-request handlers need the same subscriber set).
+        set_mux_loader_slot(Arc::clone(&mux_arc));
         // Liveness mirror (Task 13): the mux is the authority on agent
         // death (its spawn worker sees the turn fail); the registry entry
         // follows so `_buran/hubListSessions` reflects Dead without the
@@ -307,26 +340,16 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
         };
         tokio::spawn(async move {
             while let Some(update) = updates.recv().await {
-                // Two envelope shapes arrive on the mux stream: named
-                // hub notifications (`_buran/*`, `{method, params}`) and
-                // the agent's serialized `SessionNotification`, which is
-                // FLAT (`{sessionId, update}` — serde has no method
-                // field). Reshape the flat form into the wire dialect
-                // the TUI/webui pumps parse (`session/update` with
-                // `{sessionId, update}` params).
-                let envelope = if update.get("method").is_some() {
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "method": update["method"],
-                        "params": update.get("params").cloned().unwrap_or(serde_json::Value::Null),
-                    })
-                } else {
-                    serde_json::json!({
-                        "jsonrpc": "2.0",
-                        "method": "session/update",
-                        "params": update,
-                    })
-                };
+                // Every mux envelope is now NAMED (`{method, params,
+                // acp_method}` — final-fix M5/B1), so reshaping is just
+                // adding the `jsonrpc` field. The agent's flat
+                // `SessionNotification` form was pre-named by the pump
+                // (`session/update`).
+                let envelope = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": update["method"],
+                    "params": update.get("params").cloned().unwrap_or(serde_json::Value::Null),
+                });
                 let frame = match serde_json::to_vec(&envelope) {
                     Ok(f) => f,
                     Err(_) => break,
@@ -627,6 +650,23 @@ async fn dispatch(
             }))
         }
         "session/new" => {
+            // I3 ruling (final fix): the hub v1 dialect PARSES
+            // `mcp_servers` (protocol.rs SessionNewParams) but the hub
+            // uses SERVER-SIDE config only — a client-supplied MCP list
+            // is rejected with a clear error rather than silently
+            // dropped. (Wire-compat note: `buran-tui`/`buran-webui` send
+            // an empty list and are unaffected.)
+            if params
+                .get("mcp_servers")
+                .and_then(|m| m.as_array())
+                .is_some_and(|list| !list.is_empty())
+            {
+                return Err(
+                    "the hub ignores client-supplied mcp_servers (v1 uses server-side config only); \
+                     configure MCP servers in the hub's config/.mcp.json instead"
+                        .to_string(),
+                );
+            }
             let session_id = mint_session_id(conn).await;
             let cwd = params
                 .get("cwd")
@@ -670,9 +710,12 @@ async fn dispatch(
             // this spawn returns the link directly.
             match crate::agent::spawn_process_with(
                 &entry,
-                &state.delegator,
+                Arc::clone(&state.delegator),
                 state.bundled_fs_fallback,
                 None,
+                // The inbound-request handlers (B1) broadcast through the
+                // same mux the session subscribes under.
+                (*state.mux).clone(),
                 Some(state.mux.death_sender()),
             )
             .await
