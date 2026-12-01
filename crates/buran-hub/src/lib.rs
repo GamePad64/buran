@@ -5,6 +5,7 @@
 pub mod agent;
 pub mod attach;
 pub mod capabilities;
+pub mod install;
 pub mod registry;
 pub mod server;
 pub mod session_mux;
