@@ -31,10 +31,11 @@ pub enum Answer {
     Cancel,
 }
 
-/// The channel a UI answer travels on: (hub request id, choice). The
-/// client owns the receiving end and turns it into a
-/// `_buran/permissionReply` on the shared connection.
-pub(crate) type ReplySink = mpsc::Sender<(i64, Answer)>;
+/// The channel a UI answer travels on: (hub request id, the question
+/// payload verbatim, choice). The question rides along so the reply
+/// worker can resolve the option id by kind — the agent resolves the
+/// outcome by option id, so a kind-only reply would be an implicit deny.
+pub(crate) type ReplySink = mpsc::Sender<(i64, serde_json::Value, Answer)>;
 
 /// One pending permission request, surfaced to the UI. The UI keeps it
 /// until the user answers; `answer` forwards the choice to the client's
@@ -88,7 +89,7 @@ impl PermissionQuestion {
         };
         // Fire-and-forget: the reply task awaits the shared connection
         // lock; the UI loop must not block on it.
-        let _ = reply.try_send((self.request_id, choice));
+        let _ = reply.try_send((self.request_id, self.request.clone(), choice));
     }
 }
 
@@ -270,7 +271,7 @@ impl AcpClient {
             .map_err(|e| anyhow::anyhow!("hub initialize failed: {e}"))?;
 
         let (event_tx, event_rx) = mpsc::channel::<ClientEvent>(256);
-        let (reply_tx, reply_rx) = mpsc::channel::<(i64, Answer)>(16);
+        let (reply_tx, reply_rx) = mpsc::channel::<(i64, serde_json::Value, Answer)>(16);
         let updates = conn.updates();
         let conn_arc = Arc::new(tokio::sync::Mutex::new(conn));
         tokio::spawn(update_pump(updates, event_tx, reply_tx));
@@ -459,28 +460,50 @@ async fn update_pump(
     }
 }
 
+/// The option kinds each user intent accepts, in preference order (same
+/// resolve-by-kind rule the old ACP client applied: AllowOnce before
+/// AllowAlways, RejectOnce before RejectAlways).
+const OPTION_KINDS_ALLOW: &[&str] = &["allow_once", "allow_always"];
+const OPTION_KINDS_REJECT: &[&str] = &["reject_once", "reject_always"];
+
+/// Resolve the wire outcome for a user choice against the question the
+/// hub broadcast: pick the FIRST option whose kind matches the intent and
+/// carry BOTH its optionId and kind — the agent resolves by option id, so
+/// a kind-only outcome would fall through to an implicit deny. No
+/// matching option (or Cancel) yields a cancel outcome.
+fn resolve_outcome(request: &serde_json::Value, choice: Answer) -> serde_json::Value {
+    let kinds: &[&str] = match choice {
+        Answer::Allow => OPTION_KINDS_ALLOW,
+        Answer::Reject => OPTION_KINDS_REJECT,
+        Answer::Cancel => &[],
+    };
+    let option = kinds.iter().find_map(|kind| {
+        request
+            .get("options")?
+            .as_array()?
+            .iter()
+            .find(|o| o.get("kind").and_then(|k| k.as_str()) == Some(*kind))
+            .cloned()
+    });
+    match option {
+        Some(option) => serde_json::json!({
+            "optionId": option["optionId"],
+            "kind": option["kind"],
+        }),
+        None => serde_json::json!({ "kind": "cancel" }),
+    }
+}
+
 /// The reply worker: UI answers → `_buran/permissionReply` frames on the
-/// shared connection. The outcome is resolved from the choice alone: the
-/// hub broadcasts option ids it minted from the agent's question, but the
-/// hub forwards the winning outcome verbatim — the option id chosen by
-/// kind is the contract, and the question payload rode the broadcast the
-/// UI already saw. (A question with options not matching the standard
-/// kinds answers `cancel`; the hub-side policy denies.)
+/// shared connection. The question payload rode the reply channel (the
+/// pump saw it on the broadcast), so the outcome can carry the exact
+/// optionId the agent minted.
 async fn reply_worker(
     conn: Arc<tokio::sync::Mutex<SocketConnection>>,
-    mut reply_rx: mpsc::Receiver<(i64, Answer)>,
+    mut reply_rx: mpsc::Receiver<(i64, serde_json::Value, Answer)>,
 ) {
-    while let Some((request_id, choice)) = reply_rx.recv().await {
-        // The outcome shape mirrors the broadcast options: the chosen
-        // option id + kind, found by re-resolving nothing here — the
-        // hub-side mux expects `{optionId, kind}` and forwards verbatim.
-        // The kind is derivable from the choice itself; the optionId is
-        // left absent so the agent's default-policy path applies.
-        let outcome = serde_json::json!({ "kind": match choice {
-            Answer::Allow => "allow_once",
-            Answer::Reject => "reject_once",
-            Answer::Cancel => "cancel",
-        }});
+    while let Some((request_id, request, choice)) = reply_rx.recv().await {
+        let outcome = resolve_outcome(&request, choice);
         let result = conn
             .lock()
             .await
@@ -534,8 +557,52 @@ impl TurnHandle {
 mod tests {
     use super::*;
 
-    fn reply_sink() -> (ReplySink, mpsc::Receiver<(i64, Answer)>) {
+    fn reply_sink() -> (ReplySink, mpsc::Receiver<(i64, serde_json::Value, Answer)>) {
         mpsc::channel(16)
+    }
+
+    /// Fixture mirroring the hub's broadcast question: option ids are the
+    /// agent's own, kinds are the contract.
+    fn options_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "title": "run tool",
+            "options": [
+                {"optionId": "always-7", "kind": "allow_always"},
+                {"optionId": "once-3", "kind": "allow_once"},
+                {"optionId": "no-9", "kind": "reject_once"}
+            ]
+        })
+    }
+
+    #[test]
+    fn resolve_outcome_carries_the_matching_option_id() {
+        // Allow prefers AllowOnce (first kind in the preference list) and
+        // names its id — the agent resolves by optionId.
+        assert_eq!(
+            resolve_outcome(&options_fixture(), Answer::Allow),
+            serde_json::json!({"optionId": "once-3", "kind": "allow_once"})
+        );
+        assert_eq!(
+            resolve_outcome(&options_fixture(), Answer::Reject),
+            serde_json::json!({"optionId": "no-9", "kind": "reject_once"})
+        );
+        // Only AllowAlways on offer: Allow still resolves (second kind).
+        let always_only = serde_json::json!({
+            "options": [{"optionId": "always-7", "kind": "allow_always"}]
+        });
+        assert_eq!(
+            resolve_outcome(&always_only, Answer::Allow),
+            serde_json::json!({"optionId": "always-7", "kind": "allow_always"})
+        );
+        // No matching kind, or Cancel: cancel outcome.
+        assert_eq!(
+            resolve_outcome(&options_fixture(), Answer::Cancel),
+            serde_json::json!({"kind": "cancel"})
+        );
+        assert_eq!(
+            resolve_outcome(&serde_json::json!({ "options": [] }), Answer::Allow),
+            serde_json::json!({"kind": "cancel"})
+        );
     }
 
     #[test]
@@ -590,11 +657,17 @@ mod tests {
         assert_eq!(q.request_id(), 7);
         assert_eq!(q.title(), "run tool");
 
-        // Answering forwards (request id, choice) on the reply channel.
+        // Answering forwards (request id, question payload, choice) on
+        // the reply channel — the payload rides along so the worker can
+        // resolve the optionId by kind.
         q.answer(Answer::Allow);
-        let (id, choice) = reply_rx.try_recv().unwrap();
+        let (id, request, choice) = reply_rx.try_recv().unwrap();
         assert_eq!(id, 7);
         assert_eq!(choice, Answer::Allow);
+        assert_eq!(
+            resolve_outcome(&request, choice),
+            serde_json::json!({"optionId": "a", "kind": "allow_once"})
+        );
 
         // A second answer is a no-op (idempotent).
         q.answer(Answer::Reject);

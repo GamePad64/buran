@@ -105,6 +105,12 @@ impl<W: AsyncWriteExt + Unpin + Send> HubConnection<W> {
     /// request sends. Lagging receivers skip missed updates (broadcast
     /// semantics) — a transcript UI must drain promptly. Only one pump per
     /// connection: `next_update` remains the sequential alternative.
+    ///
+    /// Call this BEFORE traffic starts flowing: updates that arrived while
+    /// a request was in flight BEFORE the first `updates()` call went only
+    /// to the pending queue (`next_update`) — the broadcast sender is
+    /// created lazily here, so those earlier updates are NOT retro-fanned
+    /// out. In practice the pump subscribes right after connect.
     pub fn updates(&mut self) -> tokio::sync::broadcast::Receiver<HubUpdate> {
         match &self.update_tx {
             Some(tx) => tx.subscribe(),
