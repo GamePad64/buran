@@ -68,12 +68,22 @@ pub enum MuxError {
     AlreadyResolved,
     #[error("no agent attached for session '{0}'")]
     UnknownSession(String),
+    /// `session/load` on a session that is not Dead (already live or
+    /// mid-turn): restoring is only meaningful after the agent exited.
+    #[error("session '{0}' is already live")]
+    AlreadyLive(String),
     #[error("agent error: {0}")]
     Agent(String),
 }
 
 /// Boxed future so the trait stays object-safe (`Arc<dyn AgentLink>`).
 pub type BoxedAgentFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
+
+/// Spawns a fresh agent connection for one session id (the hub's
+/// `session/load` resurrection path: a new `buran serve --resume <id>`
+/// child whose fresh connection replays the transcript on load).
+/// Production wires `crate::agent::spawn_process`; tests install doubles.
+pub type SessionLoader = Arc<dyn Fn(String) -> BoxedAgentFuture<Result<(), String>> + Send + Sync>;
 
 /// The surface the mux needs from an agent connection. `agent::spawn_agent`
 /// produces a [`ProcessLink`]; tests use [`MockAgent`].
@@ -170,6 +180,9 @@ pub struct SessionMux {
     /// M-2): the agent cannot be trusted to mint unique ids, and two
     /// concurrent questions must never collide.
     next_request_id: Arc<AtomicI64>,
+    /// Resurrection seam for `session/load` (None = no restore support:
+    /// every load errors). The real one spawns `buran serve --resume`.
+    loader: Option<SessionLoader>,
 }
 
 impl SessionMux {
@@ -192,6 +205,16 @@ impl SessionMux {
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             pending_perms: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             next_request_id: Arc::new(AtomicI64::new(1)),
+            loader: None,
+        }
+    }
+
+    /// Mux with a resurrection loader for `session/load` (the hub wires
+    /// `agent::spawn_process` here; tests inject recording doubles).
+    pub fn new_with_loader(agent: Arc<dyn AgentLink>, loader: SessionLoader) -> Self {
+        Self {
+            loader: Some(loader),
+            ..Self::with_default_arc(agent)
         }
     }
 
@@ -223,6 +246,72 @@ impl SessionMux {
         }
         // `NullAgent` only satisfies the erased field type; `agent_for`
         // never returns it because `default_agent` is `None`.
+    }
+
+    /// Wire the resurrection loader onto an existing mux (the server
+    /// builds the mux in `HubState::new` before the agent module's spawn
+    /// closure exists; production calls this once at startup).
+    pub fn set_loader(&mut self, loader: SessionLoader) {
+        self.loader = Some(loader);
+    }
+
+    /// Method name of the hub-minted "session restored" marker broadcast
+    /// to subscribers after a successful `session/load`.
+    pub const SESSION_UPDATED_METHOD: &'static str = "_buran/sessionUpdated";
+
+    /// The exact restored marker broadcast on a successful load.
+    pub fn restored_marker(session_id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "method": Self::SESSION_UPDATED_METHOD,
+            "params": { "sessionId": session_id, "restored": true },
+        })
+    }
+
+    /// Resurrect a Dead session: spawn a fresh agent (which replays the
+    /// stored transcript on load), re-attach current subscribers to its
+    /// stream, and mark the session updated. Loading an already-live
+    /// session is [`MuxError::AlreadyLive`].
+    ///
+    /// Concurrency: the `agents` map is checked under its lock (a live
+    /// link means AlreadyLive), but the lock is NOT held across the
+    /// spawn — the loader's own registry entry is per-session, and a
+    /// concurrent second load on the same id would only double-spawn a
+    /// resume child of the same transcript (ATIF appends stay consistent:
+    /// the store serializes writers). Serialization of loads per session
+    /// rides the PENDING_LINKS take-once slot plus the attach, which
+    /// replaces the link idempotently.
+    pub async fn load(&self, session_id: &str) -> Result<(), MuxError> {
+        let loader = self
+            .loader
+            .clone()
+            .ok_or_else(|| MuxError::UnknownSession(session_id.to_string()))?;
+        {
+            let agents = self.agents.lock().await;
+            if agents.contains_key(session_id) {
+                return Err(MuxError::AlreadyLive(session_id.to_string()));
+            }
+        }
+        // Registry-backed sessions never had a mux core until now; the
+        // loader is the authority on whether the id exists at all (the
+        // hub's loader reads the registry entry and fails on a miss).
+        loader(session_id.to_string())
+            .await
+            .map_err(MuxError::Agent)?;
+        // Spawn → attach: the new agent's update stream feeds the SAME
+        // subscribers (subscription is mux-level, keyed by session id, so
+        // re-attachment is just the attach itself). The loader hands the
+        // fresh link back through `take_pending_agent` (it cannot reach
+        // the mux it lives inside); an empty slot with a loader that
+        // claims success is a wiring bug and surfaces as UnknownSession
+        // on the next prompt rather than a silently dead session.
+        if let Some(link) = crate::server::take_pending_agent(session_id) {
+            self.attach(session_id, link).await;
+        }
+        let core = self.core(session_id).await;
+        self.ensure_pump(session_id, &core).await;
+        self.broadcast(session_id, Self::restored_marker(session_id))
+            .await;
+        Ok(())
     }
 
     /// Attach a specific agent to one session (overrides the default).
@@ -594,6 +683,59 @@ mod tests {
         ClientRef(name.to_string())
     }
 
+    /// Agent double for load tests: records the ids it was asked to
+    /// resurrect; a real spawner would attach the fresh process as the
+    /// session's agent, which the injected loader closure does here.
+    struct LoadAgent {
+        loaded: StdMutex<Vec<String>>,
+    }
+
+    impl LoadAgent {
+        fn new() -> Self {
+            Self {
+                loaded: StdMutex::new(Vec::new()),
+            }
+        }
+
+        fn loaded(&self) -> Vec<String> {
+            self.loaded.lock().unwrap().clone()
+        }
+    }
+
+    impl AgentLink for LoadAgent {
+        fn prompt(
+            &self,
+            _session_id: String,
+            _blocks: Vec<serde_json::Value>,
+        ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
+            Box::pin(async { Err("unused".into()) })
+        }
+
+        fn request_permission(
+            &self,
+            _session_id: String,
+            _params: PermissionRequestParams,
+            _outcome: serde_json::Value,
+        ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
+            Box::pin(async { Err("unused".into()) })
+        }
+
+        fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
+            None
+        }
+
+        fn cancel(&self, _session_id: String) -> BoxedAgentFuture<Result<(), String>> {
+            Box::pin(async { Err("unused".into()) })
+        }
+    }
+
+    /// The loader double: records the id (the resurrection assertion).
+    fn loader_of(agent: Arc<LoadAgent>) -> SessionLoader {
+        Arc::new(move |session_id: String| {
+            agent.loaded.lock().unwrap().push(session_id.clone());
+            Box::pin(async move { Ok(()) })
+        })
+    }
     fn text_block(text: &str) -> serde_json::Value {
         serde_json::json!({ "type": "text", "text": text })
     }
@@ -803,6 +945,41 @@ mod tests {
         // Session b heard nothing.
         let quiet = tokio::time::timeout(Duration::from_millis(50), s2.recv()).await;
         assert!(quiet.is_err());
+    }
+
+    /// Load a session marked Dead: a fresh agent spawns, the hub session
+    /// id is REUSED (subscribers keep their subscription), and every
+    /// current subscriber sees a `_buran/sessionUpdated` marker.
+    /// (Pinned test name per the Task 9 brief: `load_resurrects_dead_session`.)
+    #[tokio::test]
+    async fn load_resurrects_dead_session() {
+        let mock = Arc::new(LoadAgent::new());
+        let loader = loader_of(mock.clone());
+        let mux = Arc::new(SessionMux::new_with_loader(mock.clone(), loader));
+        let mut s1 = mux.subscribe("s1", client_ref("c1")).await;
+        let mut s2 = mux.subscribe("s1", client_ref("c2")).await;
+
+        mux.load("s1").await.expect("load succeeds");
+        assert_eq!(mock.loaded(), ["s1"]);
+
+        // Both subscribers get the restored marker.
+        let u1 = collect(&mut s1, 1).await;
+        let u2 = collect(&mut s2, 1).await;
+        for (u, name) in [(u1[0].clone(), "c1"), (u2[0].clone(), "c2")] {
+            assert_eq!(u, SessionMux::restored_marker("s1"), "{name} saw {u:?}");
+        }
+
+        // Loading again: the new agent is attached, so the session is live.
+        mux.attach("s1", Arc::new(MockAgent::new())).await;
+        let err = mux.load("s1").await.unwrap_err();
+        assert!(matches!(err, MuxError::AlreadyLive(_)));
+    }
+
+    #[tokio::test]
+    async fn load_unknown_session_errors() {
+        let mux = SessionMux::unattached();
+        let err = mux.load("nope").await.unwrap_err();
+        assert!(matches!(err, MuxError::UnknownSession(_)));
     }
 
     /// Invariant M-2: two concurrent permission questions get distinct

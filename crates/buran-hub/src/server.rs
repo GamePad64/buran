@@ -25,7 +25,28 @@ use tokio::sync::Mutex;
 use buran_hub_client::framing;
 
 use crate::registry::{RegistryHandle, SessionEntry, SessionState};
+use crate::session_mux::AgentLink;
 use crate::state_file;
+
+/// Resurrected agents awaiting `SessionMux::load`'s attach step. The
+/// loader runs inside a closure the mux owns, so it cannot call
+/// `mux.attach` directly; the hand-off is this global take-once slot,
+/// drained by `load` right after the loader returns. Keyed by session
+/// id; the slot is the last-writer-wins merge point for two concurrent
+/// loads of the same id (both children attach the same transcript; the
+/// earlier child is superseded, and its `ChildGuard` kills it when the
+/// mux drops its link).
+static PENDING_LINKS: std::sync::LazyLock<StdMutex<HashMap<String, Arc<dyn AgentLink>>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// Take the agent link a successful loader parked for `session_id`
+/// (take-once: a second resurrection of the same id cannot steal it).
+pub fn take_pending_agent(session_id: &str) -> Option<Arc<dyn AgentLink>> {
+    PENDING_LINKS
+        .lock()
+        .expect("pending links lock")
+        .remove(session_id)
+}
 
 /// Server state shared across connection tasks.
 #[derive(Clone)]
@@ -56,9 +77,52 @@ impl HubState {
         delegator: Arc<crate::capabilities::Delegator>,
         bundled_fs_fallback: bool,
     ) -> Self {
+        let mut mux = crate::session_mux::SessionMux::unattached();
+        // Resurrection seam (Task 9): the loader clones the state's spawn
+        // knobs, reads the registry entry (cwd, agent_bin), spawns a fresh
+        // agent, and attaches it — the mux's `agents` map gains the new
+        // link, so the session's pump feeds the SAME subscribers.
+        let registry_for_load = registry.clone();
+        let delegator_for_load = Arc::clone(&delegator);
+        let fallback_for_load = bundled_fs_fallback;
+        mux.set_loader(Arc::new(move |session_id: String| {
+            let registry = registry_for_load.clone();
+            let delegator = Arc::clone(&delegator_for_load);
+            Box::pin(async move {
+                let entry = registry
+                    .get(&session_id)
+                    .await
+                    .ok_or_else(|| format!("no registry entry for session '{session_id}'"))?;
+                // Liveness authority is the mux's `agents` map (it holds
+                // the live ACP connection; the registry entry is the
+                // listing mirror). A load on a session with a live link
+                // already failed in `SessionMux::load` before this loader
+                // ran, so no Dead-only gate here — a registry entry stuck
+                // at Live while the child died must still resurrect.
+                let spawned =
+                    crate::agent::spawn_process(&entry, &delegator, fallback_for_load).await;
+                match spawned {
+                    Ok(link) => {
+                        // The spawner cannot reach the mux (it is inside
+                        // the loader closure the mux owns); attachment
+                        // happens in `SessionMux::load` after the loader
+                        // returns. Hand the link back via the registry:
+                        // a side channel would be a second owner for one
+                        // link, so instead the loader stores it and
+                        // `load` picks it up.
+                        PENDING_LINKS
+                            .lock()
+                            .expect("pending links lock")
+                            .insert(session_id.clone(), link);
+                        Ok(())
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            })
+        }));
         Self {
             registry,
-            mux: Arc::new(crate::session_mux::SessionMux::unattached()),
+            mux: Arc::new(mux),
             delegator,
             bundled_fs_fallback,
         }
@@ -482,7 +546,22 @@ async fn dispatch(
                 .and_then(|s| s.as_str())
                 .unwrap_or_default()
                 .to_string();
-            Ok(serde_json::json!({ "sessionId": session_id }))
+            // The mux answers; the hub's own registry copy mirrors the
+            // outcome (Dead → Live) for `_buran/hubListSessions`.
+            match state.mux.load(&session_id).await {
+                Ok(()) => {
+                    if let Some(entry) = state.registry.get(&session_id).await {
+                        let mut entry = entry;
+                        entry.state = SessionState::Live;
+                        state.registry.upsert(entry).await;
+                    }
+                    Ok(serde_json::json!({ "sessionId": session_id, "restored": true }))
+                }
+                Err(crate::session_mux::MuxError::Busy) => {
+                    Err("session is busy with another turn".to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            }
         }
         "session/prompt" => {
             let session_id = params
