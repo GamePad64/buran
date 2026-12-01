@@ -356,10 +356,9 @@ impl SessionMux {
         mut params: PermissionRequestParams,
     ) -> Result<PermissionResponse, MuxError> {
         params.session_id = session_id.to_string();
-        // Invariant M-2: the hub mints permission request ids. A caller
-        // (agent forward path) may pre-fill one only through
-        // `mint_request_id`; anything else is overwritten so concurrent
-        // questions can never collide.
+        // Invariant M-2: the hub mints permission request ids — any id the
+        // caller supplied is overwritten unconditionally (there is no
+        // pre-fill path), so concurrent questions can never collide.
         params.request_id = self.mint_request_id();
         let core = self.core(session_id).await;
         let (outcome_tx, outcome_rx) = oneshot::channel();

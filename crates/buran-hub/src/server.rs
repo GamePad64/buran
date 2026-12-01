@@ -156,6 +156,7 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
 
     let per_conn = PerConnection {
         next_id: 0,
+        client_label: format!("conn-{}", next_client_label()),
         sessions: std::collections::HashMap::new(),
     };
     let conn = Arc::new(Mutex::new(per_conn));
@@ -202,12 +203,22 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
 /// Successful dispatch result (already JSON-shaped).
 type DispatchResult = Result<serde_json::Value, String>;
 
+/// Monotonic per-connection label source (delegator key).
+fn next_client_label() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Session bookkeeping local to one client connection: maps the
 /// connection's session ids to their registry entries' agent children
 /// (agent attachment per session is a Task 7+ item; registry wiring is
 /// live now).
 struct PerConnection {
     next_id: u64,
+    /// This connection's label in the delegator (set at initialize; the
+    /// registry's owner tracking decides `is_owner`, not the label).
+    client_label: String,
     #[allow(dead_code)] // consumed when per-session agents attach.
     sessions: std::collections::HashMap<String, SessionEntry>,
 }
@@ -222,12 +233,38 @@ async fn dispatch(
     conn: &Arc<Mutex<PerConnection>>,
 ) -> DispatchResult {
     match method {
-        // ACP initialize: negotiate protocol version.
-        "initialize" => Ok(serde_json::json!({
-            "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(serde_json::json!(1)),
-            "agentCapabilities": {},
-            "authMethods": [],
-        })),
+        // ACP initialize: negotiate protocol version AND register the
+        // subscriber's client capabilities with the delegator (standard
+        // ACP `clientCapabilities` shape: `fs.{readTextFile,writeTextFile}`,
+        // `terminal`). is_owner=false here: ownership is a session-level
+        // fact (the session creator), set on `session/new`.
+        // TODO(Task 7): bind the real hub→client responder (the fs/*
+        // request closure over this connection) — registration without a
+        // bound responder fails fast per attempt and moves down the chain.
+        "initialize" => {
+            let caps = params
+                .get("clientCapabilities")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let fs = caps.get("fs");
+            let client_caps = crate::capabilities::ClientCaps {
+                fs: fs
+                    .and_then(|f| f.get("readTextFile").or_else(|| f.get("writeTextFile")))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                terminal: caps
+                    .get("terminal")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            let client = conn.lock().await.client_label.clone();
+            state.delegator.register(&client, client_caps, false).await;
+            Ok(serde_json::json!({
+                "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(serde_json::json!(1)),
+                "agentCapabilities": {},
+                "authMethods": [],
+            }))
+        }
         "session/new" => {
             let session_id = mint_session_id(conn).await;
             let cwd = params
@@ -328,6 +365,62 @@ mod tests {
     use super::*;
 
     use buran_hub_client::transport::SocketConnection;
+
+    /// A subscriber's `initialize` with fs client capabilities registers
+    /// it with the delegator: `has_fs_delegate()` flips, and the
+    /// advertisement would then declare fs to spawned agents.
+    #[tokio::test]
+    async fn initialize_registers_subscriber_fs_capabilities() {
+        let state = HubState::new(crate::registry::Registry::new().handle());
+        assert!(!state.delegator.has_fs_delegate());
+
+        let conn = Arc::new(Mutex::new(PerConnection {
+            next_id: 0,
+            client_label: next_client_label().to_string(),
+            sessions: std::collections::HashMap::new(),
+        }));
+        let params = serde_json::json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": { "readTextFile": true, "writeTextFile": true },
+            },
+        });
+        let result = dispatch("initialize", &params, &state, &conn)
+            .await
+            .expect("initialize succeeds");
+        assert_eq!(result["protocolVersion"], 1);
+
+        assert!(
+            state.delegator.has_fs_delegate(),
+            "initialize with fs caps must register the subscriber"
+        );
+        assert!(!state.delegator.has_terminal_delegate());
+
+        // And the advertisement is now honest about it.
+        let advertised = crate::capabilities::advertise(&state.delegator);
+        assert!(advertised.fs.read_text_file);
+    }
+
+    /// `initialize` without capabilities registers a capability-less
+    /// subscriber — it must NOT flip the delegator.
+    #[tokio::test]
+    async fn initialize_without_capabilities_registers_nothing() {
+        let state = HubState::new(crate::registry::Registry::new().handle());
+        let conn = Arc::new(Mutex::new(PerConnection {
+            next_id: 0,
+            client_label: next_client_label().to_string(),
+            sessions: std::collections::HashMap::new(),
+        }));
+        dispatch(
+            "initialize",
+            &serde_json::json!({ "protocolVersion": 1 }),
+            &state,
+            &conn,
+        )
+        .await
+        .unwrap();
+        assert!(!state.delegator.has_fs_delegate());
+    }
 
     #[tokio::test]
     async fn reject_second_hub_on_live_socket() {
