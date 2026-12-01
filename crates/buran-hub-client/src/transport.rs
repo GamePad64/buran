@@ -200,6 +200,66 @@ impl MockHub {
     }
 }
 
+/// A raw framed socket to the hub with BOTH directions exposed, for
+/// proxies that forward foreign JSON-RPC (the `attach` stdio bridge):
+/// unlike [`HubConnection`] it does not own a request id counter and does
+/// not route — it reads any frame and writes any frame. The dialect
+/// handshake is performed at construction.
+pub struct RawSocket {
+    reader: ReadHalf<UnixStream>,
+    writer: WriteHalf<UnixStream>,
+}
+
+impl RawSocket {
+    /// Connect over a unix socket, performing the `b'J'` dialect handshake.
+    pub async fn connect_unix(path: &Path) -> Result<RawSocket, ConnectError> {
+        let mut stream =
+            UnixStream::connect(path)
+                .await
+                .map_err(|source| ConnectError::Connect {
+                    path: path.display().to_string(),
+                    source,
+                })?;
+        stream
+            .write_all(&[framing::DIALECT_BYTE])
+            .await
+            .map_err(|_| ConnectError::Handshake)?;
+        let mut answer = [0u8; 1];
+        stream
+            .read_exact(&mut answer)
+            .await
+            .map_err(|_| ConnectError::Handshake)?;
+        if answer[0] != framing::DIALECT_BYTE {
+            return Err(ConnectError::Handshake);
+        }
+        let (reader, writer) = tokio::io::split(stream);
+        Ok(RawSocket { reader, writer })
+    }
+
+    /// Read one raw frame payload; `Err` on EOF or a corrupt frame.
+    pub async fn read_frame(&mut self) -> anyhow::Result<Vec<u8>> {
+        Ok(framing::read_frame(&mut self.reader).await?)
+    }
+
+    /// Write one raw frame payload.
+    pub async fn write_frame(&mut self, payload: &[u8]) -> anyhow::Result<()> {
+        Ok(framing::write_frame(&mut self.writer, payload).await?)
+    }
+
+    /// Split into independently owned halves: the reader goes to one task
+    /// (hub→client pump), the writer to another (client→hub pump). The
+    /// dialect handshake must already be done.
+    pub fn into_parts(self) -> (ReadHalf<UnixStream>, WriteHalf<UnixStream>) {
+        (self.reader, self.writer)
+    }
+
+    /// Reassemble a raw socket from halves (the mirror of `into_parts`,
+    /// for tests and re-aggregation after a split pump).
+    pub fn from_parts(reader: ReadHalf<UnixStream>, writer: WriteHalf<UnixStream>) -> RawSocket {
+        RawSocket { reader, writer }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

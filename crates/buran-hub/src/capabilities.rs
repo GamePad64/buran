@@ -138,6 +138,37 @@ impl Delegator {
         }
     }
 
+    /// Register with a bound responder in one step: the attach bridge and
+    /// the hub's own connection loop know the transport at registration
+    /// time, and an unbound window would fail delegation attempts that the
+    /// connected client could have answered.
+    pub async fn register_with_responder(
+        &self,
+        client: &str,
+        caps: ClientCaps,
+        is_owner: bool,
+        responder: Responder,
+    ) {
+        let seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        self.clients.lock().unwrap().insert(
+            client.to_string(),
+            ClientEntry {
+                caps,
+                is_owner,
+                seq,
+                responder,
+            },
+        );
+    }
+
+    /// Flag `client` as the session owner (the connection that created the
+    /// session); the owner heads every delegation chain.
+    pub async fn set_owner(&self, client: &str) {
+        if let Some(entry) = self.clients.lock().unwrap().get_mut(client) {
+            entry.is_owner = true;
+        }
+    }
+
     /// Drop a disconnected client from every chain.
     pub async fn client_gone(&self, client: &str) {
         self.clients.lock().unwrap().remove(client);

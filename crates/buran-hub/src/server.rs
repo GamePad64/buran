@@ -12,8 +12,11 @@
 //! this way either; hence a hand-rolled dispatch table over the FIXED
 //! method list, mirroring `HubRequest::method()` names on the wire.
 
+use std::collections::HashMap;
 use std::path::Path;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{UnixListener, UnixStream};
@@ -142,7 +145,18 @@ async fn shutdown_signal() {
     }
 }
 
+/// Global id source for hub→client JSON-RPC requests (fs/terminal
+/// delegation). Distinct from per-connection client request ids only for
+/// readability; correlation is per connection anyway.
+fn next_rpc_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
 /// One client connection: dialect handshake, then JSON-RPC dispatch loop.
+/// The same loop serves both directions: client→hub requests (dispatch
+/// table) and hub→client requests (delegation responses), keyed by
+/// `pending` correlation.
 async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result<()> {
     let (mut reader, mut writer) = tokio::io::split(stream);
 
@@ -161,29 +175,87 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
     };
     let conn = Arc::new(Mutex::new(per_conn));
 
+    // Hub→client delegation channel: the responder closure enqueues its
+    // request frame and its reply slot; the main loop writes the frame and
+    // correlates the response. Keeping the WRITER in the main loop avoids
+    // a second writer owner on the socket.
+    let (to_client, mut from_responder) = tokio::sync::mpsc::unbounded_channel::<ToClient>();
+    let responder: crate::capabilities::Responder = make_responder(to_client.clone());
+
+    // In-flight hub→client delegation requests, correlated by id.
+    let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
+
     loop {
-        let payload = framing::read_frame(&mut reader).await?;
-        let request: serde_json::Value = serde_json::from_slice(&payload)?;
-        let id = request
+        // Drain whatever the responder queued (fast, non-blocking) before
+        // blocking on the socket read. An empty queue (`Empty`) is the
+        // normal case — NOT an end-of-connection signal; only a closed
+        // channel (`Disconnected`) ends the loop, and that coincides with
+        // this task ending anyway.
+        while let Ok(ToClient::Request { frame, reply_tx }) = from_responder.try_recv() {
+            let request_id = extract_request_id(&frame);
+            if let Ok(mut p) = pending.lock() {
+                p.insert(request_id, reply_tx);
+            }
+            // Bounded write: a stuck subscriber fails its own delegation
+            // attempt instead of stalling this loop forever.
+            let write = framing::write_frame(&mut writer, &frame);
+            if tokio::time::timeout(crate::capabilities::DELEGATION_TIMEOUT, write)
+                .await
+                .is_err()
+                && let Some(reply_tx) = take_pending(&pending, request_id)
+            {
+                let _ = reply_tx.send(Err("write to subscriber timed out".into()));
+            }
+        }
+
+        let payload = match framing::read_frame(&mut reader).await {
+            Ok(p) => p,
+            Err(_) => break,
+        };
+        let message: serde_json::Value = match serde_json::from_slice(&payload) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "unparseable frame from subscriber");
+                continue;
+            }
+        };
+
+        // A response to a hub→client delegation request?
+        if message.get("method").is_none() {
+            if let Some(request_id) = message.get("id").and_then(|i| i.as_u64()) {
+                let result = if let Some(err) = message.get("error") {
+                    Err(err.to_string())
+                } else {
+                    Ok(message
+                        .get("result")
+                        .map(|r| r.to_string())
+                        .unwrap_or_else(|| "null".to_string()))
+                };
+                if let Some(reply_tx) = take_pending(&pending, request_id) {
+                    let _ = reply_tx.send(result);
+                }
+                continue;
+            }
+            // A response with no in-flight id: ignore (late reply after a
+            // timeout already failed the attempt).
+            continue;
+        }
+
+        let id = message
             .get("id")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
-        let method = request
+        let method = message
             .get("method")
             .and_then(|m| m.as_str())
             .unwrap_or_default()
             .to_string();
-        let params = request
+        let params = message
             .get("params")
             .cloned()
             .unwrap_or(serde_json::Value::Null);
 
-        let state = state.clone();
-        let conn = conn.clone();
-        // Each request handled inline keeps ordering per connection; the
-        // dispatch itself is fast (registry under a Mutex, no awaits held
-        // across the lock other than the short registry calls).
-        let response = dispatch(&method, &params, &state, &conn).await;
+        let response = dispatch(&method, &params, &state, &conn, &responder).await;
         let reply = match response {
             Ok(result) => serde_json::json!({
                 "jsonrpc": "2.0",
@@ -196,12 +268,85 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
                 "error": {"code": -32000, "message": message},
             }),
         };
-        framing::write_frame(&mut writer, &serde_json::to_vec(&reply)?).await?;
+        if framing::write_frame(&mut writer, &serde_json::to_vec(&reply)?)
+            .await
+            .is_err()
+        {
+            break;
+        }
     }
+
+    // Detach: the subscriber leaves every delegation chain.
+    let client_label = conn.lock().await.client_label.clone();
+    state.delegator.client_gone(&client_label).await;
+    Ok(())
+}
+
+/// One queued hub→client item: a delegation request frame to write, with
+/// the slot its correlated response must land in.
+enum ToClient {
+    Request {
+        frame: Vec<u8>,
+        reply_tx: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
+}
+
+/// Build the hub→client responder closure for one subscriber connection:
+/// enqueue a delegation request frame plus its reply slot; the connection
+/// loop writes the frame and correlates the response.
+fn make_responder(
+    to_client: tokio::sync::mpsc::UnboundedSender<ToClient>,
+) -> crate::capabilities::Responder {
+    Arc::new(move |method: &str, params: &serde_json::Value| {
+        let to_client = to_client.clone();
+        let method = method.to_string();
+        let params = params.clone();
+        Box::pin(async move {
+            let request_id = next_rpc_id();
+            let envelope = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": params,
+            });
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            to_client
+                .send(ToClient::Request {
+                    frame: serde_json::to_vec(&envelope)
+                        .map_err(|e| format!("frame serialize failed: {e}"))?,
+                    reply_tx,
+                })
+                .map_err(|_| "subscriber connection closed".to_string())?;
+            // The delegator bounds each attempt with DELEGATION_TIMEOUT;
+            // this await is covered by that.
+            reply_rx
+                .await
+                .unwrap_or_else(|_| Err("subscriber connection dropped".to_string()))
+        }) as Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+    })
+}
+
+/// Pull the numeric id out of an already-serialized request envelope.
+fn extract_request_id(frame: &[u8]) -> u64 {
+    serde_json::from_slice::<serde_json::Value>(frame)
+        .ok()
+        .and_then(|v| v.get("id").and_then(|i| i.as_u64()))
+        .unwrap_or(0)
+}
+
+/// Remove and return one pending reply slot.
+fn take_pending(
+    pending: &PendingMap,
+    request_id: u64,
+) -> Option<tokio::sync::oneshot::Sender<Result<String, String>>> {
+    pending.lock().ok()?.remove(&request_id)
 }
 
 /// Successful dispatch result (already JSON-shaped).
 type DispatchResult = Result<serde_json::Value, String>;
+
+/// In-flight hub→client delegation requests, correlated by id.
+type PendingMap = Arc<StdMutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<String, String>>>>>;
 
 /// Monotonic per-connection label source (delegator key).
 fn next_client_label() -> u64 {
@@ -231,16 +376,14 @@ async fn dispatch(
     params: &serde_json::Value,
     state: &HubState,
     conn: &Arc<Mutex<PerConnection>>,
+    responder: &crate::capabilities::Responder,
 ) -> DispatchResult {
     match method {
         // ACP initialize: negotiate protocol version AND register the
-        // subscriber's client capabilities with the delegator (standard
-        // ACP `clientCapabilities` shape: `fs.{readTextFile,writeTextFile}`,
-        // `terminal`). is_owner=false here: ownership is a session-level
+        // subscriber's client capabilities with the delegator, binding the
+        // real hub→client responder (the fs/* request closure over this
+        // connection). is_owner=false here: ownership is a session-level
         // fact (the session creator), set on `session/new`.
-        // TODO(Task 7): bind the real hub→client responder (the fs/*
-        // request closure over this connection) — registration without a
-        // bound responder fails fast per attempt and moves down the chain.
         "initialize" => {
             let caps = params
                 .get("clientCapabilities")
@@ -258,7 +401,10 @@ async fn dispatch(
                     .unwrap_or(false),
             };
             let client = conn.lock().await.client_label.clone();
-            state.delegator.register(&client, client_caps, false).await;
+            state
+                .delegator
+                .register_with_responder(&client, client_caps, false, Arc::clone(responder))
+                .await;
             Ok(serde_json::json!({
                 "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(serde_json::json!(1)),
                 "agentCapabilities": {},
@@ -280,6 +426,11 @@ async fn dispatch(
             };
             state.registry.upsert(entry.clone()).await;
             conn.lock().await.sessions.insert(session_id.clone(), entry);
+            // The connection that creates a session is its owner: it heads
+            // every delegation chain for that session (session-level fact,
+            // set once per connection here).
+            let client = conn.lock().await.client_label.clone();
+            state.delegator.set_owner(&client).await;
             Ok(serde_json::json!({ "sessionId": session_id }))
         }
         "session/load" => {
@@ -385,7 +536,11 @@ mod tests {
                 "fs": { "readTextFile": true, "writeTextFile": true },
             },
         });
-        let result = dispatch("initialize", &params, &state, &conn)
+        let responder: crate::capabilities::Responder = Arc::new(|_m, _p| {
+            Box::pin(async { Err("test responder".to_string()) })
+                as Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+        });
+        let result = dispatch("initialize", &params, &state, &conn, &responder)
             .await
             .expect("initialize succeeds");
         assert_eq!(result["protocolVersion"], 1);
@@ -411,11 +566,16 @@ mod tests {
             client_label: next_client_label().to_string(),
             sessions: std::collections::HashMap::new(),
         }));
+        let responder: crate::capabilities::Responder = Arc::new(|_m, _p| {
+            Box::pin(async { Err("test responder".to_string()) })
+                as Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+        });
         dispatch(
             "initialize",
             &serde_json::json!({ "protocolVersion": 1 }),
             &state,
             &conn,
+            &responder,
         )
         .await
         .unwrap();
