@@ -257,11 +257,6 @@ async fn mint_session_id(conn: &Arc<Mutex<PerConnection>>) -> String {
     format!("hub-{now}-{}", conn.next_id)
 }
 
-// Re-export so integration tests (and Task 6) can drive the server through
-// the exact client transport it serves.
-#[allow(unused_imports)]
-pub use buran_hub_client::transport::ConnectError;
-
 #[cfg(test)]
 mod tests {
     use super::*;
