@@ -1,0 +1,210 @@
+//! Pinned test surface for the webui server shell (Task 10).
+//!
+//! All tests drive `buran_webui::router(test_state())` with
+//! `tower::ServiceExt::oneshot` — no real TCP in unit tests.
+
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use buran_webui::http::{AppState, InEnvelope, OutEnvelope};
+use tokio::sync::{broadcast, mpsc};
+
+use tower::ServiceExt;
+
+/// Recorded-envelope fake hub link; also pushes envelopes back onto the
+/// state's broadcast channel to simulate hub→browser events.
+struct MockHub {
+    tx: mpsc::UnboundedSender<InEnvelope>,
+    #[allow(dead_code)]
+    events: broadcast::Sender<OutEnvelope>,
+}
+
+impl buran_webui::http::HubLink for MockHub {
+    fn forward(
+        &self,
+        envelope: InEnvelope,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>> {
+        self.tx.send(envelope).expect("mock hub receiver alive");
+        Box::pin(std::future::ready(Ok(())))
+    }
+}
+
+async fn test_state() -> AppState {
+    let (tx, _rx) = mpsc::unbounded_channel();
+    let (events, _) = broadcast::channel(64);
+    AppState::new(Arc::new(MockHub { tx, events }))
+}
+
+fn state_with_hub(hub: Arc<dyn buran_webui::http::HubLink>) -> AppState {
+    AppState::new(hub)
+}
+
+/// Session cwd points at a real temp dir populated like the brief's
+/// `/tmp/proj` scenario (fs restriction needs a live cwd to canonicalize).
+async fn test_state_with_session_cwd(file: &str, content: &str) -> (AppState, std::path::PathBuf) {
+    let tmp = tempfile::tempdir().unwrap();
+    let proj = tmp.path().join("proj");
+    std::fs::create_dir_all(proj.join("src")).unwrap();
+    std::fs::write(proj.join("src/lib.rs"), content).unwrap();
+    // Keep the tempdir alive for the process duration by leaking; tests
+    // are short-lived.
+    let _tmp: &'static tempfile::TempDir = Box::leak(Box::new(tmp));
+    let proj = proj.canonicalize().unwrap();
+    let st = test_state().await;
+    st.add_session(buran_webui::SessionInfo {
+        session_id: "s1".to_string(),
+        cwd: proj.display().to_string(),
+    })
+    .await;
+    let _ = file;
+    (st, proj)
+}
+
+async fn get_fs(st: &AppState, session: &str, path: &str) -> axum::response::Response {
+    let uri = format!("/api/fs?session={session}&path={}", urlencode(path));
+    let app = buran_webui::router(st.clone());
+    app.oneshot(Request::builder().uri(uri).body(Body::empty()).unwrap())
+        .await
+        .unwrap()
+}
+
+fn urlencode(s: &str) -> String {
+    s.bytes()
+        .map(|b| match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'/' | b'.' | b'-' | b'_' | b'~' => {
+                (b as char).to_string()
+            }
+            _ => format!("%{b:02X}"),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn serves_embedded_index() {
+    let app = buran_webui::router(test_state().await);
+    let res = axum::body::to_bytes(
+        app.oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap()
+            .into_body(),
+        1 << 20,
+    )
+    .await
+    .unwrap();
+    assert!(
+        std::str::from_utf8(&res)
+            .unwrap()
+            .contains("<div id=\"app\">")
+    );
+}
+
+#[tokio::test]
+async fn fs_endpoints_refuse_outside_cwd() {
+    let (st, _proj) = test_state_with_session_cwd("unused", "pub fn f() {}").await;
+    for path in ["/etc/passwd", "proj/../escape", "../escape"] {
+        let res = get_fs(&st, "s1", path).await;
+        assert_eq!(res.status(), StatusCode::FORBIDDEN, "path {path}");
+    }
+    let ok = get_fs(&st, "s1", "src/lib.rs").await;
+    assert_eq!(ok.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(ok.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(&body[..], b"pub fn f() {}");
+}
+
+#[tokio::test]
+async fn fs_put_writes_within_cwd() {
+    let (st, proj) = test_state_with_session_cwd("unused", "").await;
+    let app = buran_webui::router(st.clone());
+    let res = app
+        .oneshot(
+            Request::builder()
+                .method("PUT")
+                .uri(format!(
+                    "/api/fs?session=s1&path={}",
+                    urlencode("src/new.txt")
+                ))
+                .body(Body::from("hello"))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NO_CONTENT);
+    let written = std::fs::read_to_string(proj.join("src/new.txt")).unwrap();
+    assert_eq!(written, "hello");
+}
+
+#[tokio::test]
+async fn fs_unknown_session_is_404() {
+    let (st, _proj) = test_state_with_session_cwd("unused", "").await;
+    let res = get_fs(&st, "nope", "src/lib.rs").await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test]
+async fn sessions_rest_lists_registered_sessions() {
+    let st = test_state().await;
+    st.add_session(buran_webui::SessionInfo {
+        session_id: "s1".into(),
+        cwd: "/tmp/proj".into(),
+    })
+    .await;
+    let app = buran_webui::router(st);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&body).unwrap().contains("\"s1\""));
+}
+
+#[tokio::test]
+async fn ws_envelope_roundtrip() {
+    // WS-over-oneshot is fiddly; per the brief's allowance, exercise the
+    // envelope codec + hub forwarding through the WS handler's contract:
+    // inbound envelopes reach the hub link, and hub events serialize into
+    // the outbound envelopes with the pinned shapes.
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    let (events, mut events_rx) = broadcast::channel(64);
+    let st = state_with_hub(Arc::new(MockHub {
+        tx,
+        events: events.clone(),
+    }));
+
+    // A forwarded prompt envelope maps to a hub-shaped request.
+    st.hub
+        .forward(InEnvelope::Prompt {
+            session_id: "s1".into(),
+            blocks: vec![serde_json::json!({"type": "text", "text": "hi"})],
+        })
+        .await
+        .unwrap();
+    let sent = rx.recv().await.unwrap();
+    assert_eq!(
+        serde_json::to_value(&sent).unwrap(),
+        serde_json::json!({
+            "type": "prompt",
+            "session_id": "s1",
+            "blocks": [{"type": "text", "text": "hi"}]
+        })
+    );
+
+    // A hub event broadcasts as a session_update envelope.
+    let _ = events.send(OutEnvelope::SessionUpdate {
+        session_id: "s1".into(),
+        payload: serde_json::json!({"sessionUpdate": "agent_message_chunk"}),
+    });
+    let env = events_rx.recv().await.unwrap();
+    let v = serde_json::to_value(&env).unwrap();
+    assert_eq!(v["type"], "session_update");
+    assert_eq!(v["session_id"], "s1");
+    assert_eq!(v["sessionUpdate"], "agent_message_chunk");
+}
