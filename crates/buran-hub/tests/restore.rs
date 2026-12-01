@@ -101,7 +101,7 @@ impl Drop for Rpc {
 /// in-process only, and these are separate processes; an unroutable
 /// URL is the honest stand-in for "no LLM call will be made").
 fn agent_env(home: &std::path::Path) -> Vec<(String, String)> {
-    let config = "[provider]\nname = \"mock\"\nbase_url = \"http://mock.invalid/v1\"\nmodel = \"mock-model\"\napi_key = \"sk-test\"\n\n[permissions]\npolicy = \"allow_all\"\n";
+    let config = "[provider]\nname = \"mock\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"mock-model\"\napi_key = \"sk-test\"\n\n[permissions]\npolicy = \"allow_all\"\n";
     // The agent reads `$HOME/.config/buran/config.toml` (XDG_CONFIG_HOME
     // is not consulted for the global config; see Config::load_with_env).
     let dir = home.join(".config/buran");
