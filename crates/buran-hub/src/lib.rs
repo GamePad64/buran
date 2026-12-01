@@ -3,6 +3,7 @@
 //! JSON dialect (see `buran_hub_client::framing`) over a unix socket.
 
 pub mod agent;
+pub mod attach;
 pub mod capabilities;
 pub mod registry;
 pub mod server;

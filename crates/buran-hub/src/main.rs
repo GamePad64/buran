@@ -20,8 +20,9 @@ enum Command {
         #[arg(long)]
         socket: Option<std::path::PathBuf>,
     },
-    /// Attach to a running hub (locate or spawn a private one) and list
-    /// its sessions — a thin CLI over the Task 3 locator.
+    /// Attach to a running hub (locate or spawn a private one) and proxy
+    /// stdio JSON-RPC both ways: a stdio ACP client (Zed) drives the hub
+    /// through this bridge. Never writes logs to stdout.
     Attach {
         /// Explicit socket path (bypasses the locator's candidate list).
         #[arg(long)]
@@ -52,16 +53,17 @@ fn main() -> anyhow::Result<()> {
             runtime.block_on(buran_hub::server::run(&socket))
         }
         Command::Attach { socket } => {
+            // stdout is the client's JSON-RPC channel here too: logs go to
+            // stderr only.
+            tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .init();
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(async move {
-                let (mut conn, _provenance) =
-                    buran_hub_client::locator::locate(socket.as_deref()).await?;
-                let result = conn
-                    .send(buran_hub_client::protocol::HubRequest::ListSessions)
-                    .await?;
-                println!("{}", serde_json::to_string_pretty(&result)?);
-                Ok(())
-            })
+            runtime.block_on(buran_hub::attach::run(socket))
         }
         Command::Install { print } => {
             let unit = systemd_unit();

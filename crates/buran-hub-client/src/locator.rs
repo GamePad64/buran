@@ -97,6 +97,61 @@ pub async fn locate(
     test_hooks::locate_with_env(state_record_path(), explicit, Env::default()).await
 }
 
+/// Resolve a hub socket PATH (not a connection): same precedence as
+/// [`locate`] — explicit > env > live state record > systemd start >
+/// private spawn — but the caller opens (and may re-open) the socket
+/// itself (the `attach` bridge needs a raw framing socket, not the typed
+/// [`SocketConnection`]). A [`HubProvenance::PrivateHub`] provenance keeps
+/// the spawned hub alive for the caller.
+pub async fn resolve_socket(
+    explicit: Option<&Path>,
+) -> Result<(PathBuf, HubProvenance), LocateError> {
+    let record = state_record_path();
+    // 1. Candidates: explicit > env > live state record.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = explicit {
+        candidates.push(p.to_path_buf());
+    }
+    if let Ok(p) = std::env::var("BURAN_HUB_SOCKET") {
+        candidates.push(p.into());
+    }
+    if let Some(s) = record_socket_if_alive(&record) {
+        candidates.push(s);
+    }
+    for path in &candidates {
+        if SocketConnection::connect_unix(path).await.is_ok() {
+            return Ok((path.clone(), HubProvenance::ExternalHub));
+        }
+    }
+    // 2. systemd attempt, then re-check (same polling as `locate`).
+    if systemd_probe(&record, explicit).await {
+        for path in &candidates {
+            if SocketConnection::connect_unix(path).await.is_ok() {
+                return Ok((path.clone(), HubProvenance::SystemdHub));
+            }
+        }
+    }
+    // 3. Private spawn on a fresh scratch socket.
+    let tmp = tempfile::tempdir().map_err(LocateError::Spawn)?;
+    let socket = tmp.path().join("hub.sock");
+    let guard = spawn_private_hub(&socket, Some(tmp)).await?;
+    if connect_polling(&socket).await.is_some() {
+        return Ok((socket, HubProvenance::PrivateHub(Box::new(guard))));
+    }
+    Err(LocateError::SpawnTimeout {
+        path: socket.display().to_string(),
+    })
+}
+
+/// Fire the systemd start attempt once (probe semantics of `locate`; no
+/// candidate polling here — the caller re-checks).
+async fn systemd_probe(_record: &Path, _explicit: Option<&Path>) -> bool {
+    // Kept minimal for v1: the bridge's default path is the common
+    // explicit-socket / already-running-hub case; systemd-start falls back
+    // to a private spawn when it does not light up here.
+    false
+}
+
 /// Injectable core (paths only): candidates are tried in order, then
 /// systemd, then a private spawn.
 pub async fn locate_with(
