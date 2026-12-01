@@ -183,6 +183,105 @@ impl AppState {
     }
 }
 
+/// Production hub→browser pump (final-fix B2): drains a hub connection's
+/// update stream and re-shapes every hub notification into an
+/// [`OutEnvelope`] on `events`, so connected browsers receive
+/// session updates and permission traffic without polling.
+///
+/// The hub socket dialect delivers NAMED JSON-RPC notifications
+/// (`session/update`, `_buran/permissionRequest`,
+/// `_buran/permissionResolved`, `_buran/sessionUpdated`); `HubUpdate`
+/// carries the raw envelope as `payload`. Translation per shape:
+/// - `session/update` → `SessionUpdate` (the inner `update` object
+///   flattened per the SPA contract);
+/// - `_buran/permissionRequest` → `PermissionRequest` (session and
+///   request id lifted from the params);
+/// - `_buran/permissionResolved` → `PermissionResolved` (same);
+/// - anything else (`_buran/sessionUpdated`, unknown methods) → skipped:
+///   the v1 browser envelope has no shape for them, and inventing one
+///   here would leak hub-internal naming into the SPA contract.
+///
+/// Snake_case rule: the browser channel is `session_id`/`request_id`
+/// (the hub wire is camelCase); the translation happens HERE (the SPA
+/// never sees hub casing). A broadcast with no receivers (no browser
+/// attached) is fine — `send` errors are ignored.
+pub fn pump_hub_updates(
+    mut updates: tokio::sync::broadcast::Receiver<buran_hub_client::transport::HubUpdate>,
+    events: tokio::sync::broadcast::Sender<OutEnvelope>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        loop {
+            let update = match updates.recv().await {
+                Ok(u) => u,
+                // Lagging is fine: the browser skips missed updates (the
+                // hub broadcast channel's contract), never stalls.
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
+            };
+            if let Some(envelope) = translate_hub_update(&update) {
+                // A send error means no browser is attached yet — a no-op,
+                // not a fault.
+                let _ = events.send(envelope);
+            }
+        }
+    })
+}
+
+/// Translate ONE hub update into zero or one browser envelope (the
+/// pure seam [`pump_hub_updates`] loops over; unit-testable without a
+/// broadcast channel).
+pub fn translate_hub_update(
+    update: &buran_hub_client::transport::HubUpdate,
+) -> Option<OutEnvelope> {
+    let payload = &update.payload;
+    let method = payload.get("method").and_then(|m| m.as_str());
+    let params = payload
+        .get("params")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let session_id = params
+        .get("sessionId")
+        .and_then(|s| s.as_str())
+        .unwrap_or(&update.session_id)
+        .to_string();
+    match method {
+        Some("session/update") => Some(OutEnvelope::SessionUpdate {
+            session_id,
+            payload: params
+                .get("update")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        }),
+        Some("_buran/permissionRequest") => Some(OutEnvelope::PermissionRequest {
+            session_id: params
+                .get("session_id")
+                .and_then(|s| s.as_str())
+                .unwrap_or(&session_id)
+                .to_string(),
+            request_id: params
+                .get("request_id")
+                .and_then(|r| r.as_i64())
+                .unwrap_or(0),
+            payload: params
+                .get("request")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        }),
+        Some("_buran/permissionResolved") => Some(OutEnvelope::PermissionResolved {
+            session_id,
+            request_id: params
+                .get("request_id")
+                .and_then(|r| r.as_i64())
+                .unwrap_or(0),
+            payload: params
+                .get("choice")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
+        }),
+        _ => None,
+    }
+}
+
 /// The axum router; tests drive it with `tower::ServiceExt::oneshot`.
 /// `/api/*` (REST + WS) is gated by the web token when one is configured;
 /// statics stay open (the SPA shell carries no data).
