@@ -10,21 +10,61 @@ use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 
 /// Extract the presented token from the request (Bearer header first,
-/// then `?token=`). `None` when the client presented nothing.
+/// then `?token=`). `None` when the client presented nothing. The scheme
+/// match is case-insensitive per RFC 9110 §11.2 (auth-scheme is
+/// case-insensitive); the token itself stays case-sensitive.
 fn presented_token(headers: &HeaderMap, uri: &Uri) -> Option<String> {
     if let Some(token) = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
+        .and_then(|s| s.split_once(' '))
+        .filter(|(scheme, _)| scheme.eq_ignore_ascii_case("bearer"))
+        .map(|(_, token)| token)
     {
         return Some(token.trim().to_string());
     }
     uri.query().and_then(|q| {
         q.split('&').find_map(|pair| {
             let (k, v) = pair.split_once('=')?;
-            (k == "token").then(|| v.to_string())
+            (k == "token").then(|| percent_decode(v))
         })
     })
+}
+
+/// Minimal percent-decoding for query values (`%XX` and `+` as space, the
+/// `application/x-www-form-urlencoded` convention browsers use for WS
+/// query strings). Invalid escapes pass through literally.
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'%' => {
+                // Need two hex digits after `%`; otherwise pass through.
+                if let Some(b) = bytes
+                    .get(i + 1..i + 3)
+                    .and_then(|h| std::str::from_utf8(h).ok())
+                    .and_then(|h| u8::from_str_radix(h, 16).ok())
+                {
+                    out.push(b);
+                    i += 3;
+                    continue;
+                }
+                out.push(b'%');
+                i += 1;
+            }
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 /// Constant-time-ish comparison (equal-length XOR); not cryptographic
