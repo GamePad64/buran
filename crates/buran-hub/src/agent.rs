@@ -3,7 +3,12 @@
 //! ready-slot so early crashes reach the caller, handshake timeout), with
 //! hub differences: `--cwd` is passed to the agent, `initialize` declares
 //! fs + terminal capabilities (see `capabilities::advertise`), and the
-//! spawn result carries the raw child so the registry can track liveness.
+//! child process is owned by the SDK's `ChildGuard` (spawned as its own
+//! process-group leader and killed with the whole group when the ACP
+//! connection drops) — so `AgentProcess` is deliberately childless:
+//! holding the `connection` open IS holding the child alive, and closing
+//! it is the kill path (registry liveness tracking rides the update
+//! stream / `mark_dead`, not a raw child handle).
 //!
 //! `agent_bin` is a plain command string (shell-split via the SDK's
 //! `AcpAgent::from_str`) with an override parameter so tests run a stub
@@ -51,8 +56,9 @@ type ReadySlot = std::sync::Arc<
     >,
 >;
 
-/// A live spawned agent: the process (for liveness/kill) and the ACP
-/// connection (for requests), plus the update stream.
+/// A live spawned agent: the ACP connection (for requests; holding it
+/// open holds the child alive — the SDK's `ChildGuard` kills the process
+/// group when the connection drops) plus the update stream.
 #[derive(Debug)]
 pub struct AgentProcess {
     pub connection: ConnectionTo<agent_client_protocol::Agent>,

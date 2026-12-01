@@ -70,8 +70,14 @@ fn serve_writes_record_and_answers_then_sigterm_removes_it() {
         std::thread::sleep(Duration::from_millis(50));
     }
     assert!(!record.exists(), "hub.json survived SIGTERM");
+    // The hub handles SIGTERM gracefully and exits 0 (record removal ran —
+    // asserted above); anything else means the shutdown path broke.
     let status = child.wait().expect("wait for hub");
-    assert!(!status.success() || status.code().is_some());
+    assert_eq!(
+        status.code(),
+        Some(0),
+        "hub did not shut down cleanly on SIGTERM: {status}"
+    );
 }
 
 /// signal(pid, SIGTERM) without a libc dependency (mirrors the locator's

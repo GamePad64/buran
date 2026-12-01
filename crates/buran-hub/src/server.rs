@@ -24,11 +24,6 @@ use buran_hub_client::framing;
 use crate::registry::{RegistryHandle, SessionEntry, SessionState};
 use crate::state_file;
 
-/// Hard ceiling on one inbound frame: a hub is a local, trusted-ish peer,
-/// but a corrupt length prefix must fail the connection instead of
-/// attempting a multi-gigabyte allocation.
-const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
-
 /// Server state shared across connection tasks.
 #[derive(Clone)]
 pub struct HubState {
@@ -60,7 +55,16 @@ async fn run_inner(socket: &Path, record: &Path, registry: RegistryHandle) -> an
     if let Some(parent) = socket.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
-    // A stale socket file from a crashed previous hub would make bind fail.
+    // A stale socket file from a crashed previous hub would make bind fail,
+    // but a LIVE hub must not be robbed of its socket: if the path still
+    // answers the dialect handshake, refuse to start (SocketConnection
+    // performs the full `b'J'` exchange, so a non-hub file fails it too).
+    if buran_hub_client::transport::SocketConnection::connect_unix(socket)
+        .await
+        .is_ok()
+    {
+        anyhow::bail!("hub already listening at {}", socket.display());
+    }
     let _ = tokio::fs::remove_file(socket).await;
     let listener = UnixListener::bind(socket)?;
 
@@ -125,7 +129,7 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
     let conn = Arc::new(Mutex::new(per_conn));
 
     loop {
-        let payload = read_frame_capped(&mut reader).await?;
+        let payload = framing::read_frame(&mut reader).await?;
         let request: serde_json::Value = serde_json::from_slice(&payload)?;
         let id = request
             .get("id")
@@ -146,7 +150,7 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
         // Each request handled inline keeps ordering per connection; the
         // dispatch itself is fast (registry under a Mutex, no awaits held
         // across the lock other than the short registry calls).
-        let response = dispatch(&method, &params, &state, &conn, id.clone()).await;
+        let response = dispatch(&method, &params, &state, &conn).await;
         let reply = match response {
             Ok(result) => serde_json::json!({
                 "jsonrpc": "2.0",
@@ -161,21 +165,6 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
         };
         framing::write_frame(&mut writer, &serde_json::to_vec(&reply)?).await?;
     }
-}
-
-async fn read_frame_capped<R>(reader: &mut R) -> anyhow::Result<Vec<u8>>
-where
-    R: tokio::io::AsyncRead + Unpin,
-{
-    let mut len_buf = [0u8; 4];
-    tokio::io::AsyncReadExt::read_exact(reader, &mut len_buf).await?;
-    let len = u32::from_le_bytes(len_buf);
-    if len > MAX_FRAME_SIZE {
-        anyhow::bail!("frame of {len} bytes exceeds the {MAX_FRAME_SIZE}-byte limit");
-    }
-    let mut payload = vec![0u8; len as usize];
-    tokio::io::AsyncReadExt::read_exact(reader, &mut payload).await?;
-    Ok(payload)
 }
 
 /// Successful dispatch result (already JSON-shaped).
@@ -198,9 +187,7 @@ async fn dispatch(
     params: &serde_json::Value,
     state: &HubState,
     conn: &Arc<Mutex<PerConnection>>,
-    id: serde_json::Value,
 ) -> DispatchResult {
-    let _ = id;
     match method {
         // ACP initialize: negotiate protocol version.
         "initialize" => Ok(serde_json::json!({
@@ -264,14 +251,47 @@ mod tests {
     use buran_hub_client::transport::SocketConnection;
 
     #[tokio::test]
-    async fn reject_oversized_frame_length() {
-        let (mut tx, mut rx) = tokio::io::duplex(64);
-        let huge = MAX_FRAME_SIZE + 1;
-        tx.write_all(&huge.to_le_bytes()).await.unwrap();
-        drop(tx);
-        let result = read_frame_capped(&mut rx).await;
-        assert!(result.is_err());
-        assert!(result.unwrap_err().to_string().contains("exceeds"));
+    async fn reject_second_hub_on_live_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let record = dir.path().join("hub.json");
+        let first_registry = crate::registry::Registry::new().handle();
+        let record_clone = record.clone();
+        let first = tokio::spawn({
+            let socket = socket.clone();
+            async move { run_with(&socket, &record_clone, first_registry).await }
+        });
+        let mut conn = None;
+        for _ in 0..50 {
+            if let Ok(c) = SocketConnection::connect_unix(&socket).await {
+                conn = Some(c);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let _conn = conn.expect("first hub did not accept connections");
+
+        // A second hub on the same path must refuse to start...
+        let second = run_with(
+            &socket,
+            &dir.path().join("other.json"),
+            RegistryHandle::default(),
+        )
+        .await;
+        let error = second.unwrap_err();
+        assert!(error.to_string().contains("already listening"), "{error}");
+
+        // ...and the first hub must still answer (its socket was not stolen).
+        let mut conn = SocketConnection::connect_unix(&socket)
+            .await
+            .expect("first hub unreachable after takeover attempt");
+        let result = conn
+            .send(buran_hub_client::protocol::HubRequest::ListSessions)
+            .await
+            .unwrap();
+        assert_eq!(result["sessions"], serde_json::json!([]));
+
+        first.abort();
     }
 
     /// End-to-end through a real bound socket path: handshake, dispatch,
