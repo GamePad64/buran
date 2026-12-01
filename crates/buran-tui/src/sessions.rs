@@ -51,7 +51,9 @@ pub fn hub_catalog(
     let mut loadable = Vec::new();
     let mut hidden = 0usize;
     let mut sorted = rows.to_vec();
-    // Ids sort chronologically (uuidv7 hub-minted); newest first.
+    // Ids sort chronologically — agent transcript ids are uuidv7 (the
+    // store mints `Uuid::now_v7`), so lexicographic == chronological;
+    // newest first.
     sorted.sort_by(|a, b| b.id.cmp(&a.id));
     for row in sorted {
         let cwd = PathBuf::from(&row.cwd);
@@ -108,7 +110,8 @@ pub fn relative_age(started_at: &str, now_unix: u64) -> String {
 /// Scans `root` for `*.jsonl`, keeps rows whose cwd equals `here`, counts
 /// the rest. Newest first (uuidv7 stem order, reversed). A file whose head
 /// is not metadata is skipped: it cannot be loaded, and listing it would
-/// offer a row that errors.
+/// offer a row that errors. Filenames are uuidv7 transcripts (the store
+/// mints `Uuid::now_v7`), so stem order is chronological.
 pub fn catalog(root: &Path, here: &Path) -> PickerCatalog {
     let mut loadable = Vec::new();
     let mut hidden = 0usize;
