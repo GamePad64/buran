@@ -11,6 +11,14 @@ use serde::{Deserialize, Serialize};
 /// the connection layer adds `jsonrpc` and `id`.
 #[derive(Debug, Clone)]
 pub enum HubRequest {
+    /// ACP handshake: the hub negotiates the protocol version and — with
+    /// `client_capabilities` present — registers the connection as a
+    /// fs/terminal delegate (the same params shape the `attach` stdio
+    /// bridge forwards verbatim; the socket client declares them itself).
+    Initialize {
+        protocol_version: u32,
+        client_capabilities: serde_json::Value,
+    },
     NewSession(SessionNewParams),
     LoadSession {
         session_id: String,
@@ -41,6 +49,7 @@ impl HubRequest {
     /// JSON-RPC method name on the wire.
     pub fn method(&self) -> &'static str {
         match self {
+            HubRequest::Initialize { .. } => "initialize",
             HubRequest::NewSession(_) => "session/new",
             HubRequest::LoadSession { .. } => "session/load",
             HubRequest::Prompt { .. } => "session/prompt",
@@ -55,6 +64,13 @@ impl HubRequest {
     /// Request params as a JSON value (object, or null for `ListSessions`).
     pub fn params(&self) -> serde_json::Value {
         match self {
+            HubRequest::Initialize {
+                protocol_version,
+                client_capabilities,
+            } => serde_json::json!({
+                "protocolVersion": protocol_version,
+                "clientCapabilities": client_capabilities,
+            }),
             HubRequest::NewSession(p) => serde_json::to_value(p).expect("params serialize"),
             HubRequest::LoadSession { session_id } => {
                 serde_json::json!({ "sessionId": session_id })

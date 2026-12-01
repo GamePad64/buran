@@ -167,7 +167,7 @@ impl App {
         self.scroll = None;
     }
 
-    fn push_permission(&mut self, question: &PermissionQuestion, outcome: &str) {
+    pub fn push_permission(&mut self, question: &PermissionQuestion, outcome: &str) {
         self.entries.push(Entry::Permission {
             title: question.title().to_string(),
             outcome: outcome.to_string(),
