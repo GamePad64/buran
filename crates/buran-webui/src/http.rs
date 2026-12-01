@@ -119,6 +119,8 @@ pub struct AppState {
     /// Handle the production [`HubLink`] clones so hub-learned sessions
     /// (`session/new` responses) land in the shared session map.
     pub hub_registry: Arc<Mutex<Vec<SessionInfo>>>,
+    /// Web token gating `/api/*`; `None` allows all (loopback default).
+    pub web_token: Option<String>,
     next_browser_id: Arc<Mutex<u64>>,
 }
 
@@ -137,6 +139,7 @@ impl AppState {
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
             hub_registry: registry,
             hub,
+            web_token: None,
             next_browser_id: Arc::new(Mutex::new(0)),
         };
         state.drain_registry();
@@ -181,13 +184,21 @@ impl AppState {
 }
 
 /// The axum router; tests drive it with `tower::ServiceExt::oneshot`.
+/// `/api/*` (REST + WS) is gated by the web token when one is configured;
+/// statics stay open (the SPA shell carries no data).
 pub fn router(state: AppState) -> Router {
-    Router::new()
-        .route("/", get(index))
-        .route("/assets/{*path}", get(asset))
+    let api = Router::new()
         .route("/api/sessions", get(list_sessions))
         .route("/api/fs", get(read_fs).put(write_fs))
         .route("/api/ws", get(ws_upgrade))
+        .route_layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::auth::api_auth,
+        ));
+    Router::new()
+        .route("/", get(index))
+        .route("/assets/{*path}", get(asset))
+        .merge(api)
         .with_state(state)
 }
 

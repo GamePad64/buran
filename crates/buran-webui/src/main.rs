@@ -104,7 +104,7 @@ async fn main() -> anyhow::Result<()> {
         conn: Mutex::new(conn),
         registry: state_registry.clone(),
     });
-    let state = AppState::new_with_registry(hub, state_registry);
+    let mut state = AppState::new_with_registry(hub, state_registry);
 
     // Sync the session list once at startup so `/api/sessions` and the fs
     // restriction have cwd data before the first WS attach.
@@ -133,8 +133,7 @@ async fn main() -> anyhow::Result<()> {
             }
         }
     };
-    let _ = token; // middleware lands with Task 11's auth story; the token
-    // is generated/printed now so the contract is pinned.
+    state.web_token = token;
 
     let app = buran_webui::router(state);
     let listener = tokio::net::TcpListener::bind(cli.listen).await?;
