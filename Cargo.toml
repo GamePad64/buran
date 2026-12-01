@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/buran", "crates/buran-core", "crates/buran-tui", "crates/buran-hub-client", "crates/buran-hub"]
+members = ["crates/buran", "crates/buran-core", "crates/buran-tui", "crates/buran-hub-client", "crates/buran-hub", "crates/buran-webui"]
 
 [workspace.package]
 version = "1.11.0"

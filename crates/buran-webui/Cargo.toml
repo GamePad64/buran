@@ -1,0 +1,30 @@
+[package]
+name = "buran-webui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "buran_webui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "buran-webui"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true, features = ["ws", "query", "json"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+tracing.workspace = true
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+buran-hub-client = { path = "../buran-hub-client" }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"
