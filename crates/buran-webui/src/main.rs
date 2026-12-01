@@ -98,17 +98,26 @@ impl HubLink for RealHubLink {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    let (conn, _provenance) = locator::locate(cli.hub.as_deref()).await?;
+    let (mut conn, _provenance) = locator::locate(cli.hub.as_deref()).await?;
     let state_registry: buran_webui::http::Registry = Arc::new(Mutex::new(Vec::new()));
+    // Production hub→browser pump (final-fix B2): subscribe BEFORE any
+    // traffic (the broadcast fan-out is created lazily at the first
+    // `updates()` call — earlier updates only reach `next_update`), then
+    // spawn the task translating hub notifications into browser
+    // envelopes.
+    let updates = conn.updates();
+    // Sync the session list once at startup over the SAME connection
+    // (final-fix M4: the old code located the hub a second time just for
+    // this listing) — BEFORE the connection moves into the link.
+    let initial = list_initial_sessions(&mut conn).await;
     let hub: Arc<dyn HubLink> = Arc::new(RealHubLink {
         conn: Mutex::new(conn),
         registry: state_registry.clone(),
     });
     let mut state = AppState::new_with_registry(hub, state_registry);
-
-    // Sync the session list once at startup so `/api/sessions` and the fs
-    // restriction have cwd data before the first WS attach.
-    let initial = list_initial_sessions(cli.hub.as_ref()).await?;
+    // The state's broadcast channel is the pump's sink: everything the hub
+    // emits lands on the same channel the WS handler fans out from.
+    buran_webui::pump_hub_updates(updates, state.events.clone());
     for s in initial {
         state
             .add_session(SessionInfo {
@@ -142,22 +151,23 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Best-effort initial session list: connect a short-lived connection and
-/// ask `_buran/hubListSessions`; on any failure start with an empty map
-/// (the fs endpoints then 404 rather than mis-restrict).
+/// Best-effort initial session list over an EXISTING connection (final-fix
+/// M4: no second locate — the caller's connection already reached the hub).
+/// On any failure the list is empty (the fs endpoints then 404 rather than
+/// mis-restrict).
 async fn list_initial_sessions(
-    explicit: Option<&PathBuf>,
-) -> anyhow::Result<Vec<(String, String)>> {
-    let (mut conn, _prov) = locator::locate(explicit.map(|p| p.as_path())).await?;
+    conn: &mut buran_hub_client::transport::SocketConnection,
+) -> Vec<(String, String)> {
     let result = conn
         .send(buran_hub_client::protocol::HubRequest::ListSessions)
-        .await?;
+        .await
+        .unwrap_or(serde_json::Value::Null);
     let sessions = result
         .get("sessions")
         .and_then(|s| s.as_array())
         .cloned()
         .unwrap_or_default();
-    Ok(sessions
+    sessions
         .into_iter()
         .filter_map(|v| {
             Some((
@@ -165,7 +175,7 @@ async fn list_initial_sessions(
                 v.get("cwd")?.as_str()?.to_string(),
             ))
         })
-        .collect())
+        .collect()
 }
 
 /// Random hex token from the OS entropy source.

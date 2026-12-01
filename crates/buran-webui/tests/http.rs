@@ -419,3 +419,139 @@ async fn no_token_allows_all_api_requests() {
     let res = get_with_token(&st, "/api/sessions", None).await;
     assert_eq!(res.status(), StatusCode::OK);
 }
+
+// --- Hub-to-browser pump (final-fix B2) ---
+
+/// A hub notification envelope, as the hub's per-connection forwarder
+/// writes it onto the socket.
+fn hub_note(method: &str, params: serde_json::Value) -> buran_hub_client::transport::HubUpdate {
+    buran_hub_client::transport::HubUpdate {
+        session_id: params["sessionId"].as_str().unwrap_or_default().to_string(),
+        payload: serde_json::json!({ "jsonrpc": "2.0", "method": method, "params": params }),
+    }
+}
+
+#[tokio::test]
+async fn pump_translates_hub_frames_into_browser_envelopes() {
+    let (hub_tx, hub_rx) = broadcast::channel(16);
+    let (events, mut events_rx) = broadcast::channel(16);
+    buran_webui::pump_hub_updates(hub_rx, events);
+
+    // session/update -> SessionUpdate with the inner update flattened.
+    hub_tx
+        .send(hub_note(
+            "session/update",
+            serde_json::json!({
+                "sessionId": "s1",
+                "update": {"sessionUpdate": "agent_message_chunk", "content": {"type": "text"}}
+            }),
+        ))
+        .unwrap();
+    // _buran/permissionRequest -> PermissionRequest (snake_case id lift).
+    hub_tx
+        .send(hub_note(
+            "_buran/permissionRequest",
+            serde_json::json!({
+                "sessionId": "s1", "request_id": 7,
+                "session_id": "s1",
+                "request": {"title": "run tool"}
+            }),
+        ))
+        .unwrap();
+    // _buran/permissionResolved -> PermissionResolved.
+    hub_tx
+        .send(hub_note(
+            "_buran/permissionResolved",
+            serde_json::json!({"sessionId": "s1", "request_id": 7, "choice": {"optionId": "allow"}}),
+        ))
+        .unwrap();
+    // _buran/sessionUpdated has no browser shape: skipped.
+    hub_tx
+        .send(hub_note(
+            "_buran/sessionUpdated",
+            serde_json::json!({"sessionId": "s1", "restored": true}),
+        ))
+        .unwrap();
+
+    let mut got = Vec::new();
+    for _ in 0..3 {
+        got.push(
+            tokio::time::timeout(std::time::Duration::from_secs(2), events_rx.recv())
+                .await
+                .expect("pump stalled")
+                .expect("channel closed"),
+        );
+    }
+    match &got[0] {
+        OutEnvelope::SessionUpdate {
+            session_id,
+            payload,
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(
+                payload,
+                &serde_json::json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text"}})
+            );
+        }
+        other => panic!("expected SessionUpdate, got {other:?}"),
+    }
+    match &got[1] {
+        OutEnvelope::PermissionRequest {
+            session_id,
+            request_id,
+            ..
+        } => {
+            assert_eq!(session_id, "s1");
+            assert_eq!(*request_id, 7);
+        }
+        other => panic!("expected PermissionRequest, got {other:?}"),
+    }
+    match &got[2] {
+        OutEnvelope::PermissionResolved {
+            request_id,
+            payload,
+            ..
+        } => {
+            assert_eq!(*request_id, 7);
+            assert_eq!(payload["optionId"], "allow");
+        }
+        other => panic!("expected PermissionResolved, got {other:?}"),
+    }
+
+    // Nothing else arrived (sessionUpdated skipped): the 4th recv times out.
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), events_rx.recv())
+            .await
+            .is_err()
+    );
+}
+
+#[tokio::test]
+async fn translate_handles_flat_and_missing_session_ids() {
+    use buran_webui::translate_hub_update;
+    // Pure seam: camelCase sessionId, hub request_id snake_case.
+    let env = translate_hub_update(&hub_note(
+        "_buran/permissionRequest",
+        serde_json::json!({"sessionId": "s9", "request_id": 3, "request": {}}),
+    ))
+    .expect("translated");
+    match env {
+        OutEnvelope::PermissionRequest {
+            session_id,
+            request_id,
+            ..
+        } => {
+            assert_eq!(session_id, "s9");
+            assert_eq!(request_id, 3);
+        }
+        other => panic!("{other:?}"),
+    }
+    // Unknown methods -> None (no envelope shape).
+    assert!(
+        translate_hub_update(&hub_note(
+            "some/futureMethod",
+            serde_json::json!({"sessionId": "s9"})
+        ))
+        .is_none()
+    );
+}
