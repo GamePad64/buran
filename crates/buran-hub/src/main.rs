@@ -65,32 +65,6 @@ fn main() -> anyhow::Result<()> {
             let runtime = tokio::runtime::Runtime::new()?;
             runtime.block_on(buran_hub::attach::run(socket))
         }
-        Command::Install { print } => {
-            let unit = systemd_unit();
-            if print {
-                println!("{unit}");
-                Ok(())
-            } else {
-                let dir = std::env::var("HOME").unwrap_or_default() + "/.config/systemd/user";
-                std::fs::create_dir_all(&dir)?;
-                let path = format!("{dir}/buran-hub.service");
-                std::fs::write(&path, unit)?;
-                println!("installed {path}");
-                Ok(())
-            }
-        }
+        Command::Install { print } => buran_hub::install::run(print),
     }
-}
-
-/// The systemd user unit the locator looks for
-/// (`$HOME/.config/systemd/user/buran-hub.service`).
-fn systemd_unit() -> String {
-    let exe = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(|d| d.join("buran-hub")))
-        .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "/usr/local/bin/buran-hub".to_string());
-    format!(
-        "[Unit]\nDescription=Buran session hub\n\n[Service]\nExecStart={exe} serve\nRestart=on-failure\n\n[Install]\nWantedBy=default.target\n"
-    )
 }
