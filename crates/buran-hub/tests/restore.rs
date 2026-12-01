@@ -22,7 +22,6 @@
 
 use std::io::{BufRead, BufReader, Write};
 #[cfg(target_os = "linux")]
-use std::os::unix::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -40,7 +39,11 @@ impl Rpc {
         cmd.args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::null());
+            .stderr(if std::env::var("BURAN_E2E_HUB_LOG").is_ok() {
+                Stdio::inherit()
+            } else {
+                Stdio::null()
+            });
         for (k, v) in envs {
             cmd.env(k, v);
         }
@@ -98,13 +101,36 @@ impl Drop for Rpc {
 /// in-process only, and these are separate processes; an unroutable
 /// URL is the honest stand-in for "no LLM call will be made").
 fn agent_env(home: &std::path::Path) -> Vec<(String, String)> {
-    let config = "[provider]\nname = \"mock\"\nbase_url = \"http://mock.invalid/v1\"\nmodel = \"mock-model\"\napi_key = \"sk-test\"\n";
+    let config = "[provider]\nname = \"mock\"\nbase_url = \"http://mock.invalid/v1\"\nmodel = \"mock-model\"\napi_key = \"sk-test\"\n\n[permissions]\npolicy = \"allow_all\"\n";
     // The agent reads `$HOME/.config/buran/config.toml` (XDG_CONFIG_HOME
     // is not consulted for the global config; see Config::load_with_env).
     let dir = home.join(".config/buran");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join("config.toml"), config).unwrap();
-    vec![("HOME".into(), home.display().to_string())]
+    // The HUB spawns `buran serve` by command string: put the real
+    // workspace binary on the hub child's PATH via a stub dir.
+    let stub_dir = home.parent().unwrap().join("stub-bin");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let stub = stub_dir.join("buran");
+    std::fs::write(
+        &stub,
+        format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", buran_bin().display()),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let path = format!(
+        "{}:{}",
+        stub_dir.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    vec![
+        ("HOME".into(), home.display().to_string()),
+        ("PATH".into(), path),
+    ]
 }
 
 /// Seed an ATIF-e transcript: metadata head patch (cwd pin) + one user
@@ -161,13 +187,38 @@ fn seed_transcript(home: &std::path::Path, id: &str, cwd: &std::path::Path, corr
     std::fs::write(root.join(format!("{id}.atif-e.jsonl")), body).unwrap();
 }
 
-/// SIGKILL the process group `child` leads (the SDK spawns agents as
+/// Direct children of `pid`, read from /proc (Linux-only like the kill
+/// below; the hub crate carries no procfs dependency).
+fn hub_child_pids(pid: u32) -> Vec<u32> {
+    let mut kids = Vec::new();
+    let Ok(entries) = std::fs::read_dir("/proc") else {
+        return kids;
+    };
+    for entry in entries.flatten() {
+        let Ok(stat) = std::fs::read_to_string(entry.path().join("stat")) else {
+            continue;
+        };
+        // stat: "<pid> (<comm>) S <ppid> ...". The pid precedes the
+        // parenthesized comm; ppid is the second field after it.
+        let Some(open) = stat.find('(') else { continue };
+        let Some(close) = stat.rfind(')') else {
+            continue;
+        };
+        let Ok(child) = stat[..open].trim().parse::<u32>() else {
+            continue;
+        };
+        let fields: Vec<&str> = stat[close + 1..].split_whitespace().collect();
+        if fields.len() >= 2 && fields[1] == pid.to_string() {
+            kids.push(child);
+        }
+    }
+    kids
+}
+
+/// SIGKILL the process GROUP `pid` leads (the SDK spawns agents as
 /// group leaders; killing the group takes bundled-MCP children with it,
 /// mirroring a real crash).
-fn kill_group(child: &mut Child) {
-    let pid = child.id() as i32;
-    // `kill(-pid, SIGKILL)` — negative pid targets the group. Direct
-    // syscall: the hub crate carries no libc dependency.
+fn kill_pid_group(pid: i32) {
     unsafe {
         std::arch::asm!(
             "syscall",
@@ -179,7 +230,6 @@ fn kill_group(child: &mut Child) {
             options(nostack)
         );
     }
-    let _ = child.wait();
 }
 
 /// The `buran` agent binary is not a target of this crate, so
@@ -254,28 +304,45 @@ fn killed_agent_child_and_load_restores_from_transcript() {
     // 2. Register the session (registry entry + cwd pin).
     let session_id = new_session(&mut client, cwd.path(), 1);
 
-    // 3. A REAL agent child for the session, then a REAL kill (the
-    //    pinned requirement): SIGKILL on its whole process group (the
-    //    SDK spawns agents as their own group leaders — match that so
-    //    the group kill below actually reaches the child).
-    let mut agent = Command::new(buran_bin())
-        .args(["serve"])
-        .process_group(0)
-        .envs(envs.iter().cloned())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn buran serve child");
-    // Let it reach its ACP serve loop (it blocks reading stdin once up);
-    // a child that died on startup makes the kill below a no-op, which
-    // the Dead-flip assertion would catch.
-    std::thread::sleep(Duration::from_millis(300));
+    // 3. session/new now SPAWNS the session's agent child (Task 13) —
+    //    which IS the child this test kills (the hub resolved the real
+    //    `buran` from the PATH we gave the hub process). Find the child
+    //    pid via /proc (children of the hub pid), then a REAL kill: the
+    //    process group (the SDK spawns agents as their own group
+    //    leaders, so the group kill reaches bundled MCP children too).
+    let agent_pids = hub_child_pids(hub.child.id());
     assert!(
-        agent.try_wait().expect("probe agent").is_none(),
-        "agent child exited before the kill (startup failure)"
+        !agent_pids.is_empty(),
+        "session/new must spawn an agent child (Task 13); hub pid {}, children {:?}",
+        hub.child.id(),
+        agent_pids
     );
-    kill_group(&mut agent);
+    for pid in &agent_pids {
+        kill_pid_group(*pid as i32);
+    }
+
+    // The death watcher (Task 13) flips the registry entry to Dead and
+    // detaches the link — poll for that, it IS the kill's observable.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = client.request(
+            9,
+            r#"{"jsonrpc":"2.0","id":9,"method":"_buran/hubListSessions","params":null}"#,
+        );
+        let dead = reply["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == serde_json::json!(session_id) && s["state"].get("Dead").is_some());
+        if dead {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "session never flipped Dead after the agent kill"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     // 4. Seed the transcript the first child would have written, then
     //    resurrect: `session/load` spawns `buran serve --resume <id>`

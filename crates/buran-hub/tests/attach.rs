@@ -63,16 +63,62 @@ impl Drop for AttachChild {
     }
 }
 
+/// A fake `buran` agent: answers `initialize` and `session/new` with
+/// canned JSON (the `session/new` path now SPAWNS an agent child, Task
+/// 13; this stub keeps the bridge test agent-agnostic — the real
+/// handshake is e2e.rs's job).
+fn fake_agent_stub(dir: &std::path::Path) -> std::path::PathBuf {
+    let stub_dir = dir.join("stub-bin");
+    std::fs::create_dir_all(&stub_dir).unwrap();
+    let script = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"fake-agent-session"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+    let stub = stub_dir.join("buran");
+    std::fs::write(
+        &stub,
+        format!(
+            "#!/bin/bash
+{script}"
+        ),
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    stub_dir
+}
+
 #[test]
 fn attach_bridges_initialize_and_lists_hub_sessions() {
     let dir = tempfile::tempdir().unwrap();
     let socket = dir.path().join("hub.sock");
     let state_dir = dir.path().join("state");
     std::fs::create_dir_all(state_dir.join("buran")).unwrap();
+    let stub_dir = fake_agent_stub(dir.path());
 
     let mut hub = Command::new(env!("CARGO_BIN_EXE_buran-hub"))
         .args(["serve", "--socket", socket.to_str().unwrap()])
         .env("XDG_STATE_HOME", &state_dir)
+        .env(
+            "PATH",
+            format!(
+                "{}:{}",
+                stub_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            ),
+        )
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
