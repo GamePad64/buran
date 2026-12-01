@@ -94,13 +94,7 @@ fn home_dir() -> Option<PathBuf> {
 pub async fn locate(
     explicit: Option<&Path>,
 ) -> Result<(SocketConnection, HubProvenance), LocateError> {
-    test_hooks::locate_with_env(
-        state_record_path(),
-        explicit,
-        Env::default(),
-        default_socket_path(),
-    )
-    .await
+    test_hooks::locate_with_env(state_record_path(), explicit, Env::default()).await
 }
 
 /// Injectable core (paths only): candidates are tried in order, then
@@ -109,7 +103,7 @@ pub async fn locate_with(
     record: PathBuf,
     explicit: Option<&Path>,
 ) -> Result<(SocketConnection, HubProvenance), LocateError> {
-    test_hooks::locate_with_env(record, explicit, Env::default(), default_socket_path()).await
+    test_hooks::locate_with_env(record, explicit, Env::default()).await
 }
 
 /// Test hooks: the real buran-hub binary does not exist until Task 4, so
@@ -118,6 +112,8 @@ pub async fn locate_with(
 pub mod test_hooks {
     pub use super::Env;
 
+    pub use super::record_socket_if_alive;
+
     use super::*;
 
     /// Locate a hub with fully injected environment (systemd fake tests).
@@ -125,9 +121,6 @@ pub mod test_hooks {
         record: PathBuf,
         explicit: Option<&Path>,
         env: Env,
-        // Reserved for the "no candidate worked anywhere" socket hint; v1
-        // always falls through to a private spawn instead.
-        _fallback_socket: PathBuf,
     ) -> Result<(SocketConnection, HubProvenance), LocateError> {
         // 1. Candidates: explicit > env > live state record.
         let mut candidates: Vec<PathBuf> = Vec::new();
@@ -196,7 +189,7 @@ pub mod test_hooks {
 
 /// Read the state record and return its socket path only when the recorded
 /// pid is alive; a dead pid (or unparseable record) is ignored.
-fn record_socket_if_alive(record: &Path) -> Option<PathBuf> {
+pub fn record_socket_if_alive(record: &Path) -> Option<PathBuf> {
     let text = std::fs::read_to_string(record).ok()?;
     let v: serde_json::Value = serde_json::from_str(&text).ok()?;
     if v["pid"].as_u64().is_some_and(pid_alive) {
@@ -239,6 +232,21 @@ async fn try_systemd_start(env: &Env) -> bool {
         Some(dir) => dir.join("systemctl"),
         None => PathBuf::from("systemctl"),
     };
+    // Gate on the binary actually existing before invoking it (brief:
+    // "systemctl on PATH" pre-check); keeps the no-systemd case cheap and
+    // failure-free.
+    match &env.path_prepend {
+        Some(_) => {
+            if !systemctl.exists() {
+                return false;
+            }
+        }
+        None => {
+            if which_systemctl().is_none() {
+                return false;
+            }
+        }
+    }
     let mut cmd = Command::new(systemctl);
     if let Some(prepend) = &env.path_prepend {
         let new_path = std::env::var("PATH")
@@ -250,6 +258,14 @@ async fn try_systemd_start(env: &Env) -> bool {
         .output()
         .await
         .is_ok_and(|out| out.status.success())
+}
+
+/// Look `systemctl` up on `PATH` (the brief's pre-check) without spawning.
+fn which_systemctl() -> Option<PathBuf> {
+    let path = std::env::var("PATH").ok()?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("systemctl"))
+        .find(|p| p.is_file())
 }
 
 /// Spawn the real hub binary for a private session (resolved from the
