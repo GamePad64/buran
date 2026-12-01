@@ -20,6 +20,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicI64, Ordering};
 
 use tokio::sync::{mpsc, oneshot};
 
@@ -112,6 +113,38 @@ struct SessionCore {
     pump_started: tokio::sync::OnceCell<()>,
 }
 
+/// Drop guard for a prompt turn (invariant M-1 supervisor): if the caller
+/// of [`SessionMux::prompt`] drops its future mid-turn (client disconnect,
+/// hub-side timeout), the turn lock would silently release while the
+/// agent keeps turning. This guard aborts the worker task and sends the
+/// agent a `session/cancel` so the turn actually ends.
+struct TurnGuard {
+    agent: Arc<dyn AgentLink>,
+    session_id: String,
+    /// Abort handle for the worker running the agent turn; aborted on
+    /// drop so the task cannot outlive the prompt future.
+    worker: tokio::task::AbortHandle,
+}
+
+impl Drop for TurnGuard {
+    fn drop(&mut self) {
+        // A finished worker means a completed turn — no cancel needed.
+        // (A still-running worker between `is_finished` and `abort` is
+        // harmless: cancel then lands on an ending turn.)
+        if self.worker.is_finished() {
+            return;
+        }
+        self.worker.abort();
+        let agent = Arc::clone(&self.agent);
+        let session_id = self.session_id.clone();
+        // Fire-and-forget: the dropping context must not block on the
+        // agent's ack, but the cancel itself must be sent.
+        tokio::spawn(async move {
+            let _ = agent.cancel(session_id).await;
+        });
+    }
+}
+
 /// A pending permission question: the oneshot the winning reply resolves.
 /// The original params ride the oneshot so `request_permission` forwards
 /// exactly the broadcast question to the agent after the win — the
@@ -133,23 +166,51 @@ pub struct SessionMux {
     /// Pending permission questions, keyed by hub-wide request id
     /// (mux-level because `_buran/permissionReply` carries no session id).
     pending_perms: Arc<tokio::sync::Mutex<HashMap<i64, PendingPerm>>>,
+    /// Monotonic source of hub-minted permission request ids (invariant
+    /// M-2): the agent cannot be trusted to mint unique ids, and two
+    /// concurrent questions must never collide.
+    next_request_id: Arc<AtomicI64>,
 }
 
 impl SessionMux {
     /// Mux whose sessions all talk to `agent` unless overridden by
     /// [`SessionMux::attach`].
     pub fn new(agent: impl AgentLink + 'static) -> Self {
-        Self::with_default(Arc::new(agent))
+        Self::with_default_arc(Arc::new(agent))
     }
 
     /// Same, with an already-erased link.
-    pub fn with_default(agent: Arc<dyn AgentLink>) -> Self {
+    pub fn with_default(agent: impl AgentLink + 'static) -> Self {
+        Self::with_default_arc(Arc::new(agent))
+    }
+
+    /// Erased-link variant (tests hold `Arc<MockAgent>` handles).
+    pub fn with_default_arc(agent: Arc<dyn AgentLink>) -> Self {
         Self {
             default_agent: Some(agent),
             agents: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             pending_perms: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            next_request_id: Arc::new(AtomicI64::new(1)),
         }
+    }
+
+    /// Mint the next hub-wide permission request id (invariant M-2).
+    pub fn mint_request_id(&self) -> i64 {
+        self.next_request_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// Forward the agent's `session/cancel` (client-initiated abort) to
+    /// the session's agent link.
+    pub async fn cancel(&self, session_id: &str) -> Result<(), MuxError> {
+        let agent = self
+            .agent_for(session_id)
+            .await
+            .ok_or_else(|| MuxError::UnknownSession(session_id.to_string()))?;
+        agent
+            .cancel(session_id.to_string())
+            .await
+            .map_err(MuxError::Agent)
     }
 
     /// Mux with no default agent: sessions only become promptable once
@@ -158,7 +219,7 @@ impl SessionMux {
     pub fn unattached() -> Self {
         Self {
             default_agent: None,
-            ..Self::with_default(Arc::new(NullAgent))
+            ..Self::with_default_arc(Arc::new(NullAgent))
         }
         // `NullAgent` only satisfies the erased field type; `agent_for`
         // never returns it because `default_agent` is `None`.
@@ -246,9 +307,35 @@ impl SessionMux {
             .agent_for(session_id)
             .await
             .ok_or_else(|| MuxError::UnknownSession(session_id.to_string()))?;
-        agent
-            .prompt(session_id.to_string(), blocks)
-            .await
+
+        // Supervisor (invariant M-1): the agent turn runs in a worker task
+        // so a drop of THIS future mid-turn (client disconnect) aborts the
+        // worker and cancels the agent's turn via the TurnGuard instead of
+        // leaving the agent running with the lock silently released.
+        let worker = {
+            let agent = Arc::clone(&agent);
+            let sid = session_id.to_string();
+            tokio::spawn(async move { agent.prompt(sid, blocks).await })
+        };
+        let guard = TurnGuard {
+            agent,
+            session_id: session_id.to_string(),
+            worker: worker.abort_handle(),
+        };
+        // Wait for the worker; the guard stays alive for the whole await,
+        // so a drop of THIS future aborts the worker + cancels the agent.
+        let joined = worker.await;
+        drop(guard);
+        joined
+            .unwrap_or_else(|join_error| {
+                // Worker cancelled (this future was dropped) or panicked:
+                // report as an agent error either way.
+                Err(if join_error.is_cancelled() {
+                    "turn aborted".to_string()
+                } else {
+                    format!("turn panicked: {join_error}")
+                })
+            })
             .map_err(MuxError::Agent)
     }
 
@@ -268,6 +355,11 @@ impl SessionMux {
         mut params: PermissionRequestParams,
     ) -> Result<PermissionResponse, MuxError> {
         params.session_id = session_id.to_string();
+        // Invariant M-2: the hub mints permission request ids. A caller
+        // (agent forward path) may pre-fill one only through
+        // `mint_request_id`; anything else is overwritten so concurrent
+        // questions can never collide.
+        params.request_id = self.mint_request_id();
         let core = self.core(session_id).await;
         let (outcome_tx, outcome_rx) = oneshot::channel();
         self.pending_perms.lock().await.insert(
@@ -551,6 +643,20 @@ mod tests {
         }
     }
 
+    /// Read the hub-minted request id off the broadcast question
+    /// (`_buran/permissionRequest`). Tests no longer pick ids: the hub does.
+    async fn minted_request_id(stream: &mut UpdateStream) -> i64 {
+        loop {
+            let update = tokio::time::timeout(Duration::from_secs(2), stream.recv())
+                .await
+                .expect("timed out waiting for permissionRequest")
+                .expect("update stream closed early");
+            if update["method"] == "_buran/permissionRequest" {
+                return update["params"]["request_id"].as_i64().expect("id");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn updates_reach_both_subscribers() {
         let mux = Arc::new(SessionMux::new(MockAgent::new()));
@@ -583,19 +689,20 @@ mod tests {
     #[tokio::test]
     async fn resolves_second_answer_to_permission_resolved_only() {
         let mock = Arc::new(MockAgent::new());
-        let mux = Arc::new(SessionMux::with_default(mock.clone()));
+        let mux = Arc::new(SessionMux::with_default_arc(mock.clone()));
         let _s1 = mux.subscribe("s1", client_ref("c1")).await;
         let mut s2 = mux.subscribe("s1", client_ref("c2")).await;
 
         let request = {
             let mux = mux.clone();
-            tokio::spawn(async move { mux.request_permission("s1", params(7)).await })
+            tokio::spawn(async move { mux.request_permission("s1", params(0)).await })
         };
-        // Let the broadcast land before answering.
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        // Let the broadcast land, then read the hub-minted id (M-2: tests
+        // never choose permission ids themselves).
+        let id = minted_request_id(&mut s2).await;
 
         // First reply wins.
-        mux.permission_reply(7, allow_once()).await.unwrap();
+        mux.permission_reply(id, allow_once()).await.unwrap();
         let outcome = request.await.unwrap().unwrap();
         assert_eq!(outcome, allow_once());
 
@@ -605,11 +712,11 @@ mod tests {
         assert_eq!(answers[0], allow_once());
 
         // The other subscriber is told the question is settled.
-        let resolved = wait_for_resolved(&mut s2, 7).await;
+        let resolved = wait_for_resolved(&mut s2, id).await;
         assert_eq!(resolved["params"]["choice"], allow_once());
 
         // A late reply for the same id is rejected.
-        let err = mux.permission_reply(7, deny()).await.unwrap_err();
+        let err = mux.permission_reply(id, deny()).await.unwrap_err();
         assert!(matches!(err, MuxError::AlreadyResolved));
     }
 
@@ -624,17 +731,17 @@ mod tests {
         // returns None after the win).
         let request = {
             let mux = mux.clone();
-            tokio::spawn(async move { mux.request_permission("s1", params(9)).await })
+            tokio::spawn(async move { mux.request_permission("s1", params(0)).await })
         };
-        tokio::time::sleep(Duration::from_millis(10)).await;
-        mux.permission_reply(9, allow_once()).await.unwrap();
+        let id = minted_request_id(&mut s1).await;
+        mux.permission_reply(id, allow_once()).await.unwrap();
 
         // The caller sees the forward error...
         assert!(request.await.unwrap().is_err());
 
         // ...but the subscriber still learns the question is settled, with
         // an error marker instead of a choice — no forever-pending prompt.
-        let resolved = wait_for_resolved(&mut s1, 9).await;
+        let resolved = wait_for_resolved(&mut s1, id).await;
         assert!(
             resolved["params"]["choice"].get("error").is_some(),
             "expected error marker, got {resolved}"
@@ -658,7 +765,7 @@ mod tests {
     #[tokio::test]
     async fn cancel_terminates_the_turn_early() {
         let mock = Arc::new(MockAgent::new());
-        let mux = Arc::new(SessionMux::with_default(mock.clone()));
+        let mux = Arc::new(SessionMux::with_default_arc(mock.clone()));
         let _s = mux.subscribe("s1", client_ref("c1")).await;
         let turn = {
             let mux = mux.clone();
@@ -696,5 +803,105 @@ mod tests {
         // Session b heard nothing.
         let quiet = tokio::time::timeout(Duration::from_millis(50), s2.recv()).await;
         assert!(quiet.is_err());
+    }
+
+    /// Invariant M-2: two concurrent permission questions get distinct
+    /// hub-minted request ids.
+    #[tokio::test]
+    async fn concurrent_permission_requests_get_distinct_hub_ids() {
+        let mux = Arc::new(SessionMux::new(MockAgent::new()));
+        let mut s = mux.subscribe("s1", client_ref("c1")).await;
+        let r1 = {
+            let mux = mux.clone();
+            tokio::spawn(async move { mux.request_permission("s1", params(0)).await })
+        };
+        let id1 = minted_request_id(&mut s).await;
+        let r2 = {
+            let mux = mux.clone();
+            tokio::spawn(async move { mux.request_permission("s1", params(0)).await })
+        };
+        let id2 = minted_request_id(&mut s).await;
+        assert_ne!(id1, id2, "hub must mint distinct permission request ids");
+
+        // Settle both so nothing leaks.
+        mux.permission_reply(id1, allow_once()).await.unwrap();
+        mux.permission_reply(id2, deny()).await.unwrap();
+        r1.await.unwrap().unwrap();
+        r2.await.unwrap().unwrap();
+    }
+
+    /// Invariant M-1 supervisor: dropping the prompt future mid-turn must
+    /// mark the turn done (lock released) AND cancel the agent's turn.
+    #[tokio::test]
+    async fn dropped_prompt_future_cancels_agent_turn_and_releases_lock() {
+        // A mock whose turn runs until cancelled.
+        struct LongAgent {
+            cancelled: Arc<StdMutex<bool>>,
+        }
+        impl AgentLink for LongAgent {
+            fn prompt(
+                &self,
+                _session_id: String,
+                _blocks: Vec<serde_json::Value>,
+            ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
+                let cancelled = Arc::clone(&self.cancelled);
+                Box::pin(async move {
+                    while !*cancelled.lock().unwrap() {
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                    }
+                    Ok(serde_json::json!({ "stopReason": "cancelled" }))
+                })
+            }
+
+            fn request_permission(
+                &self,
+                _session_id: String,
+                _params: PermissionRequestParams,
+                _outcome: serde_json::Value,
+            ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
+                Box::pin(async { Err("unused".into()) })
+            }
+
+            fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
+                None
+            }
+
+            fn cancel(&self, _session_id: String) -> BoxedAgentFuture<Result<(), String>> {
+                *self.cancelled.lock().unwrap() = true;
+                Box::pin(async { Ok(()) })
+            }
+        }
+
+        let mock = Arc::new(LongAgent {
+            cancelled: Arc::new(StdMutex::new(false)),
+        });
+        let mux = Arc::new(SessionMux::with_default_arc(mock.clone()));
+        let _s = mux.subscribe("s1", client_ref("c1")).await;
+
+        // Start a turn and drop its future mid-turn (client disconnect).
+        let turn = {
+            let mux = mux.clone();
+            tokio::spawn(async move { mux.prompt("s1", vec![text_block("long")]).await })
+        };
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        turn.abort();
+
+        // Wait for the supervisor to cancel the agent.
+        let deadline = Duration::from_secs(2);
+        let start = std::time::Instant::now();
+        while !*mock.cancelled.lock().unwrap() {
+            assert!(
+                start.elapsed() < deadline,
+                "agent turn was never cancelled after prompt future dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+
+        // And the turn lock is released: a fresh prompt starts cleanly.
+        let next = mux.prompt("s1", vec![text_block("next")]).await;
+        assert!(
+            next.is_ok(),
+            "lock not released after dropped turn: {next:?}"
+        );
     }
 }

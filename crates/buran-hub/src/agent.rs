@@ -87,12 +87,24 @@ pub async fn spawn_agent(
     cwd: &std::path::Path,
     resume: Option<&str>,
     agent_bin: &str,
+    delegator: &crate::capabilities::Delegator,
+    bundled_fs_fallback: bool,
 ) -> Result<AgentProcess, AgentError> {
     // Own everything the parked connection task captures: the task
     // outlives this call's borrows (`'static` spawn requirement).
     let cwd = cwd.to_path_buf();
     let agent_bin = agent_bin.to_string();
     let resume = resume.map(str::to_string);
+    // Snapshot the advertisement decisions before spawning: the spawned
+    // task is 'static and cannot borrow the caller's delegator.
+    let advertised = if bundled_fs_fallback && !delegator.has_fs_delegate() {
+        // No fs delegate and the bundled fallback is on: the agent serves
+        // fs itself from its bundled MCP server (ADR-0005), so the hub
+        // still declares fs; terminal stays honest (no fallback).
+        crate::capabilities::advertise(&crate::capabilities::Delegator::fs_fallback())
+    } else {
+        crate::capabilities::advertise(delegator)
+    };
     let (update_tx, update_rx) = mpsc::channel::<SessionNotification>(256);
     let tx_chunk = update_tx.clone();
     // The `connect_with` main_fn parks for the whole session, so the whole
@@ -138,7 +150,7 @@ pub async fn spawn_agent(
                 |connection: ConnectionTo<agent_client_protocol::Agent>| async move {
                     // initialize MUST come first (SDK initialization guard).
                     let init = InitializeRequest::new(ProtocolVersion::V1)
-                        .client_capabilities(crate::capabilities::advertise());
+                        .client_capabilities(advertised.clone());
                     connection.send_request(init).block_task().await?;
 
                     let request = NewSessionRequest::new(cwd.to_path_buf());
@@ -217,7 +229,14 @@ done
     #[tokio::test(flavor = "current_thread")]
     async fn spawn_initializes_against_stub() {
         let cmd = format!("bash -c {}", shell_quote(&fake_agent_script()));
-        let result = spawn_agent(std::path::Path::new("/tmp"), None, &cmd).await;
+        let result = spawn_agent(
+            std::path::Path::new("/tmp"),
+            None,
+            &cmd,
+            &crate::capabilities::Delegator::new(),
+            false,
+        )
+        .await;
         assert!(
             result.is_ok(),
             "spawn + initialize + session/new should succeed: {result:?}"
@@ -228,7 +247,14 @@ done
     async fn early_crash_surfaces_as_error() {
         // `false` exits immediately with status 1: the handshake can never
         // complete, so spawn must fail loudly instead of hanging.
-        let result = spawn_agent(std::path::Path::new("/tmp"), None, "false").await;
+        let result = spawn_agent(
+            std::path::Path::new("/tmp"),
+            None,
+            "false",
+            &crate::capabilities::Delegator::new(),
+            false,
+        )
+        .await;
         assert!(matches!(
             result,
             Err(AgentError::Handshake(_)) | Err(AgentError::Spawn { .. })
