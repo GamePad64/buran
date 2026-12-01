@@ -85,9 +85,11 @@ impl HubState {
         let registry_for_load = registry.clone();
         let delegator_for_load = Arc::clone(&delegator);
         let fallback_for_load = bundled_fs_fallback;
+        let death_channel = mux.death_sender();
         mux.set_loader(Arc::new(move |session_id: String| {
             let registry = registry_for_load.clone();
             let delegator = Arc::clone(&delegator_for_load);
+            let death_channel = death_channel.clone();
             Box::pin(async move {
                 let entry = registry
                     .get(&session_id)
@@ -99,8 +101,13 @@ impl HubState {
                 // already failed in `SessionMux::load` before this loader
                 // ran, so no Dead-only gate here — a registry entry stuck
                 // at Live while the child died must still resurrect.
-                let spawned =
-                    crate::agent::spawn_process(&entry, &delegator, fallback_for_load).await;
+                let spawned = crate::agent::spawn_process(
+                    &entry,
+                    &delegator,
+                    fallback_for_load,
+                    Some(death_channel.clone()),
+                )
+                .await;
                 match spawned {
                     Ok(link) => {
                         // The spawner cannot reach the mux (it is inside
@@ -120,9 +127,29 @@ impl HubState {
                 }
             })
         }));
+        let mux_arc = Arc::new(mux);
+        // Liveness mirror (Task 13): the mux is the authority on agent
+        // death (its spawn worker sees the turn fail); the registry entry
+        // follows so `_buran/hubListSessions` reflects Dead without the
+        // client having to trip over a failing prompt first. Dead flips
+        // back to Live only via `session/load`.
+        let dead_registry = registry.clone();
+        let mux_for_watcher = Arc::clone(&mux_arc);
+        tokio::spawn(async move {
+            let mut dead = mux_for_watcher.dead_sessions();
+            while let Ok(session_id) = dead.recv().await {
+                // The link goes with the child: detach so `session/load`
+                // sees a loadable (link-less) session, then mirror Dead
+                // into the registry listing.
+                mux_for_watcher.detach_agent(&session_id).await;
+                dead_registry
+                    .mark_dead(&session_id, "agent process exited".to_string())
+                    .await;
+            }
+        });
         Self {
             registry,
-            mux: Arc::new(mux),
+            mux: mux_arc,
             delegator,
             bundled_fs_fallback,
         }
@@ -256,6 +283,61 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
     // In-flight hub→client delegation requests, correlated by id.
     let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
 
+    // Live session-update forwarder (Task 13): the connection's mux
+    // label is registered SYNCHRONOUSLY here — before the dispatch loop
+    // can run `session/new` / `session/prompt` / `session/load`, whose
+    // subscribe calls look the label up (a spawn-task race here would
+    // drop the very first session's subscription). The spawned task only
+    // drains the sink and re-shapes mux envelopes (`session/update`,
+    // `_buran/permissionRequest`, `_buran/permissionResolved`,
+    // `_buran/sessionUpdated`) into JSON-RPC notifications for the main
+    // loop (the single writer owner) to write. When the main loop exits
+    // (client gone), the channel closes and this task ends.
+    let client_ref = {
+        let label = conn.lock().await.client_label.clone();
+        state.mux.register_client(&label).await
+    };
+    {
+        let to_client = to_client.clone();
+        let mut updates = match state.mux.subscribe_updates(&client_ref).await {
+            Some(rx) => rx,
+            // Unreachable for a just-registered client, but a silent
+            // skip beats a panic in the connection setup path.
+            None => return Ok(()),
+        };
+        tokio::spawn(async move {
+            while let Some(update) = updates.recv().await {
+                // Two envelope shapes arrive on the mux stream: named
+                // hub notifications (`_buran/*`, `{method, params}`) and
+                // the agent's serialized `SessionNotification`, which is
+                // FLAT (`{sessionId, update}` — serde has no method
+                // field). Reshape the flat form into the wire dialect
+                // the TUI/webui pumps parse (`session/update` with
+                // `{sessionId, update}` params).
+                let envelope = if update.get("method").is_some() {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": update["method"],
+                        "params": update.get("params").cloned().unwrap_or(serde_json::Value::Null),
+                    })
+                } else {
+                    serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "method": "session/update",
+                        "params": update,
+                    })
+                };
+                let frame = match serde_json::to_vec(&envelope) {
+                    Ok(f) => f,
+                    Err(_) => break,
+                };
+                if to_client.send(ToClient::Notification { frame }).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
     loop {
         // BOTH directions wait concurrently: a delegation request enqueued
         // while this loop is parked in the socket read must still go out
@@ -264,6 +346,21 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
         let incoming = tokio::select! {
             queued = from_responder.recv() => {
                 match queued {
+                    Some(ToClient::Notification { frame }) => {
+                        // One-way session update: write and keep serving.
+                        // Same bounded-write rule as requests.
+                        let write = framing::write_frame(&mut writer, &frame);
+                        if tokio::time::timeout(
+                            crate::capabilities::DELEGATION_TIMEOUT,
+                            write,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
                     Some(ToClient::Request { frame, reply_tx }) => {
                         let request_id = match extract_request_id(&frame) {
                             Some(id) => id,
@@ -381,18 +478,25 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
         }
     }
 
-    // Detach: the subscriber leaves every delegation chain.
+    // Detach: the subscriber leaves every delegation chain and the mux
+    // (its session subscriptions' channels stay behind as stale entries;
+    // the next fan-out drops the closed channels).
     let client_label = conn.lock().await.client_label.clone();
     state.delegator.client_gone(&client_label).await;
+    state.mux.unregister_client(&client_label).await;
     Ok(())
 }
 
 /// One queued hub→client item: a delegation request frame to write, with
-/// the slot its correlated response must land in.
+/// the slot its correlated response must land in — or a one-way
+/// session-update notification (Task 13 live streaming).
 enum ToClient {
     Request {
         frame: Vec<u8>,
         reply_tx: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
+    Notification {
+        frame: Vec<u8>,
     },
 }
 
@@ -512,6 +616,10 @@ async fn dispatch(
                 .delegator
                 .register_with_responder(&client, client_caps, false, Arc::clone(responder))
                 .await;
+            // Register the connection with the mux too (Task 13): every
+            // live subscriber gets a stable ClientRef so `session/prompt`
+            // auto-subscribes and permission broadcasts address it.
+            state.mux.register_client(&client).await;
             Ok(serde_json::json!({
                 "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(serde_json::json!(1)),
                 "agentCapabilities": {},
@@ -538,7 +646,51 @@ async fn dispatch(
             // set once per connection here).
             let client = conn.lock().await.client_label.clone();
             state.delegator.set_owner(&client).await;
-            Ok(serde_json::json!({ "sessionId": session_id }))
+            // The creator is auto-subscribed (Task 13): the first
+            // permission question and every live turn update must reach
+            // the connection that minted the session even if it never
+            // prompts (the webui dashboard case).
+            if let Some(client_ref) = state.mux.client(&client).await {
+                state.mux.subscribe(&session_id, client_ref).await;
+            }
+            // Spawn the agent child NOW (Task 13 — the spec's flow:
+            // `session/new` is what starts the agent; `session/load`
+            // resurrects). Without a live link the session registers
+            // but every prompt fails "no agent attached", which is what
+            // the pre-Task-13 stub behavior did. A spawn failure is
+            // returned honestly to the session creator (the registry
+            // entry stays, Dead, so `session/load` can retry).
+            let entry = state
+                .registry
+                .get(&session_id)
+                .await
+                .expect("entry just upserted");
+            // Unlike the load path (whose loader parks the link in
+            // PENDING_LINKS because it runs inside the mux's closure),
+            // this spawn returns the link directly.
+            match crate::agent::spawn_process_with(
+                &entry,
+                &state.delegator,
+                state.bundled_fs_fallback,
+                None,
+                Some(state.mux.death_sender()),
+            )
+            .await
+            {
+                Ok(link) => {
+                    state.mux.attach(&session_id, link).await;
+                    state.mux.ensure_session_pump(&session_id).await;
+                    Ok(serde_json::json!({ "sessionId": session_id }))
+                }
+                Err(error) => {
+                    let mut dead_entry = entry;
+                    dead_entry.state = SessionState::Dead {
+                        reason: error.to_string(),
+                    };
+                    state.registry.upsert(dead_entry).await;
+                    Err(error.to_string())
+                }
+            }
         }
         "session/load" => {
             let session_id = params
@@ -546,10 +698,18 @@ async fn dispatch(
                 .and_then(|s| s.as_str())
                 .unwrap_or_default()
                 .to_string();
+            let client_label = conn.lock().await.client_label.clone();
             // The mux answers; the hub's own registry copy mirrors the
             // outcome (Dead → Live) for `_buran/hubListSessions`.
             match state.mux.load(&session_id).await {
                 Ok(()) => {
+                    // The loader's connection owns the load response and
+                    // must receive the agent's replayed `session/update`
+                    // notifications (Task 13): the replay fan-out rides
+                    // the same subscription every live turn uses.
+                    if let Some(client) = state.mux.client(&client_label).await {
+                        state.mux.subscribe(&session_id, client).await;
+                    }
                     if let Some(entry) = state.registry.get(&session_id).await {
                         let mut entry = entry;
                         entry.state = SessionState::Live;
@@ -574,12 +734,39 @@ async fn dispatch(
                 .and_then(|b| b.as_array())
                 .cloned()
                 .unwrap_or_default();
-            match state.mux.prompt(&session_id, blocks).await {
-                Ok(result) => Ok(result),
+            let client_label = conn.lock().await.client_label.clone();
+            // Live streaming (Task 13): the connection that prompts a
+            // session is auto-subscribed BEFORE the turn spawns — the
+            // TUI's natural flow (initialize → session/new → prompt →
+            // next_event loop) must not depend on the client knowing to
+            // call an explicit subscribe. Already-subscribed refs
+            // overwrite harmlessly (same key, fresh channel — but the
+            // same client cannot prompt twice concurrently anyway, the
+            // second gets Busy first).
+            if let Some(client) = state.mux.client(&client_label).await {
+                state.mux.subscribe(&session_id, client).await;
+            }
+            // Streaming dialect ruling (Task 13): the request resolves as
+            // soon as the turn SPAWNS; chunk updates stream to
+            // subscribers while it runs, and the turn worker's stop
+            // result is consumed by this DETACHED waiter (its drop also
+            // releases the turn lock and — via the mux's TurnGuard —
+            // cancels the agent if the hub dies mid-turn). Without the
+            // detach, the request would park on the agent's full turn and
+            // socket clients would never see live text before the end.
+            match state.mux.prompt_turn(&session_id, blocks).await {
+                Ok(()) => {
+                    tracing::debug!(%session_id, "prompt turn spawned");
+                    Ok(serde_json::json!({ "stopReason": "end_turn" }))
+                }
                 Err(crate::session_mux::MuxError::Busy) => {
+                    tracing::debug!(%session_id, "prompt turn busy");
                     Err("session is busy with another turn".to_string())
                 }
-                Err(error) => Err(error.to_string()),
+                Err(error) => {
+                    tracing::debug!(%session_id, %error, "prompt turn rejected");
+                    Err(error.to_string())
+                }
             }
         }
         "session/cancel" => {
@@ -595,8 +782,27 @@ async fn dispatch(
                 .map(|()| serde_json::Value::Null)
                 .map_err(|error| error.to_string())
         }
-        "session/set_mode" => Ok(serde_json::Value::Null),
-        "session/set_model" => Ok(serde_json::Value::Null),
+        // Typed protocol methods (the mux-level mock in session_mux.rs
+        // tests covers the notification contract): v1 forwards the raw
+        // params verbatim to the session's agent connection, the way the
+        // bridge forwards everything else. A session with no agent is an
+        // honest error.
+        "session/set_mode" | "session/set_model" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            match state.mux.agent_for(&session_id).await {
+                Some(agent) => agent
+                    .forward_method(method, params)
+                    .await
+                    .map(|()| serde_json::Value::Null)
+                    .map_err(crate::session_mux::MuxError::Agent)
+                    .map_err(|error| error.to_string()),
+                None => Err(format!("no agent attached for session '{session_id}'")),
+            }
+        }
         "_buran/permissionReply" => {
             let request_id = params
                 .get("request_id")

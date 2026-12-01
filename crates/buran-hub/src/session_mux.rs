@@ -111,12 +111,24 @@ pub trait AgentLink: Send + Sync + 'static {
 
     /// Ask the agent to abort its current turn (ACP `session/cancel`).
     fn cancel(&self, session_id: String) -> BoxedAgentFuture<Result<(), String>>;
+
+    /// Forward an untyped session-scoped method (`session/set_mode`,
+    /// `session/set_model`) to the agent connection verbatim. v1's
+    /// ProcessLink maps back onto the typed SDK requests; the mock
+    /// records the call.
+    fn forward_method(
+        &self,
+        _method: &str,
+        _params: &serde_json::Value,
+    ) -> BoxedAgentFuture<Result<(), String>> {
+        Box::pin(async { Err("forward_method not supported".into()) })
+    }
 }
 
 /// Per-session mux state.
 struct SessionCore {
     /// Held for the duration of a turn; `try_lock` failure means Busy.
-    turn_lock: tokio::sync::Mutex<()>,
+    turn_lock: Arc<tokio::sync::Mutex<()>>,
     subscribers: tokio::sync::Mutex<HashMap<String, mpsc::Sender<serde_json::Value>>>,
     /// Pump-started guard: the update pump is spawned at most once per
     /// session (the agent's update stream is take-once).
@@ -183,6 +195,21 @@ pub struct SessionMux {
     /// Resurrection seam for `session/load` (None = no restore support:
     /// every load errors). The real one spawns `buran serve --resume`.
     loader: Option<SessionLoader>,
+    /// Every live subscriber connection, registered at connect (Task 13):
+    /// socket clients that never created a session still want a stable
+    /// [`ClientRef`] for `subscribe` (permission broadcasts and
+    /// `session/load` markers address clients by ref, not by turn).
+    clients: Arc<tokio::sync::Mutex<HashMap<String, ClientRef>>>,
+    /// Per-connection all-sessions sinks (Task 13): the forwarder task
+    /// of each live socket client holds the receiving end; broadcast_to
+    /// pushes into whichever of these exist AND the session's turn-era
+    /// subscriber channels.
+    all_streams: Arc<tokio::sync::Mutex<HashMap<String, mpsc::UnboundedSender<serde_json::Value>>>>,
+    /// Agent-death announcements (Task 13): the server mirrors Dead into
+    /// the registry from this channel. Fired when a prompt turn on an
+    /// attached agent fails (spawn workers see the ACP connection's
+    /// transport error first).
+    dead_tx: tokio::sync::broadcast::Sender<String>,
 }
 
 impl SessionMux {
@@ -206,6 +233,9 @@ impl SessionMux {
             pending_perms: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             next_request_id: Arc::new(AtomicI64::new(1)),
             loader: None,
+            clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            all_streams: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            dead_tx: tokio::sync::broadcast::channel(64).0,
         }
     }
 
@@ -221,6 +251,14 @@ impl SessionMux {
     /// Mint the next hub-wide permission request id (invariant M-2).
     pub fn mint_request_id(&self) -> i64 {
         self.next_request_id.fetch_add(1, Ordering::Relaxed)
+    }
+
+    /// The `ClientRef` for an already-connected client (Task 13): the
+    /// server registers each connection label at `initialize`, so a
+    /// subscriber that never created a session still has a stable mux
+    /// identity for `subscribe`.
+    pub async fn client(&self, label: &str) -> Option<ClientRef> {
+        self.clients.lock().await.get(label).cloned()
     }
 
     /// Forward the agent's `session/cancel` (client-initiated abort) to
@@ -328,7 +366,7 @@ impl SessionMux {
             .entry(session_id.to_string())
             .or_insert_with(|| {
                 Arc::new(SessionCore {
-                    turn_lock: tokio::sync::Mutex::new(()),
+                    turn_lock: Arc::new(tokio::sync::Mutex::new(())),
                     subscribers: tokio::sync::Mutex::new(HashMap::new()),
                     pump_started: tokio::sync::OnceCell::new(),
                 })
@@ -336,7 +374,10 @@ impl SessionMux {
             .clone()
     }
 
-    async fn agent_for(&self, session_id: &str) -> Option<Arc<dyn AgentLink>> {
+    /// The agent link for a session (per-session override, else the
+    /// default). `pub` for the server's `session/set_mode`/`set_model`
+    /// forwarding.
+    pub async fn agent_for(&self, session_id: &str) -> Option<Arc<dyn AgentLink>> {
         if let Some(agent) = self.agents.lock().await.get(session_id) {
             return Some(agent.clone());
         }
@@ -383,6 +424,149 @@ impl SessionMux {
         rx
     }
 
+    /// Register a live client connection under its server-assigned label
+    /// (Task 13). Called once per connection at `initialize`, before any
+    /// `subscribe`; the label→ref map gives `MuxError`-free lookups for
+    /// clients that only attach to existing sessions.
+    pub async fn register_client(&self, label: &str) -> ClientRef {
+        let client = ClientRef(label.to_string());
+        self.clients
+            .lock()
+            .await
+            .insert(label.to_string(), client.clone());
+        client
+    }
+
+    /// Drop a client's registration (connection closed). Session
+    /// subscriptions are NOT removed here — a ref never re-subscribes
+    /// (one subscribe per connection), and a stale subscriber entry with
+    /// a dead channel is dropped by the next `broadcast_to` fan-out.
+    pub async fn unregister_client(&self, label: &str) {
+        self.clients.lock().await.remove(label);
+        self.all_streams.lock().await.remove(label);
+    }
+
+    /// Subscribe to agent-death announcements (session ids). The server
+    /// mirrors these into the registry as Dead entries.
+    pub fn dead_sessions(&self) -> tokio::sync::broadcast::Receiver<String> {
+        self.dead_tx.subscribe()
+    }
+
+    /// The death-announcement SENDER, for links that observe their
+    /// child's transport termination directly (ProcessLink's watcher):
+    /// death without a prompt must still flip the registry to Dead and
+    /// free the session for `session/load`.
+    pub fn death_sender(&self) -> tokio::sync::broadcast::Sender<String> {
+        self.dead_tx.clone()
+    }
+
+    /// Drop a session's agent link (after a death announcement): the
+    /// session becomes loadable again — the resurrection path requires
+    /// no live link in the `agents` map.
+    pub async fn detach_agent(&self, session_id: &str) {
+        self.agents.lock().await.remove(session_id);
+    }
+
+    /// Announce an agent death for a session (liveness mirror).
+    fn announce_dead(&self, session_id: &str) {
+        let _ = self.dead_tx.send(session_id.to_string());
+    }
+
+    /// The all-sessions update stream for one registered client (Task
+    /// 13): the per-connection forwarder subscribes once and forwards
+    /// whatever the client's session subscriptions produce. `None` when
+    /// the label was never registered (a connection that skipped
+    /// `initialize` gets no live stream — dispatch never subscribes a
+    /// ghost).
+    pub async fn subscribe_updates(
+        &self,
+        client: &ClientRef,
+    ) -> Option<mpsc::UnboundedReceiver<serde_json::Value>> {
+        let clients = self.clients.lock().await;
+        if !clients.contains_key(&client.0) {
+            return None;
+        }
+        drop(clients);
+        let (tx, rx) = mpsc::unbounded_channel();
+        self.all_streams.lock().await.insert(client.0.clone(), tx);
+        Some(rx)
+    }
+
+    /// Run one turn with streaming (Task 13): like [`SessionMux::prompt`],
+    /// but resolves as soon as the turn is SPAWNED — the request
+    /// returns while the agent still runs, chunk updates flow to
+    /// subscribers through the session's pump, and a concurrent second
+    /// prompt still gets [`MuxError::Busy`] (the turn lock moves into
+    /// the detached completion task and is released only when the turn
+    /// ends). The completion task also owns the [`TurnGuard`], so a hub
+    /// shutdown mid-turn still cancels the agent.
+    pub async fn prompt_turn(
+        &self,
+        session_id: &str,
+        blocks: Vec<serde_json::Value>,
+    ) -> Result<(), MuxError> {
+        let core = self.core(session_id).await;
+        // Owned guard over the session's turn lock (`OwnedMutexGuard`):
+        // `try_lock_owned` consumes an owning Arc of the mutex, so take
+        // the mutex Arc out of the SessionCore clone — the guard then
+        // moves into the detached completion task and holds the lock for
+        // the WHOLE turn even though this request resolves now.
+        let turn = Arc::clone(&core.turn_lock)
+            .try_lock_owned()
+            .map_err(|_| MuxError::Busy)?;
+        self.ensure_pump(session_id, &core).await;
+        let agent = self
+            .agent_for(session_id)
+            .await
+            .ok_or_else(|| MuxError::UnknownSession(session_id.to_string()))?;
+        let worker = {
+            let agent = Arc::clone(&agent);
+            let sid = session_id.to_string();
+            tokio::spawn(async move { agent.prompt(sid, blocks).await })
+        };
+        let guard = TurnGuard {
+            agent: Arc::clone(&agent),
+            session_id: session_id.to_string(),
+            worker: worker.abort_handle(),
+        };
+        // Detach the completion: the worker keeps turning under the
+        // guard's supervision; the turn lock and guard both move into
+        // this task and are released when the turn ends (a hub shutdown
+        // that drops this task aborts the worker and cancels the agent —
+        // the same supervisor contract `prompt` has). A failed turn on a
+        // per-session agent is, in practice, the agent process dying
+        // (the ACP connection's request fails when the child's transport
+        // EOFs) — announce it so the server's liveness mirror flips the
+        // registry entry to Dead.
+        let mux = self.clone();
+        let attached = self.is_attached(session_id).await;
+        let sid = session_id.to_string();
+        tokio::spawn(async move {
+            let outcome = worker.await;
+            drop(guard);
+            drop(turn);
+            drop(agent);
+            if attached && matches!(outcome, Ok(Err(_))) {
+                mux.announce_dead(&sid);
+            }
+        });
+        Ok(())
+    }
+
+    /// Whether this session has a specifically attached agent (vs a
+    /// shared default): death announcements only make sense per-session.
+    async fn is_attached(&self, session_id: &str) -> bool {
+        self.agents.lock().await.contains_key(session_id)
+    }
+
+    /// Start the session's update pump without a prompt (Task 13): a
+    /// freshly attached agent's notifications (replays on load, command
+    /// announcements) must flow to subscribers before any turn runs.
+    pub async fn ensure_session_pump(&self, session_id: &str) {
+        let core = self.core(session_id).await;
+        self.ensure_pump(session_id, &core).await;
+    }
+
     /// Run one turn. A concurrent turn in flight makes this return
     /// [`MuxError::Busy`] immediately — there is no queue.
     pub async fn prompt(
@@ -408,7 +592,7 @@ impl SessionMux {
             tokio::spawn(async move { agent.prompt(sid, blocks).await })
         };
         let guard = TurnGuard {
-            agent,
+            agent: Arc::clone(&agent),
             session_id: session_id.to_string(),
             worker: worker.abort_handle(),
         };
@@ -416,6 +600,7 @@ impl SessionMux {
         // so a drop of THIS future aborts the worker + cancels the agent.
         let joined = worker.await;
         drop(guard);
+        drop(agent);
         joined
             .unwrap_or_else(|join_error| {
                 // Worker cancelled (this future was dropped) or panicked:
@@ -552,6 +737,17 @@ impl SessionMux {
         subscribers.retain(|_, tx| !tx.is_closed());
         for tx in subscribers.values() {
             let _ = tx.try_send(update.clone());
+        }
+        drop(subscribers);
+        // All-sessions forwarder sinks (Task 13): a client whose sink
+        // closed has disconnected — remove it. Unbounded sends are the
+        // documented shape here: the pump must never stall on a slow
+        // UI, and the receiver side (socket writer task) exits with the
+        // connection.
+        let mut streams = self.all_streams.lock().await;
+        streams.retain(|_, tx| !tx.is_closed());
+        for tx in streams.values() {
+            let _ = tx.send(update.clone());
         }
     }
 }
