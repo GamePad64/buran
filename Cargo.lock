@@ -467,6 +467,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "buran-hub"
+version = "1.11.0"
+dependencies = [
+ "agent-client-protocol",
+ "anyhow",
+ "buran-hub-client",
+ "clap",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 2.0.21",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "buran-hub-client"
 version = "1.11.0"
 dependencies = [
