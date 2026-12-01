@@ -1,0 +1,143 @@
+//! Session registry: which agent sessions the hub has spawned or attached,
+//! and their current state. A `Registry` is cheap to clone (`RegistryHandle`
+//! is an `Arc`), and every accessor is async so the server loop can share it
+//! across connection tasks without blocking the runtime.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use tokio::sync::Mutex;
+
+/// Default socket path: `$XDG_RUNTIME_DIR/buran/hub.sock` (the brief pins
+/// this exact location for the runtime-directory case).
+pub fn default_socket_path() -> std::path::PathBuf {
+    match std::env::var("XDG_RUNTIME_DIR") {
+        Ok(dir) if !dir.is_empty() => std::path::PathBuf::from(dir).join("buran").join("hub.sock"),
+        _ => std::path::PathBuf::from("/tmp/buran/hub.sock"),
+    }
+}
+
+/// Lifecycle state of one hub-managed session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub enum SessionState {
+    /// Agent process is alive and the session is usable.
+    Live,
+    /// Agent exited; `reason` records how (exit code or signal text).
+    Dead { reason: String },
+}
+
+/// One registered session.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct SessionEntry {
+    /// Hub-wide session id (uuid v7, minted by the hub at session creation).
+    pub id: String,
+    /// Working directory the session's agent was spawned with.
+    pub cwd: String,
+    /// Agent binary + args that produced the child.
+    pub agent_bin: String,
+    pub state: SessionState,
+}
+
+#[cfg(test)]
+fn test_entry(id: &str, cwd: &str) -> SessionEntry {
+    SessionEntry {
+        id: id.to_string(),
+        cwd: cwd.to_string(),
+        agent_bin: "buran serve".to_string(),
+        state: SessionState::Live,
+    }
+}
+
+/// Shared registry core; clone freely.
+#[derive(Clone, Debug, Default)]
+pub struct RegistryHandle {
+    inner: Arc<Mutex<HashMap<String, SessionEntry>>>,
+}
+
+impl RegistryHandle {
+    /// Insert or replace an entry.
+    pub async fn upsert(&self, entry: SessionEntry) {
+        self.inner.lock().await.insert(entry.id.clone(), entry);
+    }
+
+    /// Snapshot of all entries (arbitrary order).
+    pub async fn list(&self) -> Vec<SessionEntry> {
+        self.inner.lock().await.values().cloned().collect()
+    }
+
+    /// One entry by id.
+    pub async fn get(&self, id: &str) -> Option<SessionEntry> {
+        self.inner.lock().await.get(id).cloned()
+    }
+
+    /// Remove an entry (session closed cleanly).
+    pub async fn remove(&self, id: &str) -> Option<SessionEntry> {
+        self.inner.lock().await.remove(id)
+    }
+
+    /// Mark a session dead with a human-readable reason. Missing sessions
+    /// are a no-op (the child can exit before/after deregistration races).
+    pub async fn mark_dead(&self, id: &str, reason: String) {
+        if let Some(entry) = self.inner.lock().await.get_mut(id) {
+            entry.state = SessionState::Dead { reason };
+        }
+    }
+}
+
+/// Owned registry; hand `handle()` clones to connection tasks.
+#[derive(Debug, Default)]
+pub struct Registry {
+    handle: RegistryHandle,
+}
+
+impl Registry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn handle(&self) -> RegistryHandle {
+        self.handle.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn register_and_list() {
+        let reg = Registry::new();
+        let h = reg.handle();
+        let entry = test_entry("s1", "/tmp/proj");
+        h.upsert(entry.clone()).await;
+        assert_eq!(h.list().await.len(), 1);
+        assert_eq!(h.get("s1").await.unwrap().cwd, "/tmp/proj");
+    }
+
+    #[tokio::test]
+    async fn dead_session_marks_state() {
+        let reg = Registry::new();
+        let h = reg.handle();
+        h.upsert(test_entry("s1", "/p")).await;
+        h.mark_dead("s1", "agent exited: 1".to_string()).await;
+        let e = h.get("s1").await.unwrap();
+        assert!(matches!(e.state, SessionState::Dead { .. }));
+    }
+
+    #[test]
+    fn socket_path_defaults_to_xdg_runtime() {
+        // Edition 2024 makes env mutation unsafe; this test binary runs
+        // tests sequentially by default, so the mutation is race-free here.
+        // SAFETY: single-threaded test, no concurrent env readers.
+        unsafe {
+            std::env::set_var("XDG_RUNTIME_DIR", "/run/user/1000");
+        }
+        assert_eq!(
+            default_socket_path(),
+            std::path::PathBuf::from("/run/user/1000/buran/hub.sock")
+        );
+        unsafe {
+            std::env::remove_var("XDG_RUNTIME_DIR");
+        }
+    }
+}

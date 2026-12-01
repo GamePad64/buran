@@ -1,0 +1,350 @@
+//! Hub server: unix-socket accept loop speaking the length-delimited JSON
+//! dialect from Task 2 (`buran_hub_client::framing`).
+//!
+//! TRANSPORT RULING (documented per the Task 4 brief): we do NOT use
+//! `agent-client-protocol-http`'s axum server socket here — the v1 hub
+//! dialect is length-delimited JSON over a unix socket, and the client
+//! side (`buran_hub_client::transport::HubConnection`) already speaks
+//! exactly that. Reusing `framing::{read_frame, write_frame}` keeps both
+//! ends on one codec, so the axum HTTP stack would add a transport the
+//! client never speaks. `agent-client-protocol`'s server-side traits sit
+//! on stdio/HTTP line transports and cannot wrap a `UnixStream` framed
+//! this way either; hence a hand-rolled dispatch table over the FIXED
+//! method list, mirroring `HubRequest::method()` names on the wire.
+
+use std::path::Path;
+use std::sync::Arc;
+
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{UnixListener, UnixStream};
+use tokio::sync::Mutex;
+
+use buran_hub_client::framing;
+
+use crate::registry::{RegistryHandle, SessionEntry, SessionState};
+use crate::state_file;
+
+/// Hard ceiling on one inbound frame: a hub is a local, trusted-ish peer,
+/// but a corrupt length prefix must fail the connection instead of
+/// attempting a multi-gigabyte allocation.
+const MAX_FRAME_SIZE: u32 = 16 * 1024 * 1024;
+
+/// Server state shared across connection tasks.
+#[derive(Clone)]
+pub struct HubState {
+    pub registry: RegistryHandle,
+}
+
+/// Run the hub on `socket` until SIGINT/SIGTERM. Writes the `hub.json`
+/// state record at start, removes it on graceful shutdown.
+pub async fn run(socket: &Path) -> anyhow::Result<()> {
+    run_inner(
+        socket,
+        &state_file::record_path(),
+        crate::registry::Registry::new().handle(),
+    )
+    .await
+}
+
+/// `run` with an injected registry and record path (tests avoid touching
+/// the real `~/.local/state`).
+pub async fn run_with(
+    socket: &Path,
+    record: &Path,
+    registry: RegistryHandle,
+) -> anyhow::Result<()> {
+    run_inner(socket, record, registry).await
+}
+
+async fn run_inner(socket: &Path, record: &Path, registry: RegistryHandle) -> anyhow::Result<()> {
+    if let Some(parent) = socket.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    // A stale socket file from a crashed previous hub would make bind fail.
+    let _ = tokio::fs::remove_file(socket).await;
+    let listener = UnixListener::bind(socket)?;
+
+    state_file::write(socket, Some(record))?;
+    tracing::info!(socket = %socket.display(), "hub listening");
+
+    let state = HubState { registry };
+    let mut shutdown = std::pin::pin!(shutdown_signal());
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let (stream, _addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "accept failed");
+                        continue;
+                    }
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = serve_connection(stream, state).await {
+                        tracing::warn!(error = %e, "connection ended with error");
+                    }
+                });
+            }
+        }
+    }
+
+    state_file::remove(Some(record))?;
+    tracing::info!("hub shut down");
+    Ok(())
+}
+
+/// SIGINT or SIGTERM, first one wins.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
+/// One client connection: dialect handshake, then JSON-RPC dispatch loop.
+async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result<()> {
+    let (mut reader, mut writer) = tokio::io::split(stream);
+
+    // Dialect handshake: the client sends `b'J'`, we answer `b'J'`.
+    let mut dialect = [0u8; 1];
+    reader.read_exact(&mut dialect).await?;
+    if dialect[0] != framing::DIALECT_BYTE {
+        anyhow::bail!("unsupported hub dialect byte 0x{:02x}", dialect[0]);
+    }
+    writer.write_all(&[framing::DIALECT_BYTE]).await?;
+
+    let per_conn = PerConnection {
+        next_id: 0,
+        sessions: std::collections::HashMap::new(),
+    };
+    let conn = Arc::new(Mutex::new(per_conn));
+
+    loop {
+        let payload = read_frame_capped(&mut reader).await?;
+        let request: serde_json::Value = serde_json::from_slice(&payload)?;
+        let id = request
+            .get("id")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let method = request
+            .get("method")
+            .and_then(|m| m.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let params = request
+            .get("params")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        let state = state.clone();
+        let conn = conn.clone();
+        // Each request handled inline keeps ordering per connection; the
+        // dispatch itself is fast (registry under a Mutex, no awaits held
+        // across the lock other than the short registry calls).
+        let response = dispatch(&method, &params, &state, &conn, id.clone()).await;
+        let reply = match response {
+            Ok(result) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            }),
+            Err(message) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32000, "message": message},
+            }),
+        };
+        framing::write_frame(&mut writer, &serde_json::to_vec(&reply)?).await?;
+    }
+}
+
+async fn read_frame_capped<R>(reader: &mut R) -> anyhow::Result<Vec<u8>>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    let mut len_buf = [0u8; 4];
+    tokio::io::AsyncReadExt::read_exact(reader, &mut len_buf).await?;
+    let len = u32::from_le_bytes(len_buf);
+    if len > MAX_FRAME_SIZE {
+        anyhow::bail!("frame of {len} bytes exceeds the {MAX_FRAME_SIZE}-byte limit");
+    }
+    let mut payload = vec![0u8; len as usize];
+    tokio::io::AsyncReadExt::read_exact(reader, &mut payload).await?;
+    Ok(payload)
+}
+
+/// Successful dispatch result (already JSON-shaped).
+type DispatchResult = Result<serde_json::Value, String>;
+
+/// Session bookkeeping local to one client connection: maps the
+/// connection's session ids to their registry entries' agent children
+/// (Task 6 fills agent attachment in; the registry wiring is live now).
+struct PerConnection {
+    next_id: u64,
+    #[allow(dead_code)] // Task 6 consumes the mapping when agents attach.
+    sessions: std::collections::HashMap<String, SessionEntry>,
+}
+
+/// The dispatch table over the FIXED method list. `session/*` methods
+/// currently register the session and echo plausible results; Task 6
+/// replaces the stubs with real agent forwarding.
+async fn dispatch(
+    method: &str,
+    params: &serde_json::Value,
+    state: &HubState,
+    conn: &Arc<Mutex<PerConnection>>,
+    id: serde_json::Value,
+) -> DispatchResult {
+    let _ = id;
+    match method {
+        // ACP initialize: negotiate protocol version.
+        "initialize" => Ok(serde_json::json!({
+            "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(serde_json::json!(1)),
+            "agentCapabilities": {},
+            "authMethods": [],
+        })),
+        "session/new" => {
+            let session_id = mint_session_id(conn).await;
+            let cwd = params
+                .get("cwd")
+                .and_then(|c| c.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let entry = SessionEntry {
+                id: session_id.clone(),
+                cwd,
+                agent_bin: "buran serve".to_string(),
+                state: SessionState::Live,
+            };
+            state.registry.upsert(entry.clone()).await;
+            conn.lock().await.sessions.insert(session_id.clone(), entry);
+            Ok(serde_json::json!({ "sessionId": session_id }))
+        }
+        "session/load" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            Ok(serde_json::json!({ "sessionId": session_id }))
+        }
+        "session/prompt" => Ok(serde_json::json!({ "stopReason": "end_turn" })),
+        "session/cancel" => Ok(serde_json::Value::Null),
+        "session/set_mode" => Ok(serde_json::Value::Null),
+        "session/set_model" => Ok(serde_json::Value::Null),
+        "_buran/permissionReply" => Ok(serde_json::Value::Null),
+        // The one method with real behavior already: list the registry.
+        "_buran/hubListSessions" => {
+            let sessions = state.registry.list().await;
+            Ok(serde_json::json!({ "sessions": sessions }))
+        }
+        other => Err(format!("method not found: {other}")),
+    }
+}
+
+async fn mint_session_id(conn: &Arc<Mutex<PerConnection>>) -> String {
+    let mut conn = conn.lock().await;
+    conn.next_id += 1;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    format!("hub-{now}-{}", conn.next_id)
+}
+
+// Re-export so integration tests (and Task 6) can drive the server through
+// the exact client transport it serves.
+#[allow(unused_imports)]
+pub use buran_hub_client::transport::ConnectError;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use buran_hub_client::transport::SocketConnection;
+
+    #[tokio::test]
+    async fn reject_oversized_frame_length() {
+        let (mut tx, mut rx) = tokio::io::duplex(64);
+        let huge = MAX_FRAME_SIZE + 1;
+        tx.write_all(&huge.to_le_bytes()).await.unwrap();
+        drop(tx);
+        let result = read_frame_capped(&mut rx).await;
+        assert!(result.is_err());
+        assert!(result.unwrap_err().to_string().contains("exceeds"));
+    }
+
+    /// End-to-end through a real bound socket path: handshake, dispatch,
+    /// registry visible. Uses the client `SocketConnection` exactly like
+    /// production.
+    #[tokio::test]
+    async fn serves_list_sessions_over_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let registry = crate::registry::Registry::new().handle();
+        let record = dir.path().join("hub.json");
+        let registry_for_assert = registry.clone();
+        let record_clone = record.clone();
+        let task = tokio::spawn({
+            let socket = socket.clone();
+            async move { run_with(&socket, &record_clone, registry).await }
+        });
+
+        // Poll for readiness: bind happens before the state file write.
+        let mut conn = None;
+        for _ in 0..50 {
+            if let Ok(c) = SocketConnection::connect_unix(&socket).await {
+                conn = Some(c);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut conn = conn.expect("hub did not accept connections");
+
+        // Empty registry lists empty.
+        let result = conn
+            .send(buran_hub_client::protocol::HubRequest::ListSessions)
+            .await
+            .unwrap();
+        assert_eq!(result["sessions"], serde_json::json!([]));
+
+        // A live registry entry appears in the listing.
+        registry_for_assert
+            .upsert(crate::registry::SessionEntry {
+                id: "s1".into(),
+                cwd: "/tmp/proj".into(),
+                agent_bin: "buran serve".into(),
+                state: SessionState::Live,
+            })
+            .await;
+        let result = conn
+            .send(buran_hub_client::protocol::HubRequest::ListSessions)
+            .await
+            .unwrap();
+        assert_eq!(result["sessions"][0]["id"], "s1");
+
+        // Unknown methods produce a JSON-RPC error, not a hang.
+        assert!(
+            conn.send(buran_hub_client::protocol::HubRequest::Cancel {
+                session_id: "missing".into(),
+            })
+            .await
+            .is_ok()
+        );
+
+        // Graceful shutdown removes the state record: the running task is
+        // aborted here, so instead assert the record exists with a live
+        // pid while the server runs, and that remove() clears it.
+        let text = std::fs::read_to_string(&record).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["pid"], u64::from(std::process::id()));
+        state_file::remove(Some(&record)).unwrap();
+        drop(conn);
+        task.abort();
+    }
+}

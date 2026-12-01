@@ -1,0 +1,22 @@
+[package]
+name = "buran-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Buran hub: session registry, agent spawner, unix-socket ACP server"
+
+[dependencies]
+buran-hub-client = { path = "../buran-hub-client" }
+tokio = { workspace = true, features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+agent-client-protocol = { version = "5", features = ["stdio", "process"] }
+
+[dev-dependencies]
+tempfile = "3"
