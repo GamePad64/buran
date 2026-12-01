@@ -15,6 +15,7 @@
 //! `bash -c` script instead of the real `buran` binary.
 
 use std::str::FromStr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use std::sync::Mutex as StdMutex;
@@ -22,11 +23,16 @@ use std::sync::Mutex as StdMutex;
 use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
-    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PermissionOption,
-    PromptRequest, RequestPermissionRequest, SessionId, SessionNotification, ToolCallUpdate,
+    CancelNotification, ContentBlock, CreateTerminalRequest, CreateTerminalResponse,
+    InitializeRequest, NewSessionRequest, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
+    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
+    SelectedPermissionOutcome, SessionId, SessionNotification, WriteTextFileRequest,
+    WriteTextFileResponse,
 };
-use agent_client_protocol::{AcpAgent, Client, on_receive_notification};
+use agent_client_protocol::{AcpAgent, Client, on_receive_notification, on_receive_request};
 use tokio::sync::mpsc;
+
+use crate::session_mux::SessionMux;
 
 /// Ceiling on the spawn handshake: a hub session failing only at the first
 /// prompt would look like a hang, so spawn fails loudly instead (same rule
@@ -72,6 +78,29 @@ pub struct AgentProcess {
     pub agent_session_id: String,
 }
 
+/// Translate a winning subscriber outcome (the TUI reply worker's wire
+/// shape: `{optionId, kind}`, or `{kind: "cancel"}`) into the typed ACP
+/// response the agent expects.
+fn outcome_response(outcome: &serde_json::Value) -> RequestPermissionResponse {
+    match outcome.get("optionId").and_then(|o| o.as_str()) {
+        Some(option_id) => RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
+            SelectedPermissionOutcome::new(
+                agent_client_protocol::v1::schema::PermissionOptionId::new(option_id),
+            ),
+        )),
+        // No option id (cancel, error marker, or a foreign shape): the
+        // agent-side contract (buran's permissions.rs) treats anything
+        // but a Selected outcome as deny — honest default.
+        None => cancelled_response(),
+    }
+}
+
+/// The deny/cancel response (subscriber never answered, or the outcome
+/// carried no selectable option).
+fn cancelled_response() -> RequestPermissionResponse {
+    RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
+}
+
 /// Assemble the agent's selection arguments. Pure so the arg shape is
 /// testable without spawning. Returns ONLY the flags — the caller's
 /// `agent_bin` string already carries the subcommand, and the SDK's
@@ -101,8 +130,10 @@ pub async fn spawn_agent(
     cwd: &std::path::Path,
     resume: Option<&str>,
     agent_bin: &str,
-    delegator: &crate::capabilities::Delegator,
+    delegator: Arc<crate::capabilities::Delegator>,
     bundled_fs_fallback: bool,
+    mux: Option<SessionMux>,
+    hub_session_id: Option<String>,
 ) -> Result<AgentProcess, AgentError> {
     // Own everything the parked connection task captures: the task
     // outlives this call's borrows (`'static` spawn requirement).
@@ -117,7 +148,7 @@ pub async fn spawn_agent(
         // still declares fs; terminal stays honest (no fallback).
         crate::capabilities::advertise(&crate::capabilities::Delegator::fs_fallback())
     } else {
-        crate::capabilities::advertise(delegator)
+        crate::capabilities::advertise(&delegator)
     };
     let (update_tx, update_rx) = mpsc::channel::<SessionNotification>(256);
     let tx_chunk = update_tx.clone();
@@ -130,6 +161,19 @@ pub async fn spawn_agent(
     >();
     let main_fn_slot: ReadySlot = std::sync::Arc::new(std::sync::Mutex::new(Some(ready_tx)));
     let wrapper_slot: ReadySlot = main_fn_slot.clone();
+    // B1 inbound-request routing state: without a mux (the unit tests'
+    // spawn path) the permission handler denies honestly instead of
+    // hanging the agent mid-turn; the delegator stays bound in every
+    // configuration (a no-delegate chain answers `NoDelegate`).
+    let mux_for_perm = mux;
+    let hub_session_for_perm = hub_session_id.clone();
+    let (fs_read_id, fs_write_id, fs_term_id) = (
+        hub_session_id.clone(),
+        hub_session_id.clone(),
+        hub_session_id,
+    );
+    let (del_read, del_write, del_term) =
+        (Arc::clone(&delegator), Arc::clone(&delegator), delegator);
 
     let agent = AcpAgent::new(
         AcpAgent::from_str(&agent_bin)
@@ -158,6 +202,129 @@ pub async fn spawn_agent(
                     Ok(())
                 },
                 on_receive_notification!(),
+            )
+            // B1: the AGENT's inbound ACP requests now have handlers. In
+            // ACP these flow agent→client — the previous code had the
+            // polarity inverted (it SENT a permission request TO the
+            // agent), so a buran agent asking `session/request_permission`
+            // hung forever. Correlation: the hub mints its own request id
+            // for the mux broadcast (invariant M-2) while the agent's wire
+            // request id rides `PermissionRequestParams::agent_request_id`
+            // so the winning reply answers THIS JSON-RPC request.
+            .on_receive_request_from(
+                agent_client_protocol::Agent,
+                async move |request: RequestPermissionRequest, responder, _cx| {
+                    let agent_request_id = match responder.raw_id() {
+                        agent_client_protocol::RawJsonRpcId::Number(n) => *n,
+                        agent_client_protocol::RawJsonRpcId::Str(s) => {
+                            s.parse().unwrap_or_default()
+                        }
+                        agent_client_protocol::RawJsonRpcId::Null => 0,
+                    };
+                    let payload = match serde_json::to_value(&request) {
+                        Ok(v) => v,
+                        Err(e) => {
+                            responder
+                                .respond_with_internal_error(format!("serialize failed: {e}"))?;
+                            return Ok(());
+                        }
+                    };
+                    match (mux_for_perm.as_ref(), hub_session_for_perm.as_deref()) {
+                        // Route into the mux: broadcast to subscribers,
+                        // first reply wins. The winning outcome carries
+                        // `optionId` + `kind` (the TUI reply worker's
+                        // shape); translate it into the typed response.
+                        (Some(mux), Some(hub_session)) => {
+                            match mux
+                                .agent_request_permission(hub_session, payload, agent_request_id)
+                                .await
+                            {
+                                Ok((outcome, _)) => {
+                                    responder.respond(outcome_response(&outcome))?;
+                                }
+                                Err(error) => {
+                                    // No subscriber answered (or the mux
+                                    // failed): deny honestly rather than
+                                    // hang the agent's turn.
+                                    responder.respond(cancelled_response())?;
+                                    tracing::debug!(session = %request.session_id.0, error = %error, "permission broadcast failed; denied");
+                                }
+                            }
+                        }
+                        // No mux / no hub session id (bare spawn tests):
+                        // an unanswerable advertisement would hang the
+                        // agent — answer cancelled.
+                        _ => {
+                            responder.respond(cancelled_response())?;
+                        }
+                    }
+                    Ok(())
+                },
+                on_receive_request!(),
+            )
+            // B1: fs/terminal requests route into the [`Delegator`] —
+            // the same chain (owner first, then longest-connected
+            // capable subscriber) the capability advertisement promised
+            // the agent. `hub_session_id` is the delegation params'
+            // session id (clients key their fs answers on it); without
+            // it the chain still resolves, just with an empty marker.
+            .on_receive_request_from(
+                agent_client_protocol::Agent,
+                async move |request: ReadTextFileRequest, responder, _cx| {
+                    let path = request.path.display().to_string();
+                    let session_marker =
+                        fs_read_id.clone().unwrap_or_default();
+                    match del_read.fs_read(&session_marker, &path).await {
+                        Ok(content) => {
+                            responder.respond(ReadTextFileResponse::new(content))?;
+                        }
+                        Err(error) => {
+                            responder.respond_with_internal_error(error.to_string())?;
+                        }
+                    }
+                    Ok(())
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request_from(
+                agent_client_protocol::Agent,
+                async move |request: WriteTextFileRequest, responder, _cx| {
+                    let path = request.path.display().to_string();
+                    let session_marker =
+                        fs_write_id.clone().unwrap_or_default();
+                    match del_write.fs_write(&session_marker, &path, &request.content).await {
+                        Ok(()) => {
+                            responder.respond(WriteTextFileResponse::default())?;
+                        }
+                        Err(error) => {
+                            responder.respond_with_internal_error(error.to_string())?;
+                        }
+                    }
+                    Ok(())
+                },
+                on_receive_request!(),
+            )
+            .on_receive_request_from(
+                agent_client_protocol::Agent,
+                async move |request: CreateTerminalRequest, responder, _cx| {
+                    let session_marker =
+                        fs_term_id.clone().unwrap_or_default();
+                    match del_term
+                        .terminal_create(&session_marker, &request.command)
+                        .await
+                    {
+                        Ok(output) => {
+                            responder.respond(CreateTerminalResponse::new(
+                                agent_client_protocol::v1::schema::TerminalId::new(output),
+                            ))?;
+                        }
+                        Err(error) => {
+                            responder.respond_with_internal_error(error.to_string())?;
+                        }
+                    }
+                    Ok(())
+                },
+                on_receive_request!(),
             )
             .connect_with(
                 agent,
@@ -219,8 +386,9 @@ pub async fn spawn_agent(
 /// yet, and the child mints its own at its `session/new` handshake.
 pub async fn spawn_process(
     entry: &crate::registry::SessionEntry,
-    delegator: &crate::capabilities::Delegator,
+    delegator: Arc<crate::capabilities::Delegator>,
     bundled_fs_fallback: bool,
+    mux: SessionMux,
     death: Option<tokio::sync::broadcast::Sender<String>>,
 ) -> Result<std::sync::Arc<ProcessLink>, AgentError> {
     spawn_process_with(
@@ -228,6 +396,7 @@ pub async fn spawn_process(
         delegator,
         bundled_fs_fallback,
         Some(&entry.id),
+        mux,
         death,
     )
     .await
@@ -237,9 +406,10 @@ pub async fn spawn_process(
 /// spawn passes `None`).
 pub async fn spawn_process_with(
     entry: &crate::registry::SessionEntry,
-    delegator: &crate::capabilities::Delegator,
+    delegator: Arc<crate::capabilities::Delegator>,
     bundled_fs_fallback: bool,
     resume: Option<&str>,
+    mux: SessionMux,
     death: Option<tokio::sync::broadcast::Sender<String>>,
 ) -> Result<std::sync::Arc<ProcessLink>, AgentError> {
     let cwd = std::path::PathBuf::from(&entry.cwd);
@@ -247,8 +417,10 @@ pub async fn spawn_process_with(
         &cwd,
         resume,
         &entry.agent_bin,
-        delegator,
+        Arc::clone(&delegator),
         bundled_fs_fallback,
+        Some(mux),
+        Some(entry.id.clone()),
     )
     .await?;
     // Child-death watcher (Task 13): the SDK publishes every
@@ -330,34 +502,6 @@ impl crate::session_mux::AgentLink for ProcessLink {
                 .map_err(|e| format!("malformed prompt block: {e}"))?;
             let response = connection
                 .send_request(PromptRequest::new(SessionId::new(session_id), prompt))
-                .block_task()
-                .await
-                .map_err(|e| e.to_string())?;
-            serde_json::to_value(&response).map_err(|e| e.to_string())
-        })
-    }
-
-    fn request_permission(
-        &self,
-        session_id: String,
-        params: crate::session_mux::PermissionRequestParams,
-        outcome: serde_json::Value,
-    ) -> crate::session_mux::BoxedAgentFuture<Result<serde_json::Value, String>> {
-        let connection = self.connection.clone();
-        let session_id = self.wire_session(&session_id);
-        Box::pin(async move {
-            // The hub broadcast a normalized question; answer it with the
-            // typed request carrying the winning outcome as its option.
-            let tool_call = serde_json::from_value::<ToolCallUpdate>(params.request.clone())
-                .map_err(|e| format!("malformed tool call: {e}"))?;
-            let options = serde_json::from_value::<Vec<PermissionOption>>(
-                outcome.get("options").cloned().unwrap_or_default(),
-            )
-            .map_err(|e| format!("malformed permission options: {e}"))?;
-            let request =
-                RequestPermissionRequest::new(SessionId::new(session_id), tool_call, options);
-            let response = connection
-                .send_request(request)
                 .block_task()
                 .await
                 .map_err(|e| e.to_string())?;
@@ -477,14 +621,92 @@ done
             std::path::Path::new("/tmp"),
             None,
             &cmd,
-            &crate::capabilities::Delegator::new(),
+            std::sync::Arc::new(crate::capabilities::Delegator::new()),
             false,
+            None,
+            None,
         )
         .await;
         assert!(
             result.is_ok(),
             "spawn + initialize + session/new should succeed: {result:?}"
         );
+    }
+
+    /// A fake agent that, after the handshake, sends an INBOUND
+    /// `fs/read_text_file` request (agent -> client) and exits after the
+    /// answer arrives. Proves the B1 wiring end-to-end at handler level:
+    /// the hub's registered handler answers via the Delegator (counted
+    /// by the responder hit counter).
+    fn fs_asking_agent_script() -> String {
+        r#"
+answer() {
+  printf '{"jsonrpc":"2.0","id":"%s","result":%s}\n' "$1" "$2"
+}
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      answer "$id" '{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}'
+      ;;
+    *'"method":"session/new"'*)
+      answer "$id" '{"sessionId":"fake-session-1"}'
+      printf '{"jsonrpc":"2.0","id":"agent-q-1","method":"fs/read_text_file","params":{"sessionId":"hub-sess","path":"/tmp/delegated.txt"}}\n'
+      ;;
+    *'"id":"agent-q-1"'*)
+      exit 0
+      ;;
+  esac
+done
+"#
+        .to_string()
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn agent_fs_read_is_answered_by_the_delegator() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let hits = std::sync::Arc::new(AtomicUsize::new(0));
+        let d = crate::capabilities::Delegator::new();
+        let hits_for_resp = std::sync::Arc::clone(&hits);
+        d.register_with_responder(
+            "bundled-fs-fallback",
+            crate::capabilities::ClientCaps {
+                fs: true,
+                terminal: false,
+            },
+            true,
+            std::sync::Arc::new(move |_method: &str, params: &serde_json::Value| {
+                hits_for_resp.fetch_add(1, Ordering::SeqCst);
+                let path = params["path"].as_str().unwrap_or_default().to_string();
+                Box::pin(async move { Ok(format!("contents-of {path}")) })
+                    as std::pin::Pin<
+                        Box<dyn std::future::Future<Output = Result<String, String>> + Send>,
+                    >
+            }),
+        )
+        .await;
+        let cmd = format!("bash -c {}", shell_quote(&fs_asking_agent_script()));
+        let result = spawn_agent(
+            std::path::Path::new("/tmp"),
+            None,
+            &cmd,
+            std::sync::Arc::new(d),
+            false,
+            None,
+            Some("hub-sess".to_string()),
+        )
+        .await
+        .expect("spawn succeeds");
+        // Wait for the delegator hit (the agent exits after the answer).
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while hits.load(Ordering::SeqCst) == 0 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "delegator was never consulted"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        drop(result);
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -495,8 +717,10 @@ done
             std::path::Path::new("/tmp"),
             None,
             "false",
-            &crate::capabilities::Delegator::new(),
+            std::sync::Arc::new(crate::capabilities::Delegator::new()),
             false,
+            None,
+            None,
         )
         .await;
         assert!(matches!(
