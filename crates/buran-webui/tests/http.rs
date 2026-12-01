@@ -292,3 +292,79 @@ async fn registry_learned_session_becomes_fs_able_and_listable() {
         .unwrap();
     assert!(std::str::from_utf8(&body).unwrap().contains("ws-created"));
 }
+
+// --- Web token gating on /api/* (Task 11) ---
+
+async fn get_with_token(
+    st: &AppState,
+    uri: &str,
+    bearer: Option<&str>,
+) -> axum::response::Response {
+    let app = buran_webui::router(st.clone());
+    let mut req = Request::builder().uri(uri);
+    if let Some(b) = bearer {
+        req = req.header("Authorization", format!("Bearer {b}"));
+    }
+    app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap()
+}
+
+#[tokio::test]
+async fn token_configured_rejects_missing_token() {
+    let mut st = test_state().await;
+    st.web_token = Some("sekrit".into());
+    let res = get_with_token(&st, "/api/sessions", None).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn token_configured_rejects_wrong_token() {
+    let mut st = test_state().await;
+    st.web_token = Some("sekrit".into());
+    let res = get_with_token(&st, "/api/sessions", Some("nope")).await;
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn token_configured_accepts_bearer_and_query() {
+    let mut st = test_state().await;
+    st.web_token = Some("sekrit".into());
+    let via_header = get_with_token(&st, "/api/sessions", Some("sekrit")).await;
+    assert_eq!(via_header.status(), StatusCode::OK);
+    let via_query = get_with_token(&st, "/api/sessions?token=sekrit", None).await;
+    assert_eq!(via_query.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn token_configured_statics_stay_open_but_ws_gated() {
+    let mut st = test_state().await;
+    st.web_token = Some("sekrit".into());
+    // The SPA shell carries no data; it stays reachable so the browser can
+    // load the app and fail loudly on the gated /api calls.
+    let app = buran_webui::router(st.clone());
+    let res = app
+        .oneshot(Request::builder().uri("/").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    // WS upgrade without a token is rejected before any upgrade happens.
+    let app = buran_webui::router(st);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/ws")
+                .header("connection", "upgrade")
+                .header("upgrade", "websocket")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn no_token_allows_all_api_requests() {
+    let st = test_state().await;
+    let res = get_with_token(&st, "/api/sessions", None).await;
+    assert_eq!(res.status(), StatusCode::OK);
+}
