@@ -153,7 +153,7 @@ fn agent_home(root: &std::path::Path) -> std::path::PathBuf {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
         dir.join("config.toml"),
-        "[provider]\nname = \"mock\"\nbase_url = \"http://mock.invalid/v1\"\nmodel = \"mock-model\"\napi_key = \"sk-test\"\n\n[permissions]\npolicy = \"allow_all\"\n",
+        "[provider]\nname = \"mock\"\nbase_url = \"http://127.0.0.1:1/v1\"\nmodel = \"mock-model\"\napi_key = \"sk-test\"\n\n[permissions]\npolicy = \"allow_all\"\n",
     )
     .unwrap();
     home
@@ -258,7 +258,7 @@ impl HubEnv {
 /// fires before the turn lock, so even a Busy-rejected prompt wires the
 /// subscription).
 ///
-/// The real `buran serve` child runs with an unroutable provider URL:
+/// The real `buran serve` child runs with an unroutable loopback URL:
 /// the turn fails on the LLM leg (hclient-mock is in-process by design
 /// and no test may spawn an HTTP server per AGENTS.md), but the hub-side
 /// streaming contract — identical fan-out to both sockets — is fully
@@ -347,7 +347,7 @@ fn permission_reply_routing_through_real_hub() {
 }
 
 /// (c) Prompt during a turn is rejected (`-32000 busy`): turn A parks on
-/// the unroutable provider, so B's prompt inside the window hits the
+/// the unroutable loopback provider, so B's prompt inside the window hits the
 /// turn lock held by the detached completion task.
 #[test]
 #[cfg(target_os = "linux")]
