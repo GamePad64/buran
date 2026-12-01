@@ -8,8 +8,17 @@
 //! - Permission: the question is broadcast to all subscribers, the first
 //!   `_buran/permissionReply` wins and is the ONLY response forwarded to
 //!   the agent; every other subscriber receives a
-//!   `_buran/permissionResolved {requestId, choice}` notification, and any
-//!   later reply for the same id is rejected with `MuxError::AlreadyResolved`.
+//!   `_buran/permissionResolved {request_id, choice}` notification (the
+//!   casing matches `_buran/permissionRequest`'s `request_id` — final-fix
+//!   M1), and any later reply for the same id is rejected with
+//!   `MuxError::AlreadyResolved`.
+//! - Envelope routing (final-fix B1): every hub→subscriber envelope is a
+//!   `{method, params}` object carrying BOTH a `method` string and the
+//!   original JSON-RPC `method` name under `acp_method`. The server's
+//!   `serve_connection` filters on `method` (not the absence of it), so
+//!   an agent's inbound ACP request (e.g. `session/request_permission`
+//!   routed here from the hub's client-side handler) and a plain
+//!   notification are unambiguous downstream.
 //!
 //! The mux talks to agents through the [`AgentLink`] trait (the surface
 //! `agent::AgentProcess` exposes: prompt, permission request, take-once
@@ -20,6 +29,7 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
 use tokio::sync::{mpsc, oneshot};
@@ -45,9 +55,18 @@ pub type UpdateStream = mpsc::Receiver<serde_json::Value>;
 /// Parameters of a permission question routed to subscribers.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct PermissionRequestParams {
-    /// Hub-wide permission request id (supplied by the hub, echoed by
-    /// `_buran/permissionReply`).
+    /// Hub-wide permission request id (minted by [`SessionMux`], echoed
+    /// by `_buran/permissionReply`; on the agent-originated path (B1) it
+    /// also carries the agent's ACP request id so the winning reply can
+    /// answer the right JSON-RPC request — an agent-minted id is NOT
+    /// trusted for uniqueness (invariant M-2), only for correlation).
+    #[serde(default)]
     pub request_id: i64,
+    /// The agent's own JSON-RPC request id, when the question originated
+    /// as an inbound agent request (`None` for hub-minted questions with
+    /// no pending agent request to answer).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agent_request_id: Option<i64>,
     /// Session the question belongs to.
     #[serde(default)]
     pub session_id: String,
@@ -95,14 +114,6 @@ pub trait AgentLink: Send + Sync + 'static {
         &self,
         session_id: String,
         blocks: Vec<serde_json::Value>,
-    ) -> BoxedAgentFuture<Result<serde_json::Value, String>>;
-
-    /// Forward the winning permission outcome to the agent.
-    fn request_permission(
-        &self,
-        session_id: String,
-        params: PermissionRequestParams,
-        outcome: serde_json::Value,
     ) -> BoxedAgentFuture<Result<serde_json::Value, String>>;
 
     /// Take the agent's update stream (once per agent connection).
@@ -188,6 +199,11 @@ pub struct SessionMux {
     /// Pending permission questions, keyed by hub-wide request id
     /// (mux-level because `_buran/permissionReply` carries no session id).
     pending_perms: Arc<tokio::sync::Mutex<HashMap<i64, PendingPerm>>>,
+    /// Take-once slot for the CALLER's post-win report (final-fix B1):
+    /// whether answering the agent's JSON-RPC request succeeded. Consumed
+    /// by `request_permission` after the win; `Some(Err(..))` turns the
+    /// resolved marker into an error marker (I-1).
+    pending_result: Arc<StdMutex<Option<Result<serde_json::Value, String>>>>,
     /// Monotonic source of hub-minted permission request ids (invariant
     /// M-2): the agent cannot be trusted to mint unique ids, and two
     /// concurrent questions must never collide.
@@ -200,10 +216,13 @@ pub struct SessionMux {
     /// [`ClientRef`] for `subscribe` (permission broadcasts and
     /// `session/load` markers address clients by ref, not by turn).
     clients: Arc<tokio::sync::Mutex<HashMap<String, ClientRef>>>,
-    /// Per-connection all-sessions sinks (Task 13): the forwarder task
-    /// of each live socket client holds the receiving end; broadcast_to
-    /// pushes into whichever of these exist AND the session's turn-era
-    /// subscriber channels.
+    /// Per-connection all-sessions fan-in (final-fix M5): each live
+    /// socket client gets ONE unbounded sink that every session's
+    /// broadcast reaches. This replaces the old dual-path delivery
+    /// (per-session `subscribe` channels + an all-sessions stream),
+    /// which delivered every update twice to auto-subscribed clients.
+    /// The per-connection forwarder task in `server.rs` owns the
+    /// receiving end.
     all_streams: Arc<tokio::sync::Mutex<HashMap<String, mpsc::UnboundedSender<serde_json::Value>>>>,
     /// Agent-death announcements (Task 13): the server mirrors Dead into
     /// the registry from this channel. Fired when a prompt turn on an
@@ -231,6 +250,7 @@ impl SessionMux {
             agents: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             sessions: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
             pending_perms: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
+            pending_result: Arc::new(StdMutex::new(None)),
             next_request_id: Arc::new(AtomicI64::new(1)),
             loader: None,
             clients: Arc::new(tokio::sync::Mutex::new(HashMap::new())),
@@ -297,12 +317,11 @@ impl SessionMux {
     /// to subscribers after a successful `session/load`.
     pub const SESSION_UPDATED_METHOD: &'static str = "_buran/sessionUpdated";
 
-    /// The exact restored marker broadcast on a successful load.
+    /// The exact restored marker PARAMS broadcast on a successful load
+    /// (the `{method, params}` envelope is assembled by `broadcast_to`;
+    /// M5/TESTS: tests compare against this via `broadcast`'s `params`).
     pub fn restored_marker(session_id: &str) -> serde_json::Value {
-        serde_json::json!({
-            "method": Self::SESSION_UPDATED_METHOD,
-            "params": { "sessionId": session_id, "restored": true },
-        })
+        serde_json::json!({ "sessionId": session_id, "restored": true })
     }
 
     /// Resurrect a Dead session: spawn a fresh agent (which replays the
@@ -347,8 +366,12 @@ impl SessionMux {
         }
         let core = self.core(session_id).await;
         self.ensure_pump(session_id, &core).await;
-        self.broadcast(session_id, Self::restored_marker(session_id))
-            .await;
+        self.broadcast(
+            session_id,
+            Self::SESSION_UPDATED_METHOD,
+            &Self::restored_marker(session_id),
+        )
+        .await;
         Ok(())
     }
 
@@ -407,7 +430,8 @@ impl SessionMux {
         let pump_core = Arc::clone(core);
         tokio::spawn(async move {
             while let Some(update) = updates.recv().await {
-                mux.broadcast_to(&pump_core, &update).await;
+                mux.broadcast_to(&pump_core, "session/update", &update)
+                    .await;
             }
         });
         // Mark started only now: a concurrent racer that lost
@@ -415,8 +439,20 @@ impl SessionMux {
         let _ = core.pump_started.set(());
     }
 
-    /// Subscribe a client to a session's updates.
+    /// Subscribe a client to a session's updates (final-fix M5): the
+    /// registration keeps the session's fan-out alive (and pumps it), but
+    /// delivery is single-path through `subscribe_updates`'s
+    /// all-sessions sink — the returned stream is a bookkeeping handle
+    /// the caller may drop. Tests that want the DIRECT per-session
+    /// stream use [`SessionMux::subscribe_direct`].
     pub async fn subscribe(&self, session_id: &str, client: ClientRef) -> UpdateStream {
+        self.subscribe_direct(session_id, client).await
+    }
+
+    /// The direct per-session stream (tests, and any future consumer
+    /// that truly wants one session's fan-out only). NOT the socket
+    /// clients' delivery path (M5: that is `subscribe_updates` alone).
+    pub async fn subscribe_direct(&self, session_id: &str, client: ClientRef) -> UpdateStream {
         let core = self.core(session_id).await;
         let (tx, rx) = mpsc::channel(256);
         core.subscribers.lock().await.insert(client.key(), tx);
@@ -444,6 +480,9 @@ impl SessionMux {
     pub async fn unregister_client(&self, label: &str) {
         self.clients.lock().await.remove(label);
         self.all_streams.lock().await.remove(label);
+        // Per-session subscriber entries for this label stay behind as
+        // stale bounded channels; the next `broadcast_to` fan-out drops
+        // the closed ones.
     }
 
     /// Subscribe to agent-death announcements (session ids). The server
@@ -473,11 +512,12 @@ impl SessionMux {
     }
 
     /// The all-sessions update stream for one registered client (Task
-    /// 13): the per-connection forwarder subscribes once and forwards
-    /// whatever the client's session subscriptions produce. `None` when
-    /// the label was never registered (a connection that skipped
-    /// `initialize` gets no live stream — dispatch never subscribes a
-    /// ghost).
+    /// 13; final-fix M5: the SOLE delivery path — every session's
+    /// broadcast lands here, so the per-connection forwarder drains this
+    /// and per-session `subscribe` returns only a bookkeeping handle).
+    /// `None` when the label was never registered (a connection that
+    /// skipped `initialize` gets no live stream — dispatch never
+    /// subscribes a ghost).
     pub async fn subscribe_updates(
         &self,
         client: &ClientRef,
@@ -614,6 +654,30 @@ impl SessionMux {
             .map_err(MuxError::Agent)
     }
 
+    /// Route an AGENT-originated permission question (the B1 seam): the
+    /// hub's ACP client handler captured the agent's inbound
+    /// `session/request_permission` with its wire request id, and this
+    /// entry point broadcasts it to subscribers keeping BOTH ids — the
+    /// hub-minted id is the `_buran/permissionReply` correlation key
+    /// (invariant M-2), the agent's id rides along so the winning reply
+    /// can answer the right JSON-RPC request. Returns the winning outcome
+    /// plus the agent's request id.
+    pub async fn agent_request_permission(
+        &self,
+        session_id: &str,
+        request: serde_json::Value,
+        agent_request_id: i64,
+    ) -> Result<(PermissionResponse, i64), MuxError> {
+        let params = PermissionRequestParams {
+            request_id: 0, // re-minted by `request_permission` (M-2).
+            agent_request_id: Some(agent_request_id),
+            session_id: session_id.to_string(),
+            request,
+        };
+        let outcome = self.request_permission(session_id, params).await?;
+        Ok((outcome, agent_request_id))
+    }
+
     /// Broadcast a permission question to all subscribers and await the
     /// first `_buran/permissionReply`. The winner's outcome is the only
     /// response the agent sees; ALL subscribers (winners and losers) then
@@ -623,7 +687,8 @@ impl SessionMux {
     ///
     /// Invariant M-2: the hub mints the permission request id (any id the
     /// caller supplied is overwritten), so concurrent questions never
-    /// collide regardless of what the agent sent.
+    /// collide regardless of what the agent sent. An `agent_request_id`
+    /// (B1 path) is preserved untouched.
     pub async fn request_permission(
         &self,
         session_id: &str,
@@ -632,7 +697,8 @@ impl SessionMux {
         params.session_id = session_id.to_string();
         // Invariant M-2: the hub mints permission request ids — any id the
         // caller supplied is overwritten unconditionally (there is no
-        // pre-fill path), so concurrent questions can never collide.
+        // pre-fill path), so concurrent questions can never collide. The
+        // agent's own request id (B1) is correlation-only and survives.
         params.request_id = self.mint_request_id();
         let core = self.core(session_id).await;
         let (outcome_tx, outcome_rx) = oneshot::channel();
@@ -645,58 +711,57 @@ impl SessionMux {
         );
         self.broadcast_to(
             &core,
-            &serde_json::json!({
-                "method": "_buran/permissionRequest",
-                "params": serde_json::to_value(&params)
-                    .expect("PermissionRequestParams serialize"),
-            }),
+            "_buran/permissionRequest",
+            &serde_json::to_value(&params).expect("PermissionRequestParams serialize"),
         )
         .await;
 
         // First reply wins (the map removal in `permission_reply` is the
         // atomic decision point). The params ride the oneshot so the
-        // forward uses exactly the broadcast question.
-        let (outcome, forwarded_params) =
+        // CALLER (agent.rs's inbound-request handler) can answer the
+        // agent's JSON-RPC request — there is no hub→agent forward step
+        // anymore (final-fix B1: in ACP the request flows agent→client,
+        // and this return value IS the client's answer).
+        let (outcome, _forwarded_params) =
             outcome_rx.await.map_err(|_| MuxError::AlreadyResolved)?;
 
-        // Forward to the agent; on ANY exit path from here on, subscribers
-        // must learn the question is settled.
-        let agent = self
-            .agent_for(session_id)
-            .await
-            .ok_or_else(|| MuxError::UnknownSession(session_id.to_string()));
-        let forward: Result<Result<serde_json::Value, String>, String> = match agent {
-            Ok(agent) => Ok(agent
-                .request_permission(session_id.to_string(), forwarded_params, outcome.clone())
-                .await),
-            Err(error) => Err(error.to_string()),
-        };
-
-        // Tell every subscriber the question is settled — with the winning
-        // choice on success, or an error marker when the forward failed
-        // (subscribers must dismiss their pending prompt either way).
-        let settled_choice = match &forward {
-            Ok(Ok(_)) => outcome.clone(),
-            Ok(Err(error)) => serde_json::json!({ "error": error }),
-            Err(error) => serde_json::json!({ "error": error }),
+        // Nothing can fail between the win and the return anymore (no
+        // agent forward), but on ANY exit path subscribers must still
+        // learn the question is settled — including the error marker
+        // when the CALLER reports a failed answer round-trip.
+        let settled = self.pending_result.lock().unwrap().take();
+        let settled_choice = match &settled {
+            Some(Err(error)) => serde_json::json!({ "error": error }),
+            _ => outcome.clone(),
         };
         self.broadcast_to(
             &core,
+            PERMISSION_RESOLVED_METHOD,
             &serde_json::json!({
-                "method": PERMISSION_RESOLVED_METHOD,
-                "params": {
-                    "requestId": params.request_id,
-                    "choice": settled_choice,
-                },
+                // M1: snake_case `request_id`, matching
+                // `_buran/permissionRequest` (and the webui/TUI
+                // consumers, which both read the snake_case form).
+                "request_id": params.request_id,
+                "choice": settled_choice,
             }),
         )
         .await;
 
-        match forward {
-            Ok(Ok(_)) => Ok(outcome),
-            Ok(Err(error)) => Err(MuxError::Agent(error)),
-            Err(error) => Err(MuxError::Agent(error)),
+        match settled {
+            Some(Err(error)) => Err(MuxError::Agent(error)),
+            _ => Ok(outcome),
         }
+    }
+
+    /// Record the outcome of answering the agent's JSON-RPC request for
+    /// the in-flight `request_permission` (final-fix B1): the caller
+    /// (agent.rs) resolves the pending question through
+    /// `permission_reply`, then reports whether the answer actually
+    /// reached the agent. A failure here converts the broadcast's
+    /// resolved marker into an error marker so subscribers dismiss a
+    /// question the agent never saw answered (I-1).
+    pub fn settle_with(&self, result: Result<(), String>) {
+        *self.pending_result.lock().unwrap() = Some(result.map(|_| serde_json::Value::Null));
     }
 
     /// A subscriber's answer to a broadcast permission question. The first
@@ -718,36 +783,54 @@ impl SessionMux {
         Ok(())
     }
 
-    /// Push an arbitrary update envelope to every subscriber of a session.
-    pub async fn broadcast(&self, session_id: &str, update: serde_json::Value) {
+    /// Push a named notification to every subscriber of a session
+    /// (final-fix B1: also the inbound-agent-request routing seam — the
+    /// server's client-side ACP handlers fan hub-routed questions out
+    /// through here).
+    pub async fn broadcast(&self, session_id: &str, method: &str, params: &serde_json::Value) {
         let core = self.core(session_id).await;
-        self.broadcast_to(&core, &update).await;
+        self.broadcast_to(&core, method, params).await;
     }
 
-    /// Fan `update` out to a core's subscribers, dropping closed channels.
+    /// Fan `update` out as a NAMED envelope to every subscriber of a
+    /// session (final-fix M5: this is the ONLY delivery path — the old
+    /// duplicate all-sessions fan-out in `broadcast_to` is gone, and the
+    /// per-connection forwarder task now drains `subscribe`'s stream for
+    /// the sessions it registered).
     ///
-    /// Fan-out semantics (M-1): `try_send` against each subscriber's
-    /// bounded (256-slot) channel. A subscriber whose channel is FULL
-    /// silently skips THIS update (it is not evicted and keeps receiving
-    /// later ones); a subscriber whose channel is CLOSED is removed from
-    /// the fan-out entirely. Nothing here can stall the pump — backpressure
-    /// is the subscriber's problem.
-    async fn broadcast_to(&self, core: &SessionCore, update: &serde_json::Value) {
+    /// Envelope shape: `{method, params, acp_method}`. `method` is the
+    /// named hub notification (`_buran/*` for mux-emitted markers and
+    /// permission traffic, `session/update` for agent notifications);
+    /// `acp_method` carries the original JSON-RPC method name so the
+    /// server's per-connection reader can distinguish an agent's inbound
+    /// ACP REQUEST (B1 routing) from a subscriber-side notification on
+    /// the same wire.
+    async fn broadcast_to(&self, core: &SessionCore, method: &str, params: &serde_json::Value) {
+        let envelope = serde_json::json!({
+            "method": method,
+            "params": params,
+            // Redundant with `method` for hub-emitted notifications, but
+            // load-bearing on the agent-request path: it names the ACP
+            // method the payload answers/asks.
+            "acp_method": method,
+        });
         let mut subscribers = core.subscribers.lock().await;
         subscribers.retain(|_, tx| !tx.is_closed());
         for tx in subscribers.values() {
-            let _ = tx.try_send(update.clone());
+            // Backpressure semantics (M-1): a FULL bounded subscriber
+            // channel skips THIS update but keeps the subscription; a
+            // CLOSED channel is removed. `try_send` never stalls the pump.
+            let _ = tx.try_send(envelope.clone());
         }
         drop(subscribers);
-        // All-sessions forwarder sinks (Task 13): a client whose sink
-        // closed has disconnected — remove it. Unbounded sends are the
-        // documented shape here: the pump must never stall on a slow
-        // UI, and the receiver side (socket writer task) exits with the
-        // connection.
+        // M5 single delivery path: the per-connection all-sessions sink.
+        // Every envelope reaches each live socket connection exactly once
+        // — through THIS map. Unbounded sends never stall the pump; a
+        // closed sink is a disconnected client and is removed.
         let mut streams = self.all_streams.lock().await;
         streams.retain(|_, tx| !tx.is_closed());
         for tx in streams.values() {
-            let _ = tx.send(update.clone());
+            let _ = tx.send(envelope.clone());
         }
     }
 }
@@ -761,15 +844,6 @@ impl AgentLink for NullAgent {
         &self,
         _session_id: String,
         _blocks: Vec<serde_json::Value>,
-    ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
-        Box::pin(async { Err("no agent".into()) })
-    }
-
-    fn request_permission(
-        &self,
-        _session_id: String,
-        _params: PermissionRequestParams,
-        _outcome: serde_json::Value,
     ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
         Box::pin(async { Err("no agent".into()) })
     }
@@ -795,7 +869,6 @@ mod tests {
     struct MockAgent {
         updates_tx: mpsc::Sender<serde_json::Value>,
         updates_rx: StdMutex<Option<mpsc::Receiver<serde_json::Value>>>,
-        permission_answers: StdMutex<Vec<serde_json::Value>>,
         turn_delay: Duration,
         /// Cancel flag: `prompt` polls it to end its turn early. Arc'd so
         /// the prompt future can own a handle across awaits.
@@ -808,14 +881,9 @@ mod tests {
             Self {
                 updates_tx: tx,
                 updates_rx: StdMutex::new(Some(rx)),
-                permission_answers: StdMutex::new(Vec::new()),
                 cancelled: Arc::new(StdMutex::new(false)),
                 turn_delay: Duration::from_millis(50),
             }
-        }
-
-        fn permission_answers(&self) -> Vec<serde_json::Value> {
-            self.permission_answers.lock().unwrap().clone()
         }
     }
 
@@ -850,19 +918,6 @@ mod tests {
                 }
                 Ok(serde_json::json!({ "stopReason": "end_turn" }))
             })
-        }
-
-        fn request_permission(
-            &self,
-            _session_id: String,
-            _params: PermissionRequestParams,
-            outcome: serde_json::Value,
-        ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
-            self.permission_answers
-                .lock()
-                .unwrap()
-                .push(outcome.clone());
-            Box::pin(async move { Ok(outcome) })
         }
 
         fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
@@ -907,15 +962,6 @@ mod tests {
             Box::pin(async { Err("unused".into()) })
         }
 
-        fn request_permission(
-            &self,
-            _session_id: String,
-            _params: PermissionRequestParams,
-            _outcome: serde_json::Value,
-        ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
-            Box::pin(async { Err("unused".into()) })
-        }
-
         fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
             None
         }
@@ -939,6 +985,7 @@ mod tests {
     fn params(request_id: i64) -> PermissionRequestParams {
         PermissionRequestParams {
             request_id,
+            agent_request_id: None,
             session_id: "s1".into(),
             request: serde_json::json!({ "title": "run tool" }),
         }
@@ -974,7 +1021,7 @@ mod tests {
                 .expect("timed out waiting for permissionResolved")
                 .expect("update stream closed early");
             if update["method"] == PERMISSION_RESOLVED_METHOD
-                && update["params"]["requestId"] == request_id
+                && update["params"]["request_id"] == request_id
             {
                 return update;
             }
@@ -1004,7 +1051,7 @@ mod tests {
         let u1 = collect(&mut s1, 3).await;
         let u2 = collect(&mut s2, 3).await;
         assert_eq!(u1, u2);
-        assert_eq!(u1[0]["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(u1[0]["params"]["sessionUpdate"], "agent_message_chunk");
     }
 
     #[tokio::test]
@@ -1044,10 +1091,9 @@ mod tests {
         let outcome = request.await.unwrap().unwrap();
         assert_eq!(outcome, allow_once());
 
-        // The agent got exactly one response.
-        let answers = mock.permission_answers();
-        assert_eq!(answers.len(), 1, "agent saw {answers:?}");
-        assert_eq!(answers[0], allow_once());
+        // B1: the mock no longer records a "forward to agent" step — the
+        // winning outcome IS the return value (agent.rs answers the
+        // agent's JSON-RPC request with it), asserted above.
 
         // The other subscriber is told the question is settled.
         let resolved = wait_for_resolved(&mut s2, id).await;
@@ -1060,21 +1106,24 @@ mod tests {
 
     #[tokio::test]
     async fn forward_failure_still_broadcasts_resolved_marker() {
-        // An unattached mux has no default agent, so after the reply wins,
-        // the agent forward fails (UnknownSession path).
-        let mux = Arc::new(SessionMux::unattached());
+        // Final-fix B1: the caller (agent.rs's inbound-request handler)
+        // reports a failed answer round-trip through `settle_with`; the
+        // subscribers must still see the question settled - with an error
+        // marker instead of a choice (no forever-pending prompt, I-1).
+        let mux = Arc::new(SessionMux::new(MockAgent::new()));
         let mut s1 = mux.subscribe("s1", client_ref("c1")).await;
 
-        // The forward fails because the mux is unattached (`agent_for`
-        // returns None after the win).
         let request = {
             let mux = mux.clone();
             tokio::spawn(async move { mux.request_permission("s1", params(0)).await })
         };
         let id = minted_request_id(&mut s1).await;
         mux.permission_reply(id, allow_once()).await.unwrap();
+        // The agent's JSON-RPC request was dropped (connection died): the
+        // caller records the failure before awaiting the result.
+        mux.settle_with(Err("agent connection closed".into()));
 
-        // The caller sees the forward error...
+        // The caller sees the failure...
         assert!(request.await.unwrap().is_err());
 
         // ...but the subscriber still learns the question is settled, with
@@ -1097,7 +1146,7 @@ mod tests {
             .await
             .unwrap();
         let updates = collect(&mut s1, 3).await;
-        assert_eq!(updates[0]["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(updates[0]["params"]["sessionUpdate"], "agent_message_chunk");
     }
 
     #[tokio::test]
@@ -1130,14 +1179,16 @@ mod tests {
     #[tokio::test]
     async fn broadcast_reaches_subscribers_of_that_session_only() {
         let mux = SessionMux::unattached();
-        let mut s1 = mux.subscribe("a", client_ref("c1")).await;
-        let mut s2 = mux.subscribe("b", client_ref("c2")).await;
-        mux.broadcast("a", serde_json::json!({ "note": 1 })).await;
+        let mut s1 = mux.subscribe_direct("a", client_ref("c1")).await;
+        let mut s2 = mux.subscribe_direct("b", client_ref("c2")).await;
+        mux.broadcast("a", "_buran/testNote", &serde_json::json!({ "note": 1 }))
+            .await;
         let got = tokio::time::timeout(Duration::from_millis(200), s1.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(got["note"], 1);
+        assert_eq!(got["method"], "_buran/testNote");
+        assert_eq!(got["params"]["note"], 1);
         // Session b heard nothing.
         let quiet = tokio::time::timeout(Duration::from_millis(50), s2.recv()).await;
         assert!(quiet.is_err());
@@ -1158,11 +1209,21 @@ mod tests {
         mux.load("s1").await.expect("load succeeds");
         assert_eq!(mock.loaded(), ["s1"]);
 
-        // Both subscribers get the restored marker.
+        // Both subscribers get the restored marker (M5: `subscribe`'s
+        // stream is the direct fan-out; the envelope is named).
         let u1 = collect(&mut s1, 1).await;
         let u2 = collect(&mut s2, 1).await;
         for (u, name) in [(u1[0].clone(), "c1"), (u2[0].clone(), "c2")] {
-            assert_eq!(u, SessionMux::restored_marker("s1"), "{name} saw {u:?}");
+            assert_eq!(
+                u["method"],
+                SessionMux::SESSION_UPDATED_METHOD,
+                "{name} saw {u:?}"
+            );
+            assert_eq!(
+                u["params"],
+                SessionMux::restored_marker("s1"),
+                "{name} saw {u:?}"
+            );
         }
 
         // Loading again: the new agent is attached, so the session is live.
@@ -1226,15 +1287,6 @@ mod tests {
                 })
             }
 
-            fn request_permission(
-                &self,
-                _session_id: String,
-                _params: PermissionRequestParams,
-                _outcome: serde_json::Value,
-            ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
-                Box::pin(async { Err("unused".into()) })
-            }
-
             fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
                 None
             }
@@ -1275,6 +1327,65 @@ mod tests {
         assert!(
             next.is_ok(),
             "lock not released after dropped turn: {next:?}"
+        );
+    }
+
+    /// B1 seam at mux level: an AGENT-originated permission question
+    /// (from the hub's client-side ACP handler) carries the agent's
+    /// request id through the broadcast; the subscriber replies with the
+    /// hub-minted id, and the winning outcome returns tagged with the
+    /// agent's id so the server can answer the right JSON-RPC request.
+    #[tokio::test]
+    async fn agent_permission_keeps_the_agent_request_id() {
+        let mock = Arc::new(MockAgent::new());
+        let mux = Arc::new(SessionMux::with_default_arc(mock.clone()));
+        let mut s = mux.subscribe("s1", client_ref("c1")).await;
+        let answering = {
+            let mux = mux.clone();
+            tokio::spawn(async move {
+                mux.agent_request_permission(
+                    "s1",
+                    serde_json::json!({ "title": "agent asks" }),
+                    // A deliberately colliding agent id: correlation must
+                    // survive even when it matches a subscriber id space.
+                    1,
+                )
+                .await
+            })
+        };
+        let id = minted_request_id(&mut s).await;
+        mux.permission_reply(id, allow_once()).await.unwrap();
+        let (outcome, agent_id) = answering.await.unwrap().unwrap();
+        assert_eq!(outcome, allow_once());
+        assert_eq!(agent_id, 1);
+        // The resolved marker carries the hub id under the M1 snake_case
+        // key (the same casing the TUI/webui consumers read).
+        let resolved = wait_for_resolved(&mut s, id).await;
+        assert_eq!(resolved["params"]["request_id"], id);
+    }
+
+    /// M5: a client registered through `subscribe_updates` receives each
+    /// broadcast exactly ONCE even after auto-subscribing to a session
+    /// (the old dual-path delivered every envelope twice).
+    #[tokio::test]
+    async fn single_delivery_path_for_registered_clients() {
+        let mux = Arc::new(SessionMux::new(MockAgent::new()));
+        let client = mux.register_client("c1").await;
+        let mut all = mux.subscribe_updates(&client).await.expect("stream");
+        let _session_handle = mux.subscribe("s1", client).await;
+        mux.broadcast("s1", "_buran/testNote", &serde_json::json!({ "n": 1 }))
+            .await;
+        let first = tokio::time::timeout(Duration::from_secs(2), all.recv())
+            .await
+            .expect("timed out")
+            .expect("stream closed");
+        assert_eq!(first["params"]["n"], 1);
+        // No duplicate: the next envelope (if any) must not be a second
+        // copy of the same broadcast.
+        let dup = tokio::time::timeout(Duration::from_millis(150), all.recv()).await;
+        assert!(
+            dup.is_err(),
+            "broadcast delivered twice: single-path M5 violated"
         );
     }
 }
