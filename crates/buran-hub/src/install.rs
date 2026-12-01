@@ -65,6 +65,11 @@ pub fn current_binary() -> anyhow::Result<PathBuf> {
 }
 
 /// Resolve the config root: `$XDG_CONFIG_HOME`, else `$HOME/.config`.
+///
+/// Must stay in agreement with the locator gate
+/// (`buran_hub_client::locator::try_systemd_start`) which checks the same
+/// path in the same order — otherwise an installed unit would never be
+/// found for a `systemctl --user start`.
 fn config_root(env: &InstallEnv) -> anyhow::Result<PathBuf> {
     if let Some(p) = &env.config_home {
         return Ok(p.clone());
