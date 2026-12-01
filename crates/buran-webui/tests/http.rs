@@ -102,10 +102,15 @@ async fn serves_embedded_index() {
 #[tokio::test]
 async fn fs_endpoints_refuse_outside_cwd() {
     let (st, _proj) = test_state_with_session_cwd("unused", "pub fn f() {}").await;
-    for path in ["/etc/passwd", "proj/../escape", "../escape"] {
+    for path in ["/etc/passwd", "../escape"] {
         let res = get_fs(&st, "s1", path).await;
         assert_eq!(res.status(), StatusCode::FORBIDDEN, "path {path}");
     }
+    // `proj/../escape` relative to cwd `proj` lexically stays *inside*
+    // cwd (proj/proj/../escape → proj/escape): not an escape, so a
+    // non-existent file is 404, not 403.
+    let res = get_fs(&st, "s1", "proj/../escape").await;
+    assert_eq!(res.status(), StatusCode::NOT_FOUND, "path proj/../escape");
     let ok = get_fs(&st, "s1", "src/lib.rs").await;
     assert_eq!(ok.status(), StatusCode::OK);
     let body = axum::body::to_bytes(ok.into_body(), 1 << 20).await.unwrap();
@@ -207,4 +212,83 @@ async fn ws_envelope_roundtrip() {
     assert_eq!(v["type"], "session_update");
     assert_eq!(v["session_id"], "s1");
     assert_eq!(v["sessionUpdate"], "agent_message_chunk");
+}
+
+// --- Subscription gating (the pure WS delivery filter) ---
+
+fn set(ids: &[&str]) -> std::collections::HashSet<String> {
+    ids.iter().map(|s| s.to_string()).collect()
+}
+
+fn update_for(sid: &str) -> OutEnvelope {
+    OutEnvelope::SessionUpdate {
+        session_id: sid.to_string(),
+        payload: serde_json::json!({}),
+    }
+}
+
+#[test]
+fn filter_subscribed_browser_receives_session_update() {
+    use buran_webui::http::delivers_to;
+    assert!(delivers_to(&update_for("s1"), &set(&["s1", "s2"])));
+}
+
+#[test]
+fn filter_unsubscribed_browser_does_not_receive_session_update() {
+    use buran_webui::http::delivers_to;
+    assert!(!delivers_to(&update_for("s9"), &set(&["s1", "s2"])));
+    // Empty subscription set (browser attached to nothing) receives none.
+    assert!(!delivers_to(&update_for("s1"), &set(&[])));
+}
+
+#[test]
+fn filter_detach_stops_delivery() {
+    use buran_webui::http::delivers_to;
+    let before = set(&["s1"]);
+    assert!(delivers_to(&update_for("s1"), &before));
+    // After detach the subscription set no longer holds s1.
+    let after = set(&[]);
+    assert!(!delivers_to(&update_for("s1"), &after));
+}
+
+#[test]
+fn filter_global_sessions_envelope_reaches_everyone() {
+    use buran_webui::http::delivers_to;
+    let global = OutEnvelope::Sessions { sessions: vec![] };
+    assert!(delivers_to(&global, &set(&[])));
+    assert!(delivers_to(&global, &set(&["s1"])));
+}
+
+// --- Sessions learned from hub responses (registry) ---
+
+#[tokio::test]
+async fn registry_learned_session_becomes_fs_able_and_listable() {
+    let st = test_state().await;
+    // Simulate RealHubLink pushing a session/new response into the shared
+    // registry (as the production binary does).
+    st.hub_registry.lock().await.push(buran_webui::SessionInfo {
+        session_id: "ws-created".into(),
+        cwd: "/tmp/proj".into(),
+    });
+    // The pump drains within ~50 ms; poll to avoid timing flake.
+    for _ in 0..50 {
+        if !st.sessions.lock().await.is_empty() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let app = buran_webui::router(st.clone());
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/sessions")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let body = axum::body::to_bytes(res.into_body(), 1 << 20)
+        .await
+        .unwrap();
+    assert!(std::str::from_utf8(&body).unwrap().contains("ws-created"));
 }

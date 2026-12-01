@@ -8,7 +8,7 @@ use std::sync::Arc;
 use axum::Router;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Query, State};
-use axum::http::{Request, StatusCode};
+use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::get;
 use rust_embed::RustEmbed;
@@ -86,6 +86,12 @@ pub struct SessionInfo {
 /// `HubConnection` pump into it; tests inject fakes. Splitting send
 /// (browser → hub requests) from the update broadcast (hub → browsers)
 /// keeps the WS handler simple and single-direction per socket half.
+///
+/// Envelope dialect note for the SPA author (Task 11): the browser ↔ webui
+/// envelope field casing is **snake_case** (`session_id`, `request_id`);
+/// the hub JSON-RPC protocol itself is **camelCase** (`sessionId`,
+/// `requestId` on the wire). The translation happens entirely inside the
+/// webui — the SPA only ever sees snake_case.
 pub trait HubLink: Send + Sync + 'static {
     /// Forward a browser envelope to the hub (as [`buran_hub_client::HubRequest`]-shaped traffic).
     fn forward(
@@ -93,6 +99,10 @@ pub trait HubLink: Send + Sync + 'static {
         envelope: InEnvelope,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>>;
 }
+
+/// Inbox of sessions learned from hub responses, drained by AppState into
+/// the shared session map (`HashMap<SessionId, SessionInfo>` shape).
+pub type Registry = Arc<Mutex<Vec<SessionInfo>>>;
 
 /// App state shared by all handlers.
 #[derive(Clone)]
@@ -106,19 +116,53 @@ pub struct AppState {
     /// per WS connection.
     pub subscriptions: Arc<Mutex<HashMap<u64, HashSet<String>>>>,
     pub hub: Arc<dyn HubLink>,
+    /// Handle the production [`HubLink`] clones so hub-learned sessions
+    /// (`session/new` responses) land in the shared session map.
+    pub hub_registry: Arc<Mutex<Vec<SessionInfo>>>,
     next_browser_id: Arc<Mutex<u64>>,
 }
 
 impl AppState {
     pub fn new(hub: Arc<dyn HubLink>) -> Self {
+        AppState::new_with_registry(hub, Arc::new(Mutex::new(Vec::new())))
+    }
+
+    /// Build state with an externally created registry — the production
+    /// binary creates it first so `RealHubLink` and the state share it.
+    pub fn new_with_registry(hub: Arc<dyn HubLink>, registry: Registry) -> Self {
         let (events, _) = broadcast::channel(256);
-        AppState {
+        let state = AppState {
             events,
             sessions: Arc::new(Mutex::new(HashMap::new())),
             subscriptions: Arc::new(Mutex::new(HashMap::new())),
+            hub_registry: registry,
             hub,
             next_browser_id: Arc::new(Mutex::new(0)),
-        }
+        };
+        state.drain_registry();
+        state
+    }
+
+    /// Pump hub-learned sessions from the registry into the session map.
+    /// Called after each WS forward; cheap (a lock + empty check).
+    fn drain_registry(&self) {
+        let registry = self.hub_registry.clone();
+        let sessions = self.sessions.clone();
+        tokio::spawn(async move {
+            loop {
+                let pending: Vec<SessionInfo> = {
+                    let mut reg = registry.lock().await;
+                    std::mem::take(&mut *reg)
+                };
+                if !pending.is_empty() {
+                    let mut map = sessions.lock().await;
+                    for info in pending {
+                        map.insert(info.session_id.clone(), info);
+                    }
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+        });
     }
 
     /// Register a session (cwd learned from hub session/load or new).
@@ -147,16 +191,21 @@ pub fn router(state: AppState) -> Router {
         .with_state(state)
 }
 
-async fn index() -> Html<&'static str> {
+/// The embedded `index.html`, decoded exactly once (no per-request leak).
+static INDEX: std::sync::LazyLock<&'static str> = std::sync::LazyLock::new(|| {
     let asset = Assets::get("index.html").expect("index.html is embedded");
-    // The embed is compile-time; transmute the borrowed bytes to 'static'
-    // lifetime (they live in the binary).
+    // The embed bytes live in the binary for `'static`; decoding once and
+    // leaking one Box is the cheapest way to hand Html a &'static str.
     let s: &'static str = Box::leak(
         String::from_utf8_lossy(&asset.data)
             .into_owned()
             .into_boxed_str(),
     );
-    Html(s)
+    s
+});
+
+async fn index() -> Html<&'static str> {
+    Html(*INDEX)
 }
 
 async fn asset(axum::extract::Path(path): axum::extract::Path<String>) -> Response {
@@ -305,16 +354,15 @@ async fn ws_session(st: AppState, mut socket: WebSocket) {
                 let Ok(env) = outbound else { break };
                 // Session-scoped envelopes go only to browsers attached to
                 // that session; `Sessions` broadcasts go to everyone.
-                if let Some(sid) = envelope_session(&env) {
-                    let attached = st
-                        .subscriptions
-                        .lock()
-                        .await
-                        .get(&browser_id)
-                        .is_some_and(|s| s.contains(sid));
-                    if !attached {
-                        continue;
-                    }
+                let attached = st
+                    .subscriptions
+                    .lock()
+                    .await
+                    .get(&browser_id)
+                    .cloned()
+                    .unwrap_or_default();
+                if !delivers_to(&env, &attached) {
+                    continue;
                 }
                 let Ok(text) = serde_json::to_string(&env) else { break };
                 if socket.send(Message::Text(text.into())).await.is_err() {
@@ -335,5 +383,12 @@ fn envelope_session(env: &OutEnvelope) -> Option<&str> {
     }
 }
 
-#[allow(dead_code)]
-fn unused_request_marker(_: &Request<()>) {}
+/// Should `env` be delivered to a browser subscribed to `attached`?
+/// Session-scoped envelopes require the session in the subscription set;
+/// global envelopes (`Sessions`) go to every browser regardless.
+pub fn delivers_to(env: &OutEnvelope, attached: &HashSet<String>) -> bool {
+    match envelope_session(env) {
+        Some(session_id) => attached.contains(session_id),
+        None => true,
+    }
+}

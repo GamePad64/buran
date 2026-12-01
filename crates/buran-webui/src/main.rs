@@ -28,8 +28,15 @@ struct Cli {
     web_token: Option<String>,
 }
 
-/// Production hub link: sends envelopes to the located hub connection.
-struct RealHubLink(Mutex<buran_hub_client::transport::SocketConnection>);
+/// Production hub link: sends envelopes to the located hub connection and
+/// feeds hub-learned sessions (`session/new` responses) into the webui's
+/// session registry via the shared `hub_registry` handle.
+struct RealHubLink {
+    conn: Mutex<buran_hub_client::transport::SocketConnection>,
+    /// Sessions learned from hub responses are pushed here; AppState's
+    /// registry pump moves them into the shared session map.
+    registry: std::sync::Arc<Mutex<Vec<SessionInfo>>>,
+}
 
 impl HubLink for RealHubLink {
     fn forward(
@@ -65,17 +72,23 @@ impl HubLink for RealHubLink {
                 return Box::pin(std::future::ready(Ok(())));
             }
         };
-        let conn = &self.0;
+        let conn = &self.conn;
+        let registry = self.registry.clone();
         Box::pin(async move {
             let mut conn = conn.lock().await;
             let result = conn.send(req).await?;
             // A session/new response carries the fresh session id + cwd;
-            // surface it (logging-grade) rather than dropping it silently.
+            // push it into the shared registry so the session is fs-able
+            // and listable without a restart (the AppState pump drains it).
             if let (Some(sid), Some(cwd)) = (
                 result.get("sessionId").and_then(|s| s.as_str()),
                 result.get("cwd").and_then(|c| c.as_str()),
             ) {
                 tracing::info!(session = sid, cwd, "hub created session");
+                registry.lock().await.push(SessionInfo {
+                    session_id: sid.to_string(),
+                    cwd: cwd.to_string(),
+                });
             }
             Ok(())
         })
@@ -86,8 +99,12 @@ impl HubLink for RealHubLink {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     let (conn, _provenance) = locator::locate(cli.hub.as_deref()).await?;
-    let hub: Arc<dyn HubLink> = Arc::new(RealHubLink(Mutex::new(conn)));
-    let state = AppState::new(hub);
+    let state_registry: buran_webui::http::Registry = Arc::new(Mutex::new(Vec::new()));
+    let hub: Arc<dyn HubLink> = Arc::new(RealHubLink {
+        conn: Mutex::new(conn),
+        registry: state_registry.clone(),
+    });
+    let state = AppState::new_with_registry(hub, state_registry);
 
     // Sync the session list once at startup so `/api/sessions` and the fs
     // restriction have cwd data before the first WS attach.

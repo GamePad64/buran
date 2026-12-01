@@ -5,4 +5,4 @@
 pub mod fs_server;
 pub mod http;
 
-pub use http::{AppState, InEnvelope, OutEnvelope, SessionInfo, router};
+pub use http::{AppState, InEnvelope, OutEnvelope, Registry, SessionInfo, router};
