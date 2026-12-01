@@ -37,6 +37,38 @@ pub struct PickerCatalog {
     pub hidden: usize,
 }
 
+/// The hub-backed catalog (Task 12): `_buran/hubListSessions` rows mapped
+/// into picker rows. Same split rule as `catalog`: loadable = this
+/// directory (`session/load` is cwd-pinned agent-side), everything else a
+/// hidden count. Hub rows carry no title/timestamp (the registry stores
+/// id/cwd/state only), so the title falls back to the id and the age cell
+/// stays blank — recognition by id is what the hub offers today; when the
+/// registry grows titles this mapping picks them up.
+pub fn hub_catalog(
+    rows: &[crate::acp_client::HubSessionRow],
+    here: &Path,
+) -> (Vec<SessionRow>, usize) {
+    let mut loadable = Vec::new();
+    let mut hidden = 0usize;
+    let mut sorted = rows.to_vec();
+    // Ids sort chronologically (uuidv7 hub-minted); newest first.
+    sorted.sort_by(|a, b| b.id.cmp(&a.id));
+    for row in sorted {
+        let cwd = PathBuf::from(&row.cwd);
+        if cwd == here {
+            loadable.push(SessionRow {
+                id: row.id.clone(),
+                title: None,
+                started_at: String::new(),
+                cwd,
+            });
+        } else {
+            hidden += 1;
+        }
+    }
+    (loadable, hidden)
+}
+
 /// First user message, one line, ellipsis-capped. Same rule as
 /// `buran::store::session_title`.
 pub fn session_title(raw: &str, max: usize) -> String {

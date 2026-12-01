@@ -503,8 +503,9 @@ dependencies = [
 name = "buran-tui"
 version = "1.11.0"
 dependencies = [
- "agent-client-protocol",
  "anyhow",
+ "buran-hub",
+ "buran-hub-client",
  "clap",
  "crossterm",
  "ratatui",

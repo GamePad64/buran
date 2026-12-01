@@ -5,6 +5,14 @@
 //! surfaces notifications (`session/update`-shaped) tagged with their
 //! session id. Tests use in-memory duplex streams; real sockets arrive with
 //! the hub server (Task 3/4).
+//!
+//! Update delivery ruling (Task 12): a notification that arrives while a
+//! request is in flight must NOT be dropped — a TUI awaiting a prompt
+//! response would silently lose transcript chunks. `send` therefore stashes
+//! such updates into a pending queue that `next_update` drains first, and
+//! `updates()` hands out a broadcast receiver so a dedicated pump task can
+//! consume updates concurrently with request sends (single reader per
+//! receiver; lagging receivers skip, they never stall the pump).
 
 use std::path::Path;
 
@@ -43,6 +51,13 @@ pub struct HubConnection<W: AsyncWriteExt + Unpin + Send> {
     writer: WriteHalf<W>,
     next_id: i64,
     events: mpsc::Receiver<Event>,
+    /// Updates that arrived while a request was in flight (`send` skipped
+    /// them); drained by `next_update` before blocking on the channel.
+    pending_updates: std::collections::VecDeque<HubUpdate>,
+    /// Broadcast fan-out of every update (see the module ruling); None
+    /// until the first `updates()` call, so connections that never ask pay
+    /// nothing.
+    update_tx: Option<tokio::sync::broadcast::Sender<HubUpdate>>,
 }
 
 /// Connection over a real unix socket (production).
@@ -70,17 +85,51 @@ impl<W: AsyncWriteExt + Unpin + Send> HubConnection<W> {
                     // A response for an earlier, already-abandoned request;
                     // v1 has only one in-flight request, so this is not reachable.
                 }
-                Some(Event::Update(_)) => continue,
+                Some(Event::Update(u)) => {
+                    // Never dropped: stashed for `next_update` AND fanned
+                    // out to broadcast subscribers (a UI pump running
+                    // alongside request sends).
+                    if let Some(tx) = &self.update_tx {
+                        let _ = tx.send(u.clone());
+                    }
+                    self.pending_updates.push_back(u);
+                    continue;
+                }
                 None => anyhow::bail!("hub connection closed"),
             }
         }
     }
 
-    /// Read the next notification update, or `None` when the hub disconnects.
+    /// A broadcast receiver for session updates, so a dedicated pump task
+    /// can consume updates while the connection handle stays free for
+    /// request sends. Lagging receivers skip missed updates (broadcast
+    /// semantics) — a transcript UI must drain promptly. Only one pump per
+    /// connection: `next_update` remains the sequential alternative.
+    pub fn updates(&mut self) -> tokio::sync::broadcast::Receiver<HubUpdate> {
+        match &self.update_tx {
+            Some(tx) => tx.subscribe(),
+            None => {
+                let (tx, rx) = tokio::sync::broadcast::channel(256);
+                self.update_tx = Some(tx);
+                rx
+            }
+        }
+    }
+
+    /// Read the next notification update, or `None` when the hub
+    /// disconnects. Pending updates stashed during a `send` drain first.
     pub async fn next_update(&mut self) -> Option<HubUpdate> {
+        if let Some(u) = self.pending_updates.pop_front() {
+            return Some(u);
+        }
         loop {
             match self.events.recv().await {
-                Some(Event::Update(u)) => return Some(u),
+                Some(Event::Update(u)) => {
+                    if let Some(tx) = &self.update_tx {
+                        let _ = tx.send(u.clone());
+                    }
+                    return Some(u);
+                }
                 Some(Event::Response(_)) => continue,
                 None => return None,
             }
@@ -119,6 +168,8 @@ impl SocketConnection {
             writer,
             next_id: 1,
             events,
+            pending_updates: std::collections::VecDeque::new(),
+            update_tx: None,
         })
     }
 }
@@ -136,6 +187,8 @@ impl HubConnection<tokio::io::DuplexStream> {
             writer: cw,
             next_id: 1,
             events: spawn_pump(_cr),
+            pending_updates: std::collections::VecDeque::new(),
+            update_tx: None,
         };
         (
             (conn, PumpHandle::default()),

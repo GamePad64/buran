@@ -15,7 +15,7 @@ thiserror.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-agent-client-protocol = { version = "5", features = ["stdio", "process"] }
+buran-hub-client = { path = "../buran-hub-client" }
 # TestBackend (render tests) ships unconditionally in 0.30 via ratatui-core.
 ratatui = "0.30"
 crossterm = "0.29"
@@ -23,3 +23,4 @@ crossterm = "0.29"
 [dev-dependencies]
 tempfile = "3"
 serde_json.workspace = true
+buran-hub = { path = "../buran-hub" }

@@ -1,4 +1,5 @@
-//! `buran-tui`: a terminal client driving `buran serve` over ACP stdio.
+//! `buran-tui`: a terminal client driving buran through the shared hub
+//! (unix-socket connector, see `buran_hub_client`).
 //!
 //! The binary owns the terminal (raw mode + alternate screen) and runs a
 //! single-threaded event loop. Keyboard events arrive over a tokio
@@ -8,10 +9,6 @@
 //! detached prompt whose stop reason the loop races too. All protocol
 //! work lives in `acp_client`; all drawing in `ui`.
 
-mod acp_client;
-mod sessions;
-mod ui;
-
 use anyhow::Context;
 use clap::Parser;
 use ratatui::Terminal;
@@ -19,22 +16,26 @@ use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{Event, KeyEvent, read};
 use ratatui::crossterm::{execute, terminal};
 
-use acp_client::{AcpClient, ClientEvent, TurnHandle};
+// The modules live in the lib target (integration tests exercise them
+// headless); the binary is a thin driver over the same code.
+use buran_tui::acp_client::{AcpClient, ClientEvent, TurnHandle};
+use buran_tui::{sessions, ui};
+
 use ui::App;
 
 #[derive(Parser)]
 #[command(
     name = "buran-tui",
-    about = "TUI client for buran over ACP",
+    about = "TUI client for buran over the hub",
     version = env!("CARGO_PKG_VERSION")
 )]
 struct Cli {
-    /// Agent command to spawn (defaults to `buran serve` from PATH).
-    #[arg(long, default_value = "buran serve")]
-    agent: String,
+    /// Hub socket path override; omitted resolves via the locator
+    /// (BURAN_HUB_SOCKET > state record > systemd > private spawn).
+    #[arg(long)]
+    hub: Option<std::path::PathBuf>,
     /// Resume a stored session: an id, or "latest"; bare `--resume`
-    /// means "latest". (Attach is completed by the client via
-    /// session/loadSession.)
+    /// means "latest". (Attach goes through the hub's session/load.)
     #[arg(
         long,
         default_missing_value = "latest",
@@ -43,7 +44,9 @@ struct Cli {
     )]
     resume: Option<String>,
     /// Fork a stored session (copy-on-start) and resume the fork.
-    /// Conflicts with `--resume`.
+    /// Conflicts with `--resume`. NOT supported over the hub v1 dialect
+    /// (no fork parameter on session/load): silently degrades to a
+    /// resume of the named session, with a note in the transcript.
     #[arg(long, conflicts_with = "resume")]
     fork: Option<String>,
 }
@@ -52,8 +55,8 @@ struct Cli {
 async fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    // stderr is the log sink (the ACP stdio channel is untouched); the
-    // TUI owns the whole terminal, so logs only surface after restore.
+    // stderr is the log sink (stdout is unused by the TUI); the TUI owns
+    // the whole terminal, so logs only surface after restore.
     let _ = tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -63,7 +66,7 @@ async fn main() -> anyhow::Result<()> {
         .try_init();
 
     let mut terminal = setup_terminal().context("failed to enter TUI mode")?;
-    let result = run_app(&mut terminal, &cli.agent, cli.resume, cli.fork).await;
+    let result = run_app(&mut terminal, cli.hub.as_deref(), cli.resume, cli.fork).await;
     restore_terminal(&mut terminal)?;
 
     result
@@ -85,12 +88,15 @@ enum Step {
 
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    agent_command: &str,
+    hub: Option<&std::path::Path>,
     resume: Option<String>,
     fork: Option<String>,
 ) -> anyhow::Result<()> {
-    let client = AcpClient::spawn(agent_command, resume, fork).await?;
+    let (client, fork_note) = AcpClient::spawn(hub, resume, fork).await?;
     let mut app = App::default();
+    if let Some(note) = fork_note {
+        app.append_assistant(&format!("\n[fork unavailable: {note}]"));
+    }
     let (key_tx, mut key_rx) = tokio::sync::mpsc::channel::<Event>(32);
     spawn_key_reader(key_tx);
 
@@ -132,15 +138,17 @@ async fn run_app(
                     app.question = Some(question);
                     Step::Continue
                 }
-                // Command registry (ADR 0006): the slash menu's source.
-                Some(ClientEvent::Commands(commands)) => {
-                    app.commands = commands
-                        .into_iter()
-                        .map(|c| ui::CommandRow {
-                            name: c.name,
-                            description: c.description,
-                        })
-                        .collect();
+                // Command registry: the hub dialect does not forward the
+                // agent's available_commands_update as a typed event; the
+                // slash menu stays empty until a hub extension carries it.
+                Some(ClientEvent::PermissionResolved { request_id }) => {
+                    // The question settled hub-wide (another subscriber
+                    // answered, or the forward failed): close the modal.
+                    if let Some(q) = app.question.take()
+                        && q.request_id() == request_id
+                    {
+                        app.push_permission(&q, "resolved elsewhere");
+                    }
                     Step::Continue
                 }
                 // Tool-call transparency (ADR 0012 sibling): under
@@ -181,11 +189,15 @@ async fn run_app(
                 turn = Some(client.prompt_detached(line));
             }
             Step::OpenPicker => {
+                let catalog = client.list_sessions().await.unwrap_or_default();
                 let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-                let catalog = sessions::catalog(&sessions::store_root(), &cwd);
+                // Same picker UI, hub catalog: loadable rows are this
+                // directory's sessions (loadSession is cwd-pinned
+                // agent-side), other-directory sessions are a count.
+                let (rows, hidden) = sessions::hub_catalog(&catalog, &cwd);
                 app.picker = Some(ui::Picker {
-                    rows: catalog.rows,
-                    hidden: catalog.hidden,
+                    rows,
+                    hidden,
                     selected: 0,
                 });
             }
