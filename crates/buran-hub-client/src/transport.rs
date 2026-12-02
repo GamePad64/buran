@@ -1,4 +1,5 @@
-//! Unix-socket transport for hub clients (TUI, WebUI bridge).
+//! Unix-socket transport for hub clients (TUI, WebUI bridge), plus a generic
+//! `connect_over` for any already-split byte stream (the connectome bridge).
 //!
 //! `HubConnection` pairs a framed JSON writer with a reader pump: `send`
 //! writes a request and waits for the matching response id; `next_update`
@@ -15,8 +16,10 @@
 //! receiver; lagging receivers skip, they never stall the pump).
 
 use std::path::Path;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt, ReadHalf, WriteHalf};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf, ReadHalf, WriteHalf};
 use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
@@ -148,32 +151,58 @@ impl<W: AsyncWriteExt + Unpin + Send> HubConnection<W> {
 
 impl SocketConnection {
     /// Connect over a unix socket, performing the `b'J'` dialect handshake.
+    ///
+    /// Routes through [`HubConnection::connect_over`] so the dialect exchange
+    /// cannot drift from the connectome path. Splitting before the handshake
+    /// is byte-identical to handshaking on the unsplit stream: the client
+    /// writes `b'J'` first, and nothing is in flight to miss.
     pub async fn connect_unix(path: &Path) -> Result<SocketConnection, ConnectError> {
-        let mut stream =
-            UnixStream::connect(path)
-                .await
-                .map_err(|source| ConnectError::Connect {
-                    path: path.display().to_string(),
-                    source,
-                })?;
-        stream
+        let stream = UnixStream::connect(path)
+            .await
+            .map_err(|source| ConnectError::Connect {
+                path: path.display().to_string(),
+                source,
+            })?;
+        let (reader, writer) = tokio::io::split(stream);
+        Self::connect_over(reader, writer).await
+    }
+}
+
+impl<W: AsyncWriteExt + Unpin + Send> HubConnection<W> {
+    /// Generic constructor for any transport whose halves are already split:
+    /// `tokio::io::split` of the connectome bridge, a unix socket, or a test
+    /// duplex. Performs the `b'J'` dialect handshake and starts the reader pump.
+    ///
+    /// The type parameter stays the *unsplit* stream (`UnixStream` for
+    /// [`SocketConnection`], which stores `WriteHalf<W>`). Callers that hold
+    /// one joined `AsyncRead + AsyncWrite` split it first; [`SocketConnection::connect_unix`]
+    /// does the same. The reader is `Send + 'static` because the pump is a
+    /// spawned task — the returned future is `Send` when `W` is.
+    pub async fn connect_over<R>(
+        mut reader: ReadHalf<R>,
+        mut writer: WriteHalf<W>,
+    ) -> Result<Self, ConnectError>
+    where
+        R: AsyncRead + Unpin + Send + 'static,
+    {
+        writer
             .write_all(&[framing::DIALECT_BYTE])
             .await
             .map_err(|_| ConnectError::Handshake)?;
         let mut answer = [0u8; 1];
-        stream
+        // Moved into the pump only after the byte matches, so a failed
+        // handshake leaves no reader task.
+        reader
             .read_exact(&mut answer)
             .await
             .map_err(|_| ConnectError::Handshake)?;
         if answer[0] != framing::DIALECT_BYTE {
             return Err(ConnectError::Handshake);
         }
-        let (reader, writer) = tokio::io::split(stream);
-        let events = spawn_pump(reader);
-        Ok(SocketConnection {
+        Ok(HubConnection {
             writer,
             next_id: 1,
-            events,
+            events: spawn_pump(reader),
             pending_updates: std::collections::VecDeque::new(),
             update_tx: None,
         })
@@ -263,10 +292,87 @@ impl MockHub {
 /// proxies that forward foreign JSON-RPC (the `attach` stdio bridge):
 /// unlike [`HubConnection`] it does not own a request id counter and does
 /// not route — it reads any frame and writes any frame. The dialect
-/// handshake is performed at construction.
-pub struct RawSocket {
-    reader: ReadHalf<UnixStream>,
-    writer: WriteHalf<UnixStream>,
+/// handshake is performed at construction (`connect_unix`) or by the caller
+/// (`from_io`, the hub accept path).
+///
+/// Default type parameters are the unix halves, so `RawSocket` with no
+/// arguments stays the type `attach` already names. A separate alias would
+/// be a second name for the same type; the hub accept path (connectome)
+/// spells `RawSocket::from_io(reader, writer)` and gets a different `R`/`W`
+/// without touching the unix call sites.
+pub struct RawSocket<R = ReadHalf<UnixStream>, W = WriteHalf<UnixStream>> {
+    reader: R,
+    writer: W,
+}
+
+impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> RawSocket<R, W> {
+    /// Assemble a raw socket from already-split halves. The dialect handshake
+    /// must already be done — unlike [`RawSocket::connect_unix`] this is the
+    /// raw assembler the hub accept path uses over a connectome stream.
+    ///
+    /// Argument order is `(reader, writer)`, matching `tokio::io::split`.
+    /// `SessionHandle::open_stream()` yields `(writer, reader)`, so pass that
+    /// pair swapped — or split the connectome `BridgeStream` and forward the
+    /// halves in split order.
+    pub fn from_io(reader: R, writer: W) -> RawSocket<R, W> {
+        RawSocket { reader, writer }
+    }
+
+    /// Split into independently owned halves: the reader goes to one task
+    /// (hub→client pump), the writer to another (client→hub pump). The
+    /// dialect handshake must already be done. On the default unix type this
+    /// is the same `(ReadHalf<UnixStream>, WriteHalf<UnixStream>)` `attach`
+    /// already destructures.
+    pub fn into_parts(self) -> (R, W) {
+        (self.reader, self.writer)
+    }
+}
+
+impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AsyncWrite for RawSocket<R, W> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        Pin::new(&mut self.writer).poll_write(cx, buf)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.writer).poll_flush(cx)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.writer).poll_shutdown(cx)
+    }
+}
+
+impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> AsyncRead for RawSocket<R, W> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        Pin::new(&mut self.reader).poll_read(cx, buf)
+    }
+}
+
+impl<R, W> Unpin for RawSocket<R, W>
+where
+    R: Unpin,
+    W: Unpin,
+{
+}
+
+impl<W: AsyncWrite + Unpin, R: AsyncRead + Unpin> RawSocket<R, W> {
+    /// Read one raw frame payload; `Err` on EOF or a corrupt frame.
+    pub async fn read_frame(&mut self) -> anyhow::Result<Vec<u8>> {
+        Ok(framing::read_frame(&mut self.reader).await?)
+    }
+
+    /// Write one raw frame payload.
+    pub async fn write_frame(&mut self, payload: &[u8]) -> anyhow::Result<()> {
+        Ok(framing::write_frame(&mut self.writer, payload).await?)
+    }
 }
 
 impl RawSocket {
@@ -292,30 +398,13 @@ impl RawSocket {
             return Err(ConnectError::Handshake);
         }
         let (reader, writer) = tokio::io::split(stream);
-        Ok(RawSocket { reader, writer })
-    }
-
-    /// Read one raw frame payload; `Err` on EOF or a corrupt frame.
-    pub async fn read_frame(&mut self) -> anyhow::Result<Vec<u8>> {
-        Ok(framing::read_frame(&mut self.reader).await?)
-    }
-
-    /// Write one raw frame payload.
-    pub async fn write_frame(&mut self, payload: &[u8]) -> anyhow::Result<()> {
-        Ok(framing::write_frame(&mut self.writer, payload).await?)
-    }
-
-    /// Split into independently owned halves: the reader goes to one task
-    /// (hub→client pump), the writer to another (client→hub pump). The
-    /// dialect handshake must already be done.
-    pub fn into_parts(self) -> (ReadHalf<UnixStream>, WriteHalf<UnixStream>) {
-        (self.reader, self.writer)
+        Ok(Self::from_io(reader, writer))
     }
 
     /// Reassemble a raw socket from halves (the mirror of `into_parts`,
     /// for tests and re-aggregation after a split pump).
     pub fn from_parts(reader: ReadHalf<UnixStream>, writer: WriteHalf<UnixStream>) -> RawSocket {
-        RawSocket { reader, writer }
+        Self::from_io(reader, writer)
     }
 }
 
