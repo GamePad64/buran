@@ -295,18 +295,12 @@ impl ConnectomeRuntime {
 
     /// Sign this node's own announce into the local discovery cache.
     ///
-    /// Connectome's `Announce` has no application-payload field. The hub
-    /// link (crypto-id, name, addresses, version) is the payload the
-    /// process prints and QR-encodes; the signed record carries the same
-    /// crypto-id and the bound addresses. The runtime publisher refreshes
-    /// that record at ttl/2.1. This call makes the record exist before
-    /// that task's first tick. `link.crypto_id` must be [`Self::crypto_id`].
-    pub async fn publish_announce(&self, link: &HubLink) -> Result<(), RuntimeError> {
-        if link.crypto_id != self.crypto_id() {
-            return Err(RuntimeError::Build(
-                "announce link crypto-id does not match this node".into(),
-            ));
-        }
+    /// The record is the crypto-id and the bound address. It does not
+    /// take a [`HubLink`]: the link's bearer secret must not be copied
+    /// into a discovery record, and `Announce` has no field that could
+    /// hold one. The runtime publisher refreshes the same record at
+    /// ttl/2.1. This call makes it exist before that task's first tick.
+    pub async fn publish_announce(&self) -> Result<(), RuntimeError> {
         let bound = self.local_addr().map_err(RuntimeError::Bind)?;
         let concrete = if bound.ip().is_unspecified() {
             std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, bound.port()))
