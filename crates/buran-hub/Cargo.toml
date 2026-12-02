@@ -8,6 +8,7 @@ description = "Buran hub: session registry, agent spawner, unix-socket ACP serve
 
 [dependencies]
 buran-hub-client = { path = "../buran-hub-client" }
+buran-connectome = { path = "../buran-connectome" }
 tokio = { workspace = true, features = ["fs"] }
 serde.workspace = true
 serde_json.workspace = true

@@ -19,6 +19,10 @@ enum Command {
         /// Socket path (default: $XDG_RUNTIME_DIR/buran/hub.sock).
         #[arg(long)]
         socket: Option<std::path::PathBuf>,
+        /// Announce this hub on connectome and accept remote sessions.
+        /// Prints a QR of the hub link to stderr. The unix socket is unchanged.
+        #[arg(long)]
+        connectome: bool,
     },
     /// Attach to a running hub (locate or spawn a private one) and proxy
     /// stdio JSON-RPC both ways: a stdio ACP client (Zed) drives the hub
@@ -38,9 +42,13 @@ enum Command {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    match cli.command.unwrap_or(Command::Serve { socket: None }) {
-        Command::Serve { socket } => {
+    match cli.command.unwrap_or(Command::Serve {
+        socket: None,
+        connectome: false,
+    }) {
+        Command::Serve { socket, connectome } => {
             // Never stdout under serve: it is the future ACP/stdio channel.
+            // The connectome QR is stderr for the same reason.
             tracing_subscriber::fmt()
                 .with_writer(std::io::stderr)
                 .with_env_filter(
@@ -50,7 +58,11 @@ fn main() -> anyhow::Result<()> {
                 .init();
             let socket = socket.unwrap_or_else(buran_hub::registry::default_socket_path);
             let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(buran_hub::server::run(&socket))
+            if connectome {
+                runtime.block_on(buran_hub::server::run_connectome(&socket))
+            } else {
+                runtime.block_on(buran_hub::server::run(&socket))
+            }
         }
         Command::Attach { socket } => {
             // stdout is the client's JSON-RPC channel here too: logs go to
