@@ -206,6 +206,8 @@ systemctl --user status buran-hub            # long-lived hub with a live hub.js
 
 On startup the hub writes `~/.local/state/buran/hub.json` (`{socket, pid, version, started_at}`) and removes it on clean exit; the locator treats a record whose pid is dead as absent, and clients fall back to spawning a private hub (no systemd needed — `buran-tui` works anywhere).
 
+`buran-hub serve --connectome` also announces the hub as a connectome link and prints a QR code of that link to stderr (never stdout). Scan it to attach a remote client. An inbound session from a peer that is not in `~/.local/state/buran/known_peers.json` is closed before the dialect handshake unless it presents that link; a successful first contact is recorded there (mode 0600). A phone or `zbarimg` can decode the QR — that check is manual, not CI. If connectome cannot start, the unix socket still comes up and no QR is printed.
+
 **Sharing a session live.** Start `buran-tui` twice: both attach to the same hub, and both see the identical `session/update` stream. Approving a tool call in one closes the permission dialog in the other. If the agent process dies (crash, OOM kill), the registry entry flips to `Dead` and `session/load` spawns a fresh `buran serve --resume <id>` — the conversation replays from the ATIF transcript into every attached client.
 
 **Zed (or any stdio ACP client).** `buran-hub attach` is a stdio ↔ unix-socket bridge; point Zed's custom ACP agent at it:

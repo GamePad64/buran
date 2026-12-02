@@ -18,8 +18,8 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::{UnixListener, UnixStream};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixListener;
 use tokio::sync::Mutex;
 
 use buran_hub_client::framing;
@@ -196,6 +196,20 @@ pub async fn run(socket: &Path) -> anyhow::Result<()> {
         socket,
         &state_file::record_path(),
         crate::registry::Registry::new().handle(),
+        false,
+    )
+    .await
+}
+
+/// `run` plus the connectome accept path: announce, QR on stderr, inbound
+/// sessions gated by `known_peers`. A connectome start failure leaves the
+/// unix socket up and prints no QR (the feature is off, not fatal).
+pub async fn run_connectome(socket: &Path) -> anyhow::Result<()> {
+    run_inner(
+        socket,
+        &state_file::record_path(),
+        crate::registry::Registry::new().handle(),
+        true,
     )
     .await
 }
@@ -207,10 +221,15 @@ pub async fn run_with(
     record: &Path,
     registry: RegistryHandle,
 ) -> anyhow::Result<()> {
-    run_inner(socket, record, registry).await
+    run_inner(socket, record, registry, false).await
 }
 
-async fn run_inner(socket: &Path, record: &Path, registry: RegistryHandle) -> anyhow::Result<()> {
+async fn run_inner(
+    socket: &Path,
+    record: &Path,
+    registry: RegistryHandle,
+    connectome: bool,
+) -> anyhow::Result<()> {
     if let Some(parent) = socket.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -231,6 +250,28 @@ async fn run_inner(socket: &Path, record: &Path, registry: RegistryHandle) -> an
     tracing::info!(socket = %socket.display(), "hub listening");
 
     let state = HubState::new(registry);
+    // Moved into the accept task. Aborting that task on shutdown drops
+    // the last `ConnectomeRuntime`, which closes the QUIC endpoint.
+    // A start failure is the spec's degraded path: no QR, unix unaffected.
+    let connectome_task = if connectome {
+        match crate::connectome_server::start_default().await {
+            Ok(server) => {
+                server.print_qr();
+                let state = state.clone();
+                Some(tokio::spawn(async move {
+                    if let Err(e) = server.accept_loop(state).await {
+                        tracing::warn!(error = %e, "connectome accept loop ended");
+                    }
+                }))
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "connectome unavailable; serving the unix socket only");
+                None
+            }
+        }
+    } else {
+        None
+    };
     let mut shutdown = std::pin::pin!(shutdown_signal());
 
     loop {
@@ -246,7 +287,12 @@ async fn run_inner(socket: &Path, record: &Path, registry: RegistryHandle) -> an
                 };
                 let state = state.clone();
                 tokio::spawn(async move {
-                    if let Err(e) = serve_connection(stream, state).await {
+                    // Split here so `serve_connection` is generic over halves.
+                    // The connectome accept path passes `accept_session`'s
+                    // `(reader, writer)` to the same function — no second
+                    // handshake, no second dispatch table.
+                    let (reader, writer) = tokio::io::split(stream);
+                    if let Err(e) = serve_connection(reader, writer, state).await {
                         tracing::warn!(error = %e, "connection ended with error");
                     }
                 });
@@ -254,6 +300,9 @@ async fn run_inner(socket: &Path, record: &Path, registry: RegistryHandle) -> an
         }
     }
 
+    if let Some(task) = connectome_task {
+        task.abort();
+    }
     state_file::remove(Some(record))?;
     tracing::info!("hub shut down");
     Ok(())
@@ -285,19 +334,57 @@ fn next_rpc_id() -> u64 {
 }
 
 /// One client connection: dialect handshake, then JSON-RPC dispatch loop.
+///
+/// Generic over already-split halves so the unix accept loop and the
+/// connectome accept path share this function. `RawSocket::from_io` takes
+/// the same `(reader, writer)` order, but wrapping and splitting again
+/// would put a tokio mutex split on halves that are already independent
+/// (`accept_session` / `tokio::io::split`). Callers pass the halves
+/// straight in. `bridge_stream` wants `(writer, reader)` and is not used
+/// here.
+///
 /// The same loop serves both directions: client→hub requests (dispatch
 /// table) and hub→client requests (delegation responses), keyed by
 /// `pending` correlation.
-async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result<()> {
-    let (mut reader, mut writer) = tokio::io::split(stream);
+pub(crate) async fn serve_connection<R, W>(
+    reader: R,
+    writer: W,
+    state: HubState,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    serve_connection_preloaded(reader, writer, state, None).await
+}
 
+/// [`serve_connection`] plus one frame already read off the wire.
+///
+/// The connectome first-contact path reads the bootstrap `initialize`
+/// before the dialect byte (an unknown peer is closed before that
+/// handshake). Once the peer is admitted, this runs the same `b'J'`
+/// exchange and the same dispatch loop; `preload` is that initialize,
+/// answered before the next read. It is not a substitute for `b'J'`.
+pub(crate) async fn serve_connection_preloaded<R, W>(
+    mut reader: R,
+    mut writer: W,
+    state: HubState,
+    mut preload: Option<Vec<u8>>,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
     // Dialect handshake: the client sends `b'J'`, we answer `b'J'`.
+    // Flush: a QUIC send stream may hold the byte until flush, and the
+    // client blocks in `connect_over` until the answer arrives.
     let mut dialect = [0u8; 1];
     reader.read_exact(&mut dialect).await?;
     if dialect[0] != framing::DIALECT_BYTE {
         anyhow::bail!("unsupported hub dialect byte 0x{:02x}", dialect[0]);
     }
     writer.write_all(&[framing::DIALECT_BYTE]).await?;
+    writer.flush().await?;
 
     let per_conn = PerConnection {
         next_id: 0,
@@ -362,17 +449,22 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
     }
 
     loop {
-        // BOTH directions wait concurrently: a delegation request enqueued
-        // while this loop is parked in the socket read must still go out
-        // promptly (an idle-but-healthy subscriber must not stall the
-        // delegation for DELEGATION_TIMEOUT just because it sends nothing).
-        let incoming = tokio::select! {
+        // A connectome first-contact `initialize` was read before the
+        // dialect byte. Dispatch it once, then join the normal select.
+        // BOTH directions wait concurrently otherwise: a delegation request
+        // enqueued while this loop is parked in the socket read must still
+        // go out promptly (an idle-but-healthy subscriber must not stall
+        // the delegation for DELEGATION_TIMEOUT just because it sends nothing).
+        let incoming = if let Some(frame) = preload.take() {
+            Some(frame)
+        } else {
+            tokio::select! {
             queued = from_responder.recv() => {
                 match queued {
                     Some(ToClient::Notification { frame }) => {
                         // One-way session update: write and keep serving.
                         // Same bounded-write rule as requests.
-                        let write = framing::write_frame(&mut writer, &frame);
+                        let write = write_framed(&mut writer, &frame);
                         if tokio::time::timeout(
                             crate::capabilities::DELEGATION_TIMEOUT,
                             write,
@@ -402,7 +494,7 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
                         // Bounded write: a stuck subscriber fails its own
                         // delegation attempt instead of stalling this loop
                         // forever.
-                        let write = framing::write_frame(&mut writer, &frame);
+                        let write = write_framed(&mut writer, &frame);
                         if tokio::time::timeout(crate::capabilities::DELEGATION_TIMEOUT, write)
                             .await
                             .is_err()
@@ -422,6 +514,7 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
                 Ok(p) => Some(p),
                 Err(_) => break,
             },
+            }
         };
 
         let payload = match incoming {
@@ -493,7 +586,7 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
                 "error": {"code": -32000, "message": message},
             }),
         };
-        if framing::write_frame(&mut writer, &serde_json::to_vec(&reply)?)
+        if write_framed(&mut writer, &serde_json::to_vec(&reply)?)
             .await
             .is_err()
         {
@@ -508,6 +601,18 @@ async fn serve_connection(stream: UnixStream, state: HubState) -> anyhow::Result
     state.delegator.client_gone(&client_label).await;
     state.mux.unregister_client(&client_label).await;
     Ok(())
+}
+
+/// Frame write plus flush. Quinn holds a bidirectional stream's bytes
+/// until flush (or a watermark); without it the peer's `read_exact` of
+/// the dialect answer never completes. A unix socket flush is a no-op
+/// past the kernel buffer, so the existing socket tests are unchanged.
+async fn write_framed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    framing::write_frame(writer, payload).await?;
+    writer.flush().await
 }
 
 /// One queued hub→client item: a delegation request frame to write, with
@@ -928,7 +1033,8 @@ mod tests {
     async fn paired_subscriber() -> (HubState, TestSubscriber) {
         let (hub_end, sub_end) = tokio::net::UnixStream::pair().unwrap();
         let state = HubState::new(crate::registry::Registry::new().handle());
-        tokio::spawn(serve_connection(hub_end, state.clone()));
+        let (reader, writer) = tokio::io::split(hub_end);
+        tokio::spawn(serve_connection(reader, writer, state.clone()));
         let mut sub = TestSubscriber { stream: sub_end };
         sub.handshake().await;
         (state, sub)

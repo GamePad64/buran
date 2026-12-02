@@ -293,6 +293,44 @@ impl ConnectomeRuntime {
         self.inner.rt.local_addr()
     }
 
+    /// Sign this node's own announce into the local discovery cache.
+    ///
+    /// Connectome's `Announce` has no application-payload field. The hub
+    /// link (crypto-id, name, addresses, version) is the payload the
+    /// process prints and QR-encodes; the signed record carries the same
+    /// crypto-id and the bound addresses. The runtime publisher refreshes
+    /// that record at ttl/2.1. This call makes the record exist before
+    /// that task's first tick. `link.crypto_id` must be [`Self::crypto_id`].
+    pub async fn publish_announce(&self, link: &HubLink) -> Result<(), RuntimeError> {
+        if link.crypto_id != self.crypto_id() {
+            return Err(RuntimeError::Build(
+                "announce link crypto-id does not match this node".into(),
+            ));
+        }
+        let bound = self.local_addr().map_err(RuntimeError::Bind)?;
+        let concrete = if bound.ip().is_unspecified() {
+            std::net::SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, bound.port()))
+        } else {
+            bound
+        };
+        // Empty sinks: the background publisher owns dsrv/DHT fan-out.
+        // This insert is the local-cache half, which is what a same-process
+        // lookup reads. Roles come from the runtime defaults so we do not
+        // take a direct connectome-discovery dependency just to name them.
+        let roles = connectome_runtime::config::RuntimeConfig::with_defaults().roles;
+        let _record = connectome_runtime::publisher::publish_round(
+            &self.inner.rt,
+            &connectome_runtime::publisher::PublishSinks::default(),
+            vec![concrete],
+            roles,
+            3600,
+            connectome_node::runtime::now_secs(),
+            Vec::new(),
+        )
+        .await;
+        Ok(())
+    }
+
     /// Dial the hub named by `link`.
     ///
     /// A `v4` or `v6` hint is an instant QUIC connect to that numeric
@@ -359,6 +397,8 @@ impl ConnectomeRuntime {
     /// order as [`Self::dial_hub`]. `SessionHandle::accept_stream` drops
     /// the writer half, so this uses `accept_bi` on the connection
     /// instead. The future is `Send`. The halves do not borrow `self`.
+    ///
+    /// quinn 0.11 does not complete `accept_bi` until the dialer has written its first byte, so awaiting this and only then reading deadlocks both sides.
     pub async fn accept_session(
         &self,
     ) -> Result<
