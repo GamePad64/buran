@@ -62,8 +62,8 @@ fn xml_escape(s: &str) -> String {
 }
 
 /// Render a QR code as a minimal standalone SVG (one path, square modules).
-/// The URL appears escaped in a `<title>` so scanners and screen readers and
-/// greps can recover the payload.
+/// The URL appears escaped in a `<title>` so screen readers (and greps) can
+/// recover the payload.
 pub fn to_svg(url: &str) -> String {
     let qr =
         QrCode::encode_text(url, qrcodegen::QrCodeEcc::Medium).expect("URL exceeds QR capacity");
