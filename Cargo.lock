@@ -460,8 +460,12 @@ dependencies = [
 name = "buran-connectome"
 version = "1.11.0"
 dependencies = [
+ "buran-hub-client",
  "qrcodegen",
+ "serde_json",
+ "tempfile",
  "thiserror 2.0.21",
+ "tokio",
 ]
 
 [[package]]

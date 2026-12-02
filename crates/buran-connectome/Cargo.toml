@@ -6,7 +6,17 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# BridgeStream only needs tokio's IO traits. No connectome-session dep:
+# `SessionHandle::open_stream()` returns `impl Trait` halves, which cannot
+# be named, so the bridge is generic over `(W, R)` and call sites pass the
+# halves in. The path dep lands with the runtime (Task 3), relative to the
+# sibling checkout, not as an absolute path here.
+tokio.workspace = true
 qrcodegen = "1"
 thiserror.workspace = true
 
 [dev-dependencies]
+buran-hub-client = { path = "../buran-hub-client" }
+serde_json.workspace = true
+tempfile = "3"
+tokio.workspace = true
