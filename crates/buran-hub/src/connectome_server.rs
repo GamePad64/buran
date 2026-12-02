@@ -7,13 +7,21 @@
 //! is not proof they hold the link.
 //!
 //! First contact is a length-delimited `initialize` whose
-//! `params._buran/hubLink` equals the published link, written **before**
-//! the `b'J'` dialect byte. An unknown peer that starts with `b'J'` (the
-//! unix client's first byte) is closed without a handshake answer and
-//! logged to stderr. A match is recorded in [`crate::known_peers`] and
-//! handed to [`crate::server::serve_connection_preloaded`], so the
-//! dialect handshake and the dispatch table are the unix path's, not a
-//! copy. Known peers skip the bootstrap and speak `b'J'` first.
+//! `params._buran/hubLink` carries the bearer secret from the QR (`k`,
+//! an app-owned extra key, not a connectome announce field), written
+//! **before** the `b'J'` dialect byte. The secret is 32 bytes from
+//! `/dev/urandom` at process start. Crypto-id, advertised address, and
+//! the constants `dn=buran-hub` / `v=1` are public; they are not enough
+//! to build the proof. An unknown peer that starts with `b'J'` is closed
+//! without a handshake answer and logged to stderr. A match is recorded
+//! in [`crate::known_peers`] and handed to
+//! [`crate::server::serve_connection_preloaded`], so the dialect
+//! handshake and the dispatch table are the unix path's, not a copy.
+//! Known peers skip the bootstrap and speak `b'J'` first.
+//!
+//! Each accepted session is spawned. The bootstrap read has a deadline
+//! and a small frame cap, so a dialer who writes a length and withholds
+//! the body cannot pin the accept loop or force a 16 MiB allocation.
 //!
 //! [`ConnectomeRuntime::accept_session`] returns `(reader, writer)`. That
 //! is the order [`crate::server::serve_connection`] and
@@ -42,6 +50,20 @@ use crate::server::{HubState, serve_connection, serve_connection_preloaded};
 /// A lone dialect byte from an unknown peer hits this and is rejected.
 const LENGTH_AMBIGUITY: Duration = Duration::from_millis(1500);
 
+/// Whole unauthenticated bootstrap read, including a body that never
+/// arrives. A few seconds: long enough for a phone on a slow link,
+/// short enough that a withheld body is dropped.
+const BOOTSTRAP_DEADLINE: Duration = Duration::from_secs(5);
+
+/// The proof is one JSON object of a few hundred bytes. The 16 MiB
+/// framing ceiling applies after admission, not to this read — honoring
+/// it here is how an unauthenticated dialer forces a large allocation.
+const MAX_BOOTSTRAP_FRAME: u32 = 4096;
+
+/// App-owned extra key. Not `i`/`v4`/`v6`/`dn`/`v`. Absent from the
+/// signed announce.
+const BEARER_KEY: &str = "k";
+
 /// Why one accepted session did not enter the dispatch loop.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionError {
@@ -67,20 +89,20 @@ pub struct ConnectomeServer {
 impl ConnectomeServer {
     /// Start a node, publish its announce, and build the hub link.
     ///
-    /// `name` is the link's `dn`. It is part of the exact string a
-    /// first contact must echo: a discovery announce has the crypto-id
-    /// and addresses, not this name, so reconstructing the URL from
-    /// discovery does not match [`HubLink::encode`].
+    /// `name` is the link's `dn`. It is a public constant (`buran-hub`)
+    /// and is not the admission secret — that is the `k` extra, random
+    /// per start, present in the QR and absent from the announce.
     pub async fn start(cfg: RuntimeConfig, peers: KnownPeers, name: &str) -> anyhow::Result<Self> {
         let (runtime, _discovery) = ConnectomeRuntime::start(cfg)
             .await
             .map_err(|e| anyhow::anyhow!("connectome runtime: {e}"))?;
-        let link = hub_link(&runtime, name)?;
-        // Payload of the announce is the HubLink. The signed discovery
-        // record has no app-payload field; it carries the same crypto-id
-        // and the bound address. QR rendering uses `link.encode()`.
+        let secret = bearer_secret()?;
+        let link = hub_link(&runtime, name, &secret)?;
+        // The signed record is crypto-id + bound address. `publish_announce`
+        // does not take the link, so the bearer secret cannot be copied
+        // into it. The QR is the only place the secret is published.
         runtime
-            .publish_announce(&link)
+            .publish_announce()
             .await
             .map_err(|e| anyhow::anyhow!("connectome announce: {e}"))?;
         Ok(Self {
@@ -90,10 +112,22 @@ impl ConnectomeServer {
         })
     }
 
-    /// The published link. First contact must echo [`HubLink::encode`]
-    /// of this value, not a re-built URL.
+    /// The published link, including the bearer secret. First contact
+    /// echoes this. A discovery browse must use [`Self::discovery_view`]
+    /// instead — that view has no secret.
     pub fn link(&self) -> &HubLink {
         &self.link
+    }
+
+    /// Crypto-id and advertised addresses. These are what a discovery
+    /// browse can reconstruct (`dn` and `v` are public constants on top).
+    /// The bearer secret is not a field.
+    pub fn discovery_view(&self) -> DiscoveryView {
+        DiscoveryView {
+            crypto_id: self.runtime.crypto_id(),
+            v4: self.link.v4.clone(),
+            v6: self.link.v6.clone(),
+        }
     }
 
     /// Terminal QR of the published link. Same bytes [`Self::print_qr`]
@@ -109,17 +143,29 @@ impl ConnectomeServer {
         eprint!("{}", self.qr_terminal());
     }
 
-    /// Accept until the runtime shuts down. A rejected peer is logged
-    /// and the loop continues; only a closed accept ends it.
+    /// Accept until the runtime shuts down. Each session is spawned, the
+    /// way the unix accept loop spawns `serve_connection`: one dialer
+    /// stalled in the bootstrap read must not block the next.
     pub async fn accept_loop(&self, state: HubState) -> anyhow::Result<()> {
         loop {
-            match self.serve_one(state.clone()).await {
-                Ok(()) | Err(SessionError::Rejected) => {}
-                Err(SessionError::Closed) => return Ok(()),
-                Err(SessionError::Other(e)) => {
+            let (peer, (reader, writer)) = match self.runtime.accept_session().await {
+                Ok(accepted) => accepted,
+                Err(AcceptError::Closed) => return Ok(()),
+                Err(e) => {
+                    tracing::warn!(error = %e, "connectome accept failed");
+                    continue;
+                }
+            };
+            let link = self.link.clone();
+            let peers = self.peers.clone();
+            let state = state.clone();
+            tokio::spawn(async move {
+                if let Err(e) = admit(&link, &peers, peer, reader, writer, state).await
+                    && !matches!(e, SessionError::Rejected)
+                {
                     tracing::warn!(error = %e, "connectome session ended");
                 }
-            }
+            });
         }
     }
 
@@ -130,113 +176,118 @@ impl ConnectomeServer {
                 AcceptError::Closed => SessionError::Closed,
                 other => SessionError::Other(other.to_string()),
             })?;
-        self.admit(peer, reader, writer, state).await
+        admit(&self.link, &self.peers, peer, reader, writer, state).await
     }
+}
 
-    async fn admit<R, W>(
-        &self,
-        peer: [u8; 34],
-        mut reader: R,
-        writer: W,
-        state: HubState,
-    ) -> Result<(), SessionError>
-    where
-        R: AsyncRead + Unpin + Send,
-        W: AsyncWrite + Unpin + Send,
-    {
-        if self.peers.contains(&peer) {
-            // The proof is optional, not forbidden. A client cannot know
-            // whether it is already recorded, so it may send the frame
-            // every dial. Consuming that frame here leaves `b'J'` for the
-            // shared handshake. A bare `b'J'` is replayed into the same
-            // function — we must not answer it twice.
-            return self.serve_known(reader, writer, state).await;
+/// Crypto-id and advertised addresses. No bearer secret.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiscoveryView {
+    pub crypto_id: [u8; 34],
+    pub v4: Option<String>,
+    pub v6: Option<String>,
+}
+
+async fn admit<R, W>(
+    link: &HubLink,
+    peers: &KnownPeers,
+    peer: [u8; 34],
+    mut reader: R,
+    writer: W,
+    state: HubState,
+) -> Result<(), SessionError>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    if peers.contains(&peer) {
+        // The proof is optional, not forbidden. A client cannot know
+        // whether it is already recorded, so it may send the frame
+        // every dial. Consuming that frame here leaves `b'J'` for the
+        // shared handshake. A bare `b'J'` is replayed into the same
+        // function — we must not answer it twice.
+        return serve_known(reader, writer, state).await;
+    }
+    // Unknown peer: the next bytes must carry the bearer secret. A
+    // dialect byte, a reconstructed link, or EOF closes the stream
+    // here — `writer` is dropped without the `b'J'` answer. The
+    // deadline covers a length prefix whose body never arrives.
+    let boot = tokio::time::timeout(BOOTSTRAP_DEADLINE, read_bootstrap_frame(&mut reader)).await;
+    match boot {
+        Ok(Ok(frame)) if is_link_initialize(&frame, link) => {
+            peers
+                .record(&peer)
+                .map_err(|e| SessionError::Other(e.to_string()))?;
+            tracing::info!("recorded connectome first contact");
+            serve_connection_preloaded(reader, writer, state, Some(frame))
+                .await
+                .map_err(|e| SessionError::Other(e.to_string()))
         }
-        // Unknown peer: the next bytes must be the link proof. A dialect
-        // byte, a wrong link, or EOF closes the stream here — `writer`
-        // is dropped without the `b'J'` answer, so the handshake does
-        // not complete.
-        match read_bootstrap_frame(&mut reader).await {
-            Ok(frame) if is_link_initialize(&frame, &self.link) => {
-                self.peers
-                    .record(&peer)
-                    .map_err(|e| SessionError::Other(e.to_string()))?;
-                tracing::info!("recorded connectome first contact");
-                serve_connection_preloaded(reader, writer, state, Some(frame))
-                    .await
-                    .map_err(|e| SessionError::Other(e.to_string()))
-            }
-            _ => {
-                // stderr, not tracing alone: the spec's rejection log
-                // must show up even when the subscriber filter is quiet,
-                // and must never touch stdout.
-                eprintln!(
-                    "buran-hub: closing connectome session from {}; not in known_peers",
-                    hex_id(&peer)
-                );
-                Err(SessionError::Rejected)
-            }
+        _ => {
+            // stderr, not tracing alone: the spec's rejection log
+            // must show up even when the subscriber filter is quiet,
+            // and must never touch stdout.
+            eprintln!(
+                "buran-hub: closing connectome session from {}; not in known_peers",
+                hex_id(&peer)
+            );
+            Err(SessionError::Rejected)
         }
     }
+}
 
-    async fn serve_known<R, W>(
-        &self,
-        mut reader: R,
-        writer: W,
-        state: HubState,
-    ) -> Result<(), SessionError>
-    where
-        R: AsyncRead + Unpin + Send,
-        W: AsyncWrite + Unpin + Send,
-    {
-        let mut first = [0u8; 1];
-        reader
-            .read_exact(&mut first)
+async fn serve_known<R, W>(mut reader: R, writer: W, state: HubState) -> Result<(), SessionError>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    let mut first = [0u8; 1];
+    reader
+        .read_exact(&mut first)
+        .await
+        .map_err(|e| SessionError::Other(e.to_string()))?;
+    if first[0] != buran_hub_client::framing::DIALECT_BYTE {
+        // Length-prefix low byte of a proof frame. Drop the frame;
+        // the dialect byte is still on the wire.
+        consume_frame_rest(&mut reader, first[0])
             .await
-            .map_err(|e| SessionError::Other(e.to_string()))?;
-        if first[0] != buran_hub_client::framing::DIALECT_BYTE {
-            // Length-prefix low byte of a proof frame. Drop the frame;
-            // the dialect byte is still on the wire.
-            consume_frame_rest(&mut reader, first[0])
+            .map_err(SessionError::Other)?;
+        return serve_connection(reader, writer, state)
+            .await
+            .map_err(|e| SessionError::Other(e.to_string()));
+    }
+    // `b'J'` or the low byte of a 74-mod-256 frame. The rest of a
+    // frame the client already wrote is buffered; a client waiting
+    // on the handshake answer sends nothing more. A short wait
+    // separates those without stalling the common path for the
+    // unknown-peer timer.
+    let mut rest = [0u8; 3];
+    match tokio::time::timeout(Duration::from_millis(50), reader.read_exact(&mut rest)).await {
+        Ok(Ok(_)) => {
+            let mut len_buf = [0u8; 4];
+            len_buf[0] = first[0];
+            len_buf[1..].copy_from_slice(&rest);
+            let len = u32::from_le_bytes(len_buf);
+            if len == 0 || len > MAX_BOOTSTRAP_FRAME {
+                return Err(SessionError::Other("bootstrap frame too large".into()));
+            }
+            let mut payload = vec![0u8; len as usize];
+            reader
+                .read_exact(&mut payload)
                 .await
-                .map_err(SessionError::Other)?;
-            return serve_connection(reader, writer, state)
+                .map_err(|e| SessionError::Other(e.to_string()))?;
+            serve_connection(reader, writer, state)
                 .await
-                .map_err(|e| SessionError::Other(e.to_string()));
+                .map_err(|e| SessionError::Other(e.to_string()))
         }
-        // `b'J'` or the low byte of a 74-mod-256 frame. The rest of a
-        // frame the client already wrote is buffered; a client waiting
-        // on the handshake answer sends nothing more. A short wait
-        // separates those without stalling the common path for the
-        // unknown-peer timer.
-        let mut rest = [0u8; 3];
-        match tokio::time::timeout(Duration::from_millis(50), reader.read_exact(&mut rest)).await {
-            Ok(Ok(_)) => {
-                let mut len_buf = [0u8; 4];
-                len_buf[0] = first[0];
-                len_buf[1..].copy_from_slice(&rest);
-                let len = u32::from_le_bytes(len_buf);
-                if len == 0 || len > buran_hub_client::framing::MAX_FRAME_SIZE {
-                    return Err(SessionError::Other("bootstrap frame too large".into()));
-                }
-                let mut payload = vec![0u8; len as usize];
-                reader
-                    .read_exact(&mut payload)
-                    .await
-                    .map_err(|e| SessionError::Other(e.to_string()))?;
-                serve_connection(reader, writer, state)
-                    .await
-                    .map_err(|e| SessionError::Other(e.to_string()))
-            }
-            _ => {
-                let reader = Replay {
-                    prefix: vec![first[0]],
-                    inner: reader,
-                };
-                serve_connection(reader, writer, state)
-                    .await
-                    .map_err(|e| SessionError::Other(e.to_string()))
-            }
+        _ => {
+            let reader = Replay {
+                prefix: vec![first[0]],
+                inner: reader,
+            };
+            serve_connection(reader, writer, state)
+                .await
+                .map_err(|e| SessionError::Other(e.to_string()))
         }
     }
 }
@@ -259,7 +310,17 @@ pub fn hub_dial_error(err: DialError) -> anyhow::Error {
     }
 }
 
-fn hub_link(runtime: &ConnectomeRuntime, name: &str) -> anyhow::Result<HubLink> {
+fn bearer_secret() -> anyhow::Result<String> {
+    let mut bytes = [0u8; 32];
+    let mut file = std::fs::File::open("/dev/urandom").map_err(|e| {
+        anyhow::anyhow!("opening /dev/urandom for the connectome first-contact secret: {e}")
+    })?;
+    std::io::Read::read_exact(&mut file, &mut bytes)
+        .map_err(|e| anyhow::anyhow!("reading the connectome first-contact secret: {e}"))?;
+    Ok(hex_bytes(&bytes))
+}
+
+fn hub_link(runtime: &ConnectomeRuntime, name: &str, secret: &str) -> anyhow::Result<HubLink> {
     let bound = runtime
         .local_addr()
         .map_err(|e| anyhow::anyhow!("connectome local address: {e}"))?;
@@ -275,7 +336,7 @@ fn hub_link(runtime: &ConnectomeRuntime, name: &str) -> anyhow::Result<HubLink> 
         v4: Some(v4),
         v6: None,
         protocol_version: 1,
-        extra: Vec::new(),
+        extra: vec![(BEARER_KEY.to_string(), secret.to_string())],
     })
 }
 
@@ -313,12 +374,43 @@ fn is_link_initialize(payload: &[u8], published: &HubLink) -> bool {
     }
     // Not a JSON pointer: the key contains a slash, and `/` is a pointer
     // separator. Index the object.
-    let echoed = v
+    let Some(echoed) = v
         .get("params")
         .and_then(|p| p.get("_buran/hubLink"))
-        .and_then(|s| s.as_str());
-    let published = published.encode();
-    echoed == Some(published.as_str())
+        .and_then(|s| s.as_str())
+    else {
+        return false;
+    };
+    let Ok(echoed) = HubLink::parse(echoed) else {
+        return false;
+    };
+    if echoed.crypto_id != published.crypto_id {
+        return false;
+    }
+    match (bearer_of(&echoed), bearer_of(published)) {
+        (Some(got), Some(want)) => ct_eq(got, want),
+        _ => false,
+    }
+}
+
+fn bearer_of(link: &HubLink) -> Option<&str> {
+    link.extra
+        .iter()
+        .find(|(k, _)| k == BEARER_KEY)
+        .map(|(_, v)| v.as_str())
+}
+
+/// Lengths differ → false. Equal lengths compare every byte so a prefix
+/// match is not a faster reject.
+fn ct_eq(a: &str, b: &str) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.bytes().zip(b.bytes()) {
+        diff |= x ^ y;
+    }
+    diff == 0
 }
 
 /// The bootstrap read failed closed: EOF, a lone dialect byte, or a
@@ -346,7 +438,7 @@ async fn read_bootstrap_frame<R: AsyncRead + Unpin>(reader: &mut R) -> Result<Ve
     };
     len_buf[1..].copy_from_slice(&rest);
     let len = u32::from_le_bytes(len_buf);
-    if len == 0 || len > buran_hub_client::framing::MAX_FRAME_SIZE {
+    if len == 0 || len > MAX_BOOTSTRAP_FRAME {
         return Err(NotAProof);
     }
     let mut payload = vec![0u8; len as usize];
@@ -364,7 +456,7 @@ async fn consume_frame_rest<R: AsyncRead + Unpin>(reader: &mut R, first: u8) -> 
         .await
         .map_err(|e| e.to_string())?;
     let len = u32::from_le_bytes(len_buf);
-    if len == 0 || len > buran_hub_client::framing::MAX_FRAME_SIZE {
+    if len == 0 || len > MAX_BOOTSTRAP_FRAME {
         return Err("bootstrap frame too large".into());
     }
     let mut payload = vec![0u8; len as usize];
@@ -402,9 +494,13 @@ impl<R: AsyncRead + Unpin> AsyncRead for Replay<R> {
 impl<R: Unpin> Unpin for Replay<R> {}
 
 fn hex_id(id: &[u8; 34]) -> String {
+    hex_bytes(id)
+}
+
+fn hex_bytes(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(68);
-    for b in id {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
         out.push(HEX[(b >> 4) as usize] as char);
         out.push(HEX[(b & 0xf) as usize] as char);
     }
@@ -459,6 +555,25 @@ mod tests {
             .mdns(false)
             .px_secs(0)
             .nat(false)
+    }
+
+    /// Loopback dial built from a discovery view: port from the
+    /// advertised address, no bearer secret.
+    fn loopback_from_view(view: &DiscoveryView) -> HubLink {
+        let port = view
+            .v4
+            .as_deref()
+            .and_then(|s| s.rsplit(':').next())
+            .and_then(|p| p.parse::<u16>().ok())
+            .expect("advertised v4 has a port");
+        HubLink {
+            crypto_id: view.crypto_id,
+            name: String::new(),
+            v4: Some(format!("127.0.0.1:{port}")),
+            v6: None,
+            protocol_version: 1,
+            extra: Vec::new(),
+        }
     }
 
     /// Loopback hint for an in-process dial. The published link may
@@ -541,6 +656,138 @@ mod tests {
         assert!(
             !nodes.server.peers.contains(&nodes.client.crypto_id()),
             "a rejected peer must not be recorded"
+        );
+    }
+
+    /// The reviewer's reconstruction: crypto-id, advertised address, and
+    /// the public constants `dn=buran-hub` / `v=1`. No `server.link()`,
+    /// no bearer secret. That must not admit, and must not record.
+    #[tokio::test]
+    async fn discovery_view_proof_is_rejected() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nodes = two_nodes(dir.path()).await;
+        let view = nodes.server.discovery_view();
+        let forged = HubLink {
+            crypto_id: view.crypto_id,
+            name: "buran-hub".into(),
+            v4: view.v4.clone(),
+            v6: view.v6.clone(),
+            protocol_version: 1,
+            extra: Vec::new(),
+        };
+        assert!(
+            bearer_of(&forged).is_none(),
+            "a discovery reconstruction has no bearer secret"
+        );
+        let proof = first_contact_initialize(&forged);
+        let state = HubState::new(crate::registry::Registry::new().handle());
+
+        let serve = nodes.server.serve_one(state);
+        let dial = async {
+            let (mut reader, mut writer) = nodes
+                .client
+                .dial_hub(&loopback_from_view(&view))
+                .await
+                .expect("dial from the advertised address");
+            framing::write_frame(&mut writer, &proof)
+                .await
+                .expect("write the reconstructed proof");
+            writer.write_all(&[DIALECT_BYTE]).await.expect("dialect");
+            writer.flush().await.expect("flush");
+            writer.shutdown().await.expect("shutdown write");
+            let mut answer = [0u8; 1];
+            let read = reader.read_exact(&mut answer).await;
+            (read, answer)
+        };
+        let (served, (read, answer)) =
+            tokio::time::timeout(Duration::from_secs(20), async { tokio::join!(serve, dial) })
+                .await
+                .expect("dial/accept timed out");
+
+        assert!(
+            matches!(served, Err(SessionError::Rejected)),
+            "discovery-only proof must be rejected, got {served:?}"
+        );
+        assert!(
+            read.is_err() || answer[0] != DIALECT_BYTE,
+            "handshake must not complete: {read:?} answer={answer:?}"
+        );
+        assert!(
+            !nodes.server.peers.contains(&nodes.client.crypto_id()),
+            "a discovery-only peer must not be recorded"
+        );
+    }
+
+    /// A length prefix with no body must not pin the accept loop. The
+    /// legitimate holder, who has the QR, is admitted while that read
+    /// is still outstanding.
+    #[tokio::test]
+    async fn stalled_bootstrap_does_not_block_accept() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let nodes = two_nodes(dir.path()).await;
+        let (holder, _) = {
+            let _lock = ENV_LOCK.lock().await;
+            let _env = ConnectomeDirGuard::set(dir.path());
+            ConnectomeRuntime::start(quiet(dir.path().join("holder")))
+                .await
+                .expect("link holder")
+        };
+        let view = nodes.server.discovery_view();
+        let dial_link = loopback_from_view(&view);
+        let proof = first_contact_initialize(nodes.server.link());
+        let state = HubState::new(crate::registry::Registry::new().handle());
+
+        let accept = nodes.server.accept_loop(state);
+        tokio::pin!(accept);
+        let (ready_tx, ready_rx) = tokio::sync::oneshot::channel::<()>();
+        let stall = async {
+            let (_reader, mut writer) =
+                nodes.client.dial_hub(&dial_link).await.expect("stall dial");
+            writer
+                .write_all(&100u32.to_le_bytes())
+                .await
+                .expect("length prefix");
+            writer.flush().await.expect("flush");
+            let _ = ready_tx.send(());
+            std::future::pending::<()>().await;
+        };
+        tokio::pin!(stall);
+        let legit = async {
+            ready_rx.await.expect("stall wrote");
+            // The accept loop has spawned the stall and is back in
+            // accept_session. A short pause covers that handoff.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            let (mut reader, mut writer) = holder.dial_hub(&dial_link).await.expect("holder dial");
+            framing::write_frame(&mut writer, &proof)
+                .await
+                .expect("proof");
+            writer.write_all(&[DIALECT_BYTE]).await.expect("dialect");
+            writer.flush().await.expect("flush");
+            let mut answer = [0u8; 1];
+            reader
+                .read_exact(&mut answer)
+                .await
+                .expect("holder handshake while the stall is outstanding");
+            assert_eq!(answer[0], DIALECT_BYTE);
+        };
+
+        tokio::time::timeout(Duration::from_secs(20), async {
+            tokio::select! {
+                ended = &mut accept => panic!("accept loop ended: {ended:?}"),
+                _ = &mut stall => panic!("stall ended"),
+                () = legit => {}
+            }
+        })
+        .await
+        .expect("holder was blocked behind the stalled bootstrap");
+
+        assert!(
+            nodes.server.peers.contains(&holder.crypto_id()),
+            "the link holder is recorded"
+        );
+        assert!(
+            !nodes.server.peers.contains(&nodes.client.crypto_id()),
+            "the stalled dialer is not recorded"
         );
     }
 
