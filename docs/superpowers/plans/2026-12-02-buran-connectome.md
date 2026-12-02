@@ -38,7 +38,7 @@
 
 **Interfaces:**
 - Produces:
-  - `buran_connectome::link::{HubLink, LinkError}` with `HubLink { crypto_id: [u8; 34], name: String, protocol_version: u8 }`, `encode() -> String` (`buran://hub?i=<68-lowercase-hex>&name=<percent-encoded>&v=1`), `parse(&str) -> Result<HubLink, LinkError>` (strict: exact 34-byte decode, lowercase hex, `v == 1`, unknown query keys tolerated, missing name → default empty).
+  - `buran_connectome::link::{HubLink, LinkError}` with `HubLink { crypto_id: [u8; 34], name: String, v4: Option<String>, v6: Option<String>, protocol_version: u8, extra: Vec<(String, String)> }`, `encode() -> String` (`buran://hub?i=<68-lowercase-hex>&dn=<percent-encoded>&v4=<ip:port>&v6=[ip]:port&v=1` — connectome-standard keys `i`, `v4`, `v6`, `dn`, `v`; unknown keys preserved in `extra`), `parse(&str) -> Result<HubLink, LinkError>` (strict on scheme + `i` + `v`: exact 34-byte decode, lowercase hex, `v == 1`; tolerant elsewhere; missing name → default empty). This is the magnet-style general connectome link convention: app scheme identifies the app, `i/v4/v6/dn/v` are shared keys, the rest is app-owned.
   - `buran_connectome::qr::{to_terminal(url: &str) -> String, to_svg(url: &str) -> String, to_png(url: &str) -> Vec<u8>}`.
 - Consumes: nothing.
 

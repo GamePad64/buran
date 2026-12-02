@@ -30,20 +30,44 @@ connectome. Path dependency on the owner's local connectome workspace
 `connectome-node = { path = "../../../connectome/connectome/crates/connectome-node" }`
 — exact paths resolved at implementation time against the sibling checkout.
 
-### `link.rs`
+### `link.rs` — magnet-style link format
+
+The link format is a **general, optional convention for connectome links**,
+magnet-like: the URI scheme identifies the application, query keys carry a
+standard connectome part plus free-form application parameters. Unknown
+keys are tolerated; parsers fail closed only on the connectome-critical
+keys.
+
+Standard connectome keys (the shared convention):
+
+| Key | Meaning |
+|---|---|
+| `i` | crypto-id, 68 lowercase hex (34 bytes) — the capability |
+| `v4` | optional direct hint `ipv4:port` for fast dial |
+| `v6` | optional direct hint `[ipv6]:port` |
+| `dn` | display name (percent-encoded) |
+| `v` | link format version (`1`) |
+
+Application keys are free-form under the app's scheme; for buran:
+`buran://hub?i=…&dn=…&v4=…&v6=…&v=1` (future buran keys appended without
+breaking other apps' parsers, since each app reads its own scheme and
+ignores unknown keys).
 
 ```rust
-pub struct HubLink { pub crypto_id: [u8; 34], pub name: String, pub protocol_version: u8 }
+pub struct HubLink { pub crypto_id: [u8; 34], pub name: String,
+                     pub v4: Option<String>, pub v6: Option<String>,
+                     pub protocol_version: u8,
+                     pub extra: Vec<(String, String)> }   // unknown keys preserved
 impl HubLink {
-    pub fn encode(&self) -> String;               // buran://hub?i=<68-hex>&name=<pct>&v=1
-    pub fn parse(s: &str) -> Result<HubLink, LinkError>;  // hex length/charset, known version
+    pub fn encode(&self) -> String;
+    pub fn parse(s: &str) -> Result<HubLink, LinkError>;  // scheme must be buran://hub;
+                                                          // i/v strict, rest tolerant
 }
 ```
 
-The URL is self-sufficient: dial by crypto-id, then the hub's b'J'
-framing runs on top of the established QUIC session. Extra fields
-(relay hints, etc.) can be appended without breaking parsers (unknown
-query keys ignored).
+The URL is self-sufficient: dial prefers `v4`/`v6` direct hints (instant
+QUIC), falls back to the standard relayed dial by crypto-id; the hub's
+b'J' framing runs on top of the established QUIC session.
 
 ### `qr.rs`
 
