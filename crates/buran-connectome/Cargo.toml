@@ -6,14 +6,23 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
-# BridgeStream only needs tokio's IO traits. No connectome-session dep:
-# `SessionHandle::open_stream()` returns `impl Trait` halves, which cannot
-# be named, so the bridge is generic over `(W, R)` and call sites pass the
-# halves in. The path dep lands with the runtime (Task 3), relative to the
-# sibling checkout, not as an absolute path here.
+# BridgeStream only needs tokio's IO traits. The runtime also spawns the
+# accept loop and the PeerUp forwarder, so the workspace feature set
+# (rt, sync, time, net, io-util) is what this crate actually uses.
 tokio.workspace = true
 qrcodegen = "1"
 thiserror.workspace = true
+
+# Sibling checkout of GamePad64/connectome. Paths are relative to this
+# crate's Cargo.toml. This worktree lives at
+# `buran/.claude/worktrees/buran-hub-spec/`, so the connectome repo
+# (`workspace/connectome/connectome`) is six levels up. From the main
+# buran checkout the same crates are `../../../connectome/connectome/crates/...`.
+# Task 6 owns the CI strategy for this path dep; it is not a crates.io dep.
+connectome-runtime = { path = "../../../../../../connectome/connectome/crates/connectome-runtime" }
+connectome-node = { path = "../../../../../../connectome/connectome/crates/connectome-node" }
+connectome-session = { path = "../../../../../../connectome/connectome/crates/connectome-session" }
+connectome-crypto = { path = "../../../../../../connectome/connectome/crates/connectome-crypto" }
 
 [dev-dependencies]
 buran-hub-client = { path = "../buran-hub-client" }
