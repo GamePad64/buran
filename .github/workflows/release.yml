@@ -78,7 +78,7 @@ jobs:
       - name: Build (musl via cargo-zigbuild)
         if: runner.os == 'Linux' && contains(matrix.target, 'musl')
         shell: bash
-        run: cargo zigbuild --release --target ${{ matrix.target }} -p buran -p buran-tui
+        run: cargo zigbuild --release --target ${{ matrix.target }} -p buran-agent -p buran-tui
 
       - name: Build
         if: runner.os != 'Linux' || !contains(matrix.target, 'musl')
@@ -87,7 +87,7 @@ jobs:
           # gnu cross targets: point rust at the GNU cross linker.
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.target }} -p buran -p buran-tui
+        run: cargo build --release --target ${{ matrix.target }} -p buran-agent -p buran-tui
 
       - name: Package
         shell: bash

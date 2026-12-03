@@ -37,6 +37,40 @@ pub struct PickerCatalog {
     pub hidden: usize,
 }
 
+/// The hub-backed catalog (Task 12): `_buran/hubListSessions` rows mapped
+/// into picker rows. Same split rule as `catalog`: loadable = this
+/// directory (`session/load` is cwd-pinned agent-side), everything else a
+/// hidden count. Hub rows carry no title/timestamp (the registry stores
+/// id/cwd/state only), so the title falls back to the id and the age cell
+/// stays blank — recognition by id is what the hub offers today; when the
+/// registry grows titles this mapping picks them up.
+pub fn hub_catalog(
+    rows: &[crate::acp_client::HubSessionRow],
+    here: &Path,
+) -> (Vec<SessionRow>, usize) {
+    let mut loadable = Vec::new();
+    let mut hidden = 0usize;
+    let mut sorted = rows.to_vec();
+    // Ids sort chronologically — agent transcript ids are uuidv7 (the
+    // store mints `Uuid::now_v7`), so lexicographic == chronological;
+    // newest first.
+    sorted.sort_by(|a, b| b.id.cmp(&a.id));
+    for row in sorted {
+        let cwd = PathBuf::from(&row.cwd);
+        if cwd == here {
+            loadable.push(SessionRow {
+                id: row.id.clone(),
+                title: None,
+                started_at: String::new(),
+                cwd,
+            });
+        } else {
+            hidden += 1;
+        }
+    }
+    (loadable, hidden)
+}
+
 /// First user message, one line, ellipsis-capped. Same rule as
 /// `buran::store::session_title`.
 pub fn session_title(raw: &str, max: usize) -> String {
@@ -76,7 +110,8 @@ pub fn relative_age(started_at: &str, now_unix: u64) -> String {
 /// Scans `root` for `*.jsonl`, keeps rows whose cwd equals `here`, counts
 /// the rest. Newest first (uuidv7 stem order, reversed). A file whose head
 /// is not metadata is skipped: it cannot be loaded, and listing it would
-/// offer a row that errors.
+/// offer a row that errors. Filenames are uuidv7 transcripts (the store
+/// mints `Uuid::now_v7`), so stem order is chronological.
 pub fn catalog(root: &Path, here: &Path) -> PickerCatalog {
     let mut loadable = Vec::new();
     let mut hidden = 0usize;

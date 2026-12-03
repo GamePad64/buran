@@ -1,6 +1,6 @@
 [package]
 name = "buran-tui"
-version = "1.11.0"
+version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
@@ -15,11 +15,28 @@ thiserror.workspace = true
 clap.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-agent-client-protocol = { version = "5", features = ["stdio", "process"] }
+# default-features = false: feature unification would force the sibling
+# connectome deps to compile under --no-default-features (ADR 0016).
+buran-hub-client = { path = "../buran-hub-client", default-features = false }
+# Feature-gated sibling dep (ADR 0016): the QR renderer only renders when
+# the hub announced a connectome link.
+buran-connectome = { path = "../buran-connectome", optional = true }
+
+[features]
+default = ["connectome"]
+connectome = ["dep:buran-connectome"]
+
+[dependencies.ratatui]
+version = "0.30"
 # TestBackend (render tests) ships unconditionally in 0.30 via ratatui-core.
-ratatui = "0.30"
-crossterm = "0.29"
+
+[dependencies.crossterm]
+version = "0.29"
 
 [dev-dependencies]
 tempfile = "3"
 serde_json.workspace = true
+# default-features = false: default-on here would force the sibling connectome
+# deps to compile under `cargo test --workspace --no-default-features`,
+# defeating the no-sibling CI path (ADR 0016).
+buran-hub = { path = "../buran-hub", default-features = false }

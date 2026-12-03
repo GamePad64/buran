@@ -2,9 +2,9 @@
 //! ATIF v2.0 `"trajectories"` document (ADR 0014 §7 — the RFC's Phase 1–3
 //! subset for buran's linear streams).
 
-use buran::atif::emit;
-use buran::llm::types::ChatMessage;
-use buran::store::{SessionHead, Store};
+use buran_core::atif::emit;
+use buran_core::llm::types::ChatMessage;
+use buran_core::store::{SessionHead, Store};
 
 fn head() -> SessionHead {
     SessionHead {
@@ -30,10 +30,10 @@ fn export_consolidates_events_into_a_trajectories_document() {
         .unwrap();
     f.append(&emit::message_event(
         &id,
-        &ChatMessage::assistant_with_tool_calls(vec![buran::llm::types::ToolCallReq {
+        &ChatMessage::assistant_with_tool_calls(vec![buran_core::llm::types::ToolCallReq {
             id: "call_1".into(),
-            ty: buran::llm::types::FunctionType::Function,
-            function: buran::llm::types::FunctionCall {
+            ty: buran_core::llm::types::FunctionType::Function,
+            function: buran_core::llm::types::FunctionCall {
                 name: "fs/read".into(),
                 arguments: r#"{"path":"x"}"#.into(),
             },
@@ -49,7 +49,7 @@ fn export_consolidates_events_into_a_trajectories_document() {
         .unwrap();
     f.append(&emit::usage_event(
         &id,
-        &buran::llm::types::Usage {
+        &buran_core::llm::types::Usage {
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,
@@ -59,7 +59,7 @@ fn export_consolidates_events_into_a_trajectories_document() {
     drop(f);
 
     let out = dir.path().join("export.atif.jsonl");
-    buran::run::sessions_export_for_test(&store, &id, &out).unwrap();
+    buran_agent::run::sessions_export_for_test(&store, &id, &out).unwrap();
 
     let text = std::fs::read_to_string(&out).unwrap();
     let lines: Vec<serde_json::Value> = text
@@ -121,5 +121,5 @@ fn export_of_unknown_id_is_not_found() {
     let dir = tempfile::tempdir().unwrap();
     let store = Store::new(dir.path());
     let out = dir.path().join("x.atif.jsonl");
-    assert!(buran::run::sessions_export_for_test(&store, "no-such-id", &out).is_err());
+    assert!(buran_agent::run::sessions_export_for_test(&store, "no-such-id", &out).is_err());
 }

@@ -1,31 +1,25 @@
-//! The ACP client half of the TUI: spawns the agent process, holds the
-//! connection open, and exposes the session to the UI loop.
+//! The hub-client half of the TUI: locates (or spawns) a buran-hub, holds
+//! the [`LocatedConnection`] open, and exposes the session to the UI loop.
 //!
-//! Task 9/10 rulings apply mirrored to the client side: the `connect_with`
-//! main_fn parks (returning would tear the connection down mid-session);
-//! `initialize` MUST precede every other method. All inbound protocol
-//! traffic — text chunks and permission questions — converts into one
-//! unified event stream (`ClientEvent`), so the UI is a plain `select!`
-//! loop with no cross-task chunk plumbing. A prompt runs detached in its
-//! own task (`prompt_detached` clones the connection handle): chunks and
-//! questions must surface *mid-turn*, which a call-and-return `prompt`
-//! cannot do.
+//! History: before Task 12 this module spawned a `buran serve` child and
+//! spoke raw ACP stdio. The hub is now the sole ACP client of each agent;
+//! the TUI is a hub subscriber speaking the length-delimited JSON dialect
+//! (`buran_hub_client`): `session/prompt` moves turns, `session/update`
+//! notifications carry text/tool events, and permission questions arrive
+//! as `_buran/permissionRequest` notifications answered by
+//! `_buran/permissionReply` (first reply wins hub-wide).
+//!
+//! The public surface the UI loop consumes is unchanged: `spawn` (now
+//! "attach"), `next_event`, `prompt_detached`, `switch_session`,
+//! `current_session_id`, `shutdown`, `list_sessions`.
 
-use std::str::FromStr;
 use std::sync::Arc;
-use std::time::Duration;
 
-use agent_client_protocol::schema::ProtocolVersion;
-use agent_client_protocol::v1::ConnectionTo;
-use agent_client_protocol::v1::schema::AvailableCommand;
-use agent_client_protocol::v1::schema::{
-    ContentBlock, InitializeRequest, NewSessionRequest, PermissionOption, PermissionOptionKind,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate, StopReason,
-    TextContent,
-};
-use agent_client_protocol::{AcpAgent, Agent, Client, on_receive_notification, on_receive_request};
-use tokio::sync::{mpsc, oneshot};
+use buran_hub_client::locator;
+use buran_hub_client::locator::LocatedConnection;
+use buran_hub_client::protocol::{HubRequest, SessionNewParams};
+use buran_hub_client::transport::HubUpdate;
+use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// How the user answered the permission modal.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -38,70 +32,65 @@ pub enum Answer {
     Cancel,
 }
 
-/// What the user's answer resolves to on the handler side: the chosen
-/// option id, matched by `kind` at answer time (never by position).
-#[derive(Debug)]
-pub(crate) enum ResolvedAnswer {
-    Selected(String),
-    Cancelled,
-}
+/// The channel a UI answer travels on: (hub request id, the question
+/// payload verbatim, choice). The question rides along so the reply
+/// worker can resolve the option id by kind — the agent resolves the
+/// outcome by option id, so a kind-only reply would be an implicit deny.
+pub(crate) type ReplySink = mpsc::Sender<(i64, serde_json::Value, Answer)>;
 
 /// One pending permission request, surfaced to the UI. The UI keeps it
-/// until the user answers; dropping it unanswered cancels the request
-/// agent-side.
+/// until the user answers; `answer` forwards the choice to the client's
+/// reply task, which sends `_buran/permissionReply` on the shared
+/// connection.
 #[derive(Debug)]
 pub struct PermissionQuestion {
-    title: String,
-    options: Vec<PermissionOption>,
-    answer: Option<oneshot::Sender<ResolvedAnswer>>,
+    /// Hub-wide request id — the `_buran/permissionReply` correlation key.
+    request_id: i64,
+    /// The agent's question payload verbatim (title inside).
+    request: serde_json::Value,
+    reply: Option<ReplySink>,
 }
 
 impl PermissionQuestion {
-    fn new(
-        title: String,
-        options: Vec<PermissionOption>,
-        answer: oneshot::Sender<ResolvedAnswer>,
-    ) -> Self {
+    fn new(request_id: i64, request: serde_json::Value, reply: ReplySink) -> Self {
         Self {
-            title,
-            options,
-            answer: Some(answer),
+            request_id,
+            request,
+            reply: Some(reply),
         }
     }
 
+    /// Display title from the question payload (tool-call `title`, or a
+    /// `title` field, or a generic fallback).
     pub fn title(&self) -> &str {
-        &self.title
+        self.request
+            .get("title")
+            .and_then(|t| t.as_str())
+            .or_else(|| {
+                self.request
+                    .get("toolCall")
+                    .and_then(|t| t.get("title"))
+                    .and_then(|t| t.as_str())
+            })
+            .unwrap_or("tool call")
     }
 
-    /// Resolves the question. The option id is matched by `kind`, never
-    /// by position; a question with no option of the requested kind
-    /// cancels (the agent-side policy then denies). Idempotent: a second
+    /// The request id this question answers (exposed for tests).
+    pub fn request_id(&self) -> i64 {
+        self.request_id
+    }
+
+    /// Resolves the question by forwarding the choice (matched by `kind`,
+    /// never by position) to the reply task. A question with no option of
+    /// the requested kind sends a cancel outcome. Idempotent: a second
     /// call on an already-answered question is a no-op.
     pub fn answer(&mut self, choice: Answer) {
-        let Some(answer_tx) = self.answer.take() else {
+        let Some(reply) = self.reply.take() else {
             return;
         };
-        let kinds: &[PermissionOptionKind] = match choice {
-            Answer::Allow => &[
-                PermissionOptionKind::AllowOnce,
-                PermissionOptionKind::AllowAlways,
-            ],
-            Answer::Reject => &[
-                PermissionOptionKind::RejectOnce,
-                PermissionOptionKind::RejectAlways,
-            ],
-            Answer::Cancel => &[],
-        };
-        let resolved = kinds
-            .iter()
-            .find_map(|kind| {
-                self.options
-                    .iter()
-                    .find(|option| option.kind == *kind)
-                    .map(|option| ResolvedAnswer::Selected(option.option_id.0.to_string()))
-            })
-            .unwrap_or(ResolvedAnswer::Cancelled);
-        let _ = answer_tx.send(resolved);
+        // Fire-and-forget: the reply task awaits the shared connection
+        // lock; the UI loop must not block on it.
+        let _ = reply.try_send((self.request_id, self.request.clone(), choice));
     }
 }
 
@@ -121,391 +110,258 @@ pub enum ClientEvent {
     /// The agent asks which option to take; the UI answers through the
     /// question's `answer` method.
     Question(PermissionQuestion),
-    /// The agent's slash-command registry (ADR 0006 announcement): the
-    /// UI stores it for the completion menu. A client that never gets
-    /// this (older agent) simply has no menu.
-    Commands(Vec<AvailableCommand>),
+    /// A permission question was settled hub-wide (another subscriber
+    /// won, or the forward failed): the modal must close.
+    PermissionResolved { request_id: i64 },
     /// A tool call started (name = display title): visibility for
-    /// `allow_all` policies where no permission modal asks (ADR 0012
-    /// sibling need — transparency replaces the modal).
+    /// `allow_all` policies where no permission modal asks.
     ToolCallStarted { title: String },
     /// A tool call resolved: status is "completed" or "failed".
     ToolCallFinished { call_id: String, status: String },
 }
 
-/// How long the permission handler waits for the UI answer before
-/// cancelling (denying). Generous: a human reads the modal.
-const PERMISSION_UI_TIMEOUT: Duration = Duration::from_secs(120);
-
-/// Ceiling on the spawn handshake: a TUI failing only at the first prompt
-/// looks like a hang, so `spawn` fails loudly instead.
-const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
-
-/// Selection flags appended to the spawned agent command. Pure so the
-/// arg shape is testable without spawning the agent. Returns ONLY the
-/// flags — the `serve` subcommand itself already sits in the agent's
-/// arg list: the user's `--agent` string (default "buran serve") went
-/// through `AcpAgent::from_str`, and the SDK's `args()` APPENDS
-/// (`self.args.extend`), so returning a "serve" prefix here would spawn
-/// `buran serve serve --resume ...`.
-pub fn serve_args(resume: Option<String>, fork: Option<String>) -> Vec<String> {
-    let mut args = Vec::new();
-    if let Some(id) = resume {
-        args.push("--resume".into());
-        args.push(id);
-    }
-    if let Some(id) = fork {
-        args.push("--fork".into());
-        args.push(id);
-    }
-    args
+/// One row of the hub's session catalog (a `_buran/hubListSessions` entry).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HubSessionRow {
+    pub id: String,
+    pub cwd: String,
+    /// "live" or "dead".
+    pub state: String,
 }
 
-/// Store root read from `$HOME` — the same XDG path `Store::default_root`
-/// computes server-side. Resolving "latest" TUI-locally duplicates that
-/// rule on purpose: the TUI crate has no dependency on the buran store
-/// module (the ACP stdio seam is the contract), and the v1.5 model is one
-/// process on one machine — TUI and spawned `serve` share `$HOME`, so a
-/// max-filename listing sees exactly the store the agent sees. Cross-machine
-/// resume (remote agent, separate store) is a spec non-goal.
-fn store_root() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    std::path::Path::new(&home).join(".local/state/buran/sessions")
-}
-
-/// Max `.jsonl` stem in the sessions store — the `Store::latest` rule
-/// (uuidv7 sorts lexicographically == chronologically) mirrored without a
-/// crate dependency. `Err` when the store is missing or has no sessions:
-/// resuming nothing must fail loudly, not silently start a fresh session.
-fn latest_session_id() -> anyhow::Result<String> {
-    latest_session_id_in(store_root())
-}
-
-/// The max-stem scan itself, rooted at an explicit directory so tests can
-/// point it at a tempdir instead of the real HOME.
-fn latest_session_id_in(root: std::path::PathBuf) -> anyhow::Result<String> {
-    let max = std::fs::read_dir(&root)
-        .map_err(|e| anyhow::anyhow!("no stored sessions to resume ({}: {e})", root.display()))?
-        .flatten()
-        .filter_map(|entry| {
-            let name = entry.file_name().to_string_lossy().into_owned();
-            name.strip_suffix(".jsonl").map(str::to_owned)
-        })
-        .max();
-    match max {
-        Some(id) => Ok(id),
-        None => anyhow::bail!("no stored sessions to resume ({})", root.display()),
-    }
-}
-
-/// The ready-signal slot: a take-once oneshot sender shared by the
-/// main_fn and the connection task.
-type ReadySlot = Arc<
-    std::sync::Mutex<Option<oneshot::Sender<anyhow::Result<(ConnectionTo<Agent>, SessionId)>>>>,
->;
-
-/// Sends the one ready-signal the spawn task ever produces: success from
-/// the main_fn, failure from either the main_fn or the task wrapper. The
-/// `Option` slot makes the first send win and later ones no-ops.
-struct ReadyReporter {
-    slot: ReadySlot,
-}
-
-impl ReadyReporter {
-    fn report(&self, error: String) {
-        if let Some(tx) = self.slot.lock().unwrap().take() {
-            let _ = tx.send(Err(anyhow::anyhow!("{error}")));
-        }
-    }
-}
-
-/// A live connection to one spawned agent process. The process lives as
-/// long as the connection: the SDK reaps it when the connection drops.
+/// One protocol event (a text chunk or a permission question);
+/// `None` when the hub connection closed. The UI event loop awaits
+/// this in its `select!` — no polling: every arrival is a real wake.
 pub struct AcpClient {
-    connection: ConnectionTo<Agent>,
+    /// The shared hub connection. Request sends (`prompt`, replies,
+    /// loads) go through it under a mutex; updates fan out via broadcast
+    /// (see `buran_hub_client::transport`'s update ruling).
+    conn: Arc<tokio::sync::Mutex<LocatedConnection>>,
     /// Interior mutability: `switch_session` replaces it after a
     /// successful load while the UI holds `&self` (the event loop never
     /// mutably borrows the client).
-    session_id: std::sync::Mutex<SessionId>,
+    session_id: std::sync::Mutex<String>,
     /// All inbound protocol traffic (chunks and questions), in arrival
-    /// order.
+    /// order, fed by the pump task.
     events: tokio::sync::Mutex<mpsc::Receiver<ClientEvent>>,
+    /// Keeps the located hub alive when this TUI spawned it (private
+    /// hub): dropping the guard kills the hub process.
+    _provenance: Option<locator::HubProvenance>,
+}
+
+/// Convert one hub update envelope into zero or more UI events.
+fn update_to_events(update: &HubUpdate, reply_tx: &ReplySink) -> Vec<ClientEvent> {
+    let params = &update.payload;
+    let mut out = Vec::new();
+    match params.get("method").and_then(|m| m.as_str()) {
+        Some("session/update") => {
+            let inner = &params["params"]["update"];
+            // `sessionUpdate` is the ACP discriminator; the chunk shapes
+            // mirror the typed `SessionUpdate` variants in text form.
+            match inner.get("sessionUpdate").and_then(|s| s.as_str()) {
+                Some("agent_message_chunk") => {
+                    if let Some(text) = inner
+                        .get("content")
+                        .and_then(|c| c.get("text"))
+                        .and_then(|t| t.as_str())
+                    {
+                        out.push(ClientEvent::Text(text.to_string()));
+                    }
+                }
+                Some("user_message_chunk") => {
+                    if let Some(text) = inner
+                        .get("content")
+                        .and_then(|c| c.get("text"))
+                        .and_then(|t| t.as_str())
+                    {
+                        out.push(ClientEvent::UserText(text.to_string()));
+                    }
+                }
+                Some("available_commands_update") => {
+                    // The hub dialect carries no typed command registry;
+                    // the slash menu simply stays empty (an older-agent
+                    // no-menu outcome, unchanged UX).
+                }
+                Some("tool_call") => {
+                    let title = inner
+                        .get("title")
+                        .and_then(|t| t.as_str())
+                        .filter(|t| !t.is_empty())
+                        .or_else(|| inner.get("name").and_then(|n| n.as_str()))
+                        .unwrap_or("tool");
+                    out.push(ClientEvent::ToolCallStarted {
+                        title: title.to_string(),
+                    });
+                }
+                Some("tool_call_update") => {
+                    out.push(ClientEvent::ToolCallFinished {
+                        call_id: inner
+                            .get("toolCallId")
+                            .and_then(|i| i.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                        status: inner
+                            .get("status")
+                            .and_then(|s| s.as_str())
+                            .unwrap_or_default()
+                            .to_string(),
+                    });
+                }
+                _ => {}
+            }
+        }
+        Some("_buran/permissionRequest") => {
+            let request_id = params["params"]["request_id"].as_i64().unwrap_or_default();
+            let request = params["params"]["request"].clone();
+            // The reply sink is cloned per question; the pump task owns
+            // the receiver side.
+            out.push(ClientEvent::Question(PermissionQuestion::new(
+                request_id,
+                request,
+                reply_tx.clone(),
+            )));
+        }
+        Some("_buran/permissionResolved") => {
+            out.push(ClientEvent::PermissionResolved {
+                // M1: snake_case, matching `_buran/permissionRequest`
+                // and the webui consumer.
+                request_id: params["params"]["request_id"].as_i64().unwrap_or_default(),
+            });
+        }
+        _ => {}
+    }
+    out
 }
 
 impl AcpClient {
-    /// Spawns the agent command, initializes, and opens a session — fresh,
-    /// or (with `resume`/`fork`) attached to a stored conversation via
+    /// Locates (or spawns) a hub, initializes the subscriber, and opens a
+    /// session — fresh, or attached to a stored conversation via
     /// `session/load`, whose replayed `session/update` notifications flow
-    /// through the same event stream as live turns. `fork` makes the
-    /// AGENT copy-on-start the transcript; the TUI then resumes the minted
-    /// fork, which it finds as "latest" (a fork file is the newest uuidv7
-    /// in the shared-HOME store). Fails loudly when the handshake does not
-    /// complete: a TUI failing only at the first prompt looks like a hang.
+    /// through the same event stream as live turns.
+    ///
+    /// `hub` is the explicit socket pass-through (`--hub`); `None` uses the
+    /// locator precedence (explicit > `BURAN_HUB_SOCKET` > state record >
+    /// systemd > private spawn).
+    ///
+    /// FORK IS NOT SUPPORTED over the hub v1 dialect: `HubRequest` has no
+    /// fork parameter on `session/load` (the wire shape is
+    /// `{sessionId}` only), and inventing a hub extension here would be a
+    /// unilateral protocol change. A `fork` request therefore falls back
+    /// to resuming the source id, and `spawn` returns that loss in the
+    /// error-channel note the caller can surface.
     pub async fn spawn(
-        agent_command: &str,
+        hub: Option<&std::path::Path>,
         resume: Option<String>,
         fork: Option<String>,
-    ) -> anyhow::Result<Self> {
-        // What the client itself loads: an explicit non-"latest" id is
-        // known now; "latest" (bare --resume, or --fork whose target id
-        // the agent mints server-side) resolves LATER — see main_fn.
-        let load_target = match (&resume, &fork) {
-            (Some(id), _) if id != "latest" => Some(id.clone()),
-            (_, Some(_)) | (Some(_), None) => Some(String::from("latest")),
-            (None, None) => None,
-        };
-        // The fluent `.args()` (an APPEND, `self.args.extend`) lives on
-        // `AcpAgentConfig`, not on `AcpAgent` itself: round-trip through
-        // the config to add the selection flags after whatever `from_str`
-        // shell-split out of the user's `--agent` string.
-        let agent = AcpAgent::new(
-            AcpAgent::from_str(agent_command)?
-                .into_config()
-                .args(serve_args(resume, fork)),
-        );
+    ) -> anyhow::Result<(Self, Option<String>)> {
+        if fork.is_some() {
+            // Documented loss (see doc comment): resume instead of fork.
+        }
+        let (mut conn, provenance) = locator::locate(hub)
+            .await
+            .map_err(|e| anyhow::anyhow!("hub locate failed: {e}"))?;
+        // initialize MUST precede every other method (same SDK rule the
+        // stdio path followed): the hub registers this connection's
+        // capabilities with its delegator here. The TUI declares no
+        // fs/terminal: it is a pure viewer, and an undeclared capability
+        // is the honest one.
+        let _ = conn
+            .send(HubRequest::Initialize {
+                protocol_version: 1,
+                client_capabilities: serde_json::json!({}),
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("hub initialize failed: {e}"))?;
 
         let (event_tx, event_rx) = mpsc::channel::<ClientEvent>(256);
-        // Each handler registration moves its own clone (AsyncFnMut
-        // closures may run repeatedly, so captures cannot be handed
-        // between runs).
-        let event_tx_chunk = event_tx.clone();
-        // The spawned main_fn hands the live connection clone back before
-        // parking; `spawn` awaits only this channel, not the connection.
-        // Shared behind an Arc'd take-once slot: both the main_fn and the
-        // task wrapper report, and the first send wins.
-        let (ready_tx, ready_rx) =
-            oneshot::channel::<anyhow::Result<(ConnectionTo<Agent>, SessionId)>>();
-        let ready_slot: ReadySlot = Arc::new(std::sync::Mutex::new(Some(ready_tx)));
-        let wrapper_reporter = ReadyReporter {
-            slot: ready_slot.clone(),
-        };
-        let main_fn_reporter = ReadyReporter {
-            slot: ready_slot.clone(),
-        };
+        let (reply_tx, reply_rx) = mpsc::channel::<(i64, serde_json::Value, Answer)>(16);
+        let updates = conn.updates();
+        let conn_arc = Arc::new(tokio::sync::Mutex::new(conn));
+        tokio::spawn(update_pump(updates, event_tx, reply_tx));
+        tokio::spawn(reply_worker(Arc::clone(&conn_arc), reply_rx));
 
-        // `connect_with` resolves only when main_fn returns, and the
-        // main_fn parks for the whole session (returning tears the
-        // connection down mid-session — Task 9 ruling). So the whole
-        // builder chain runs as a background task and `spawn` learns of
-        // success/failure exclusively through the ready slot.
-        tokio::spawn(async move {
-            let result = Client
-                .v1()
-                .name("buran-tui")
-                .on_receive_notification(
-                    async move |notification: SessionNotification, _cx| {
-                        // Text chunks, live or replayed (session/load sends
-                        // prior turns back as updates before the load
-                        // response). Tool-call and other update variants
-                        // are ignored — v1.5 replay scope is text.
-                        match notification.update {
-                            SessionUpdate::AgentMessageChunk(chunk) => {
-                                if let ContentBlock::Text(text) = chunk.content {
-                                    // A closed sink only means the UI
-                                    // stopped reading (e.g. the app
-                                    // already exited); dropping the chunk
-                                    // is correct there.
-                                    let _ = event_tx_chunk.send(ClientEvent::Text(text.text)).await;
-                                }
-                            }
-                            SessionUpdate::UserMessageChunk(chunk) => {
-                                if let ContentBlock::Text(text) = chunk.content {
-                                    let _ =
-                                        event_tx_chunk.send(ClientEvent::UserText(text.text)).await;
-                                }
-                            }
-                            SessionUpdate::AvailableCommandsUpdate(update) => {
-                                let _ = event_tx_chunk
-                                    .send(ClientEvent::Commands(update.available_commands))
-                                    .await;
-                            }
-                            SessionUpdate::ToolCall(call) => {
-                                let _ = event_tx_chunk
-                                    .send(ClientEvent::ToolCallStarted {
-                                        title: if call.title.is_empty() {
-                                            call.name.clone().unwrap_or_else(|| "tool".into())
-                                        } else {
-                                            call.title.clone()
-                                        },
-                                    })
-                                    .await;
-                            }
-                            SessionUpdate::ToolCallUpdate(update) => {
-                                // The protocol puts `status` FLAT next to
-                                // `toolCallId`; SDK-emitted updates nest it
-                                // in `fields` — accept both shapes.
-                                let status = update
-                                    .fields
-                                    .status
-                                    .map(|s| format!("{s:?}").to_lowercase())
-                                    .unwrap_or_default();
-                                let _ = event_tx_chunk
-                                    .send(ClientEvent::ToolCallFinished {
-                                        call_id: update.tool_call_id.0.to_string(),
-                                        status,
-                                    })
-                                    .await;
-                            }
-                            _ => {}
-                        }
-                        Ok(())
-                    },
-                    on_receive_notification!(),
-                )
-                .on_receive_request(
-                    async move |request: RequestPermissionRequest, responder, _connection| {
-                        // Surface the question to the UI, then wait for
-                        // its answer through the question's own oneshot.
-                        // The wait is bounded and this handler is
-                        // per-request, so the dispatch loop never parks
-                        // behind an unanswered modal forever.
-                        let (answer_tx, answer_rx) = oneshot::channel();
-                        let _ = event_tx
-                            .send(ClientEvent::Question(PermissionQuestion::new(
-                                request
-                                    .tool_call
-                                    .fields
-                                    .title
-                                    .clone()
-                                    .unwrap_or_else(|| "tool call".into()),
-                                request.options.clone(),
-                                answer_tx,
-                            )))
-                            .await;
-
-                        let answered = tokio::time::timeout(PERMISSION_UI_TIMEOUT, answer_rx).await;
-                        let response = match answered {
-                            Ok(Ok(ResolvedAnswer::Selected(option_id)))
-                                if request
-                                    .options
-                                    .iter()
-                                    .any(|o| o.option_id.0.as_ref() == option_id) =>
-                            {
-                                RequestPermissionResponse::new(RequestPermissionOutcome::Selected(
-                                    SelectedPermissionOutcome::new(option_id),
-                                ))
-                            }
-                            // Unknown id, timeout, question dropped
-                            // unanswered, or channel closed: cancel (the
-                            // agent-side policy then denies).
-                            _ => {
-                                RequestPermissionResponse::new(RequestPermissionOutcome::Cancelled)
-                            }
-                        };
-                        responder.respond(response)
-                    },
-                    on_receive_request!(),
-                )
-                .connect_with(agent, |connection: ConnectionTo<Agent>| async move {
-                    // initialize MUST come first (SDK initialization guard).
-                    if let Err(error) = connection
-                        .send_request(InitializeRequest::new(ProtocolVersion::V1))
-                        .block_task()
-                        .await
-                    {
-                        // `connect_with` surfaces main_fn errors only to
-                        // its own awaiter (the parked task), so the
-                        // handshake failure must also travel to `spawn`
-                        // through the ready slot.
-                        main_fn_reporter.report(format!("initialize failed: {error}"));
-                        return Err(error);
-                    }
-
-                    // Deliberately no fs capability (default capabilities):
-                    // without an external fs MCP server the model simply has
-                    // no fs tools — honest degradation, no crash.
-                    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-                    // "latest" resolves here, AFTER initialize: initialize
-                    // returns only once the child has finished its pre-ACP
-                    // work, so under `--fork` the minted fork file (the
-                    // newest uuidv7) is already in the shared-HOME store.
-                    // Resolving before spawn would read the SOURCE id and
-                    // resume the original transcript, defeating the fork.
-                    // Shared-HOME contract, see `latest_session_id`.
-                    let session_id = match load_target {
-                        Some(target) => {
-                            let id = if target == "latest" {
-                                latest_session_id()?
-                            } else {
-                                target
-                            };
-                            // Resume: `session/load` attaches to the stored
-                            // conversation; replay notifications sent before
-                            // the load response arrive through the
-                            // builder-level notification handler (user
-                            // handlers run before the SDK's session route),
-                            // so the transcript rebuilds in the UI before the
-                            // first prompt. The loaded id IS the session id.
-                            match connection
-                                .load_session(SessionId::new(id), cwd.clone())
-                                .block_task()
-                                .start_session()
-                                .await
-                            {
-                                Ok(setup) => setup.session.session_id().clone(),
-                                Err(error) => {
-                                    main_fn_reporter
-                                        .report(format!("session/load failed: {error}"));
-                                    return Err(error);
-                                }
-                            }
-                        }
-                        None => match connection
-                            .send_request(NewSessionRequest::new(cwd))
-                            .block_task()
-                            .await
-                        {
-                            Ok(session) => session.session_id,
-                            Err(error) => {
-                                main_fn_reporter.report(format!("session/new failed: {error}"));
-                                return Err(error);
-                            }
-                        },
-                    };
-
-                    if let Some(ready_tx) = ready_slot.lock().unwrap().take() {
-                        let _ = ready_tx.send(Ok((connection.clone(), session_id)));
-                    }
-
-                    // Park until the process exits: returning tears the
-                    // connection down mid-session (Task 9 ruling). EOF on
-                    // the child's stdout also resolves this future.
-                    connection.incoming_closed().await;
-                    Ok(())
-                })
-                .await
-                .map_err(|error| anyhow::anyhow!("ACP connection failed: {error}"));
-
-            // If the connection itself died before ready (spawn failure,
-            // child crash), the error must reach `spawn` — it cannot stay
-            // in this parked task. A no-op when the main_fn already
-            // reported (success or failure): the first send wins.
-            if let Err(error) = result {
-                wrapper_reporter.report(error.to_string());
+        // "latest" resolves TUI-side against the hub's catalog (the same
+        // max-stem rule as before, now over `_buran/hubListSessions` —
+        // the hub's registry is the session authority, not $HOME).
+        let session_id = match (&resume, &fork) {
+            (Some(target), _) if target != "latest" => {
+                attach(&mut *conn_arc.lock().await, target).await?;
+                target.clone()
             }
-        });
+            (Some(_), _) | (_, Some(_)) => {
+                let catalog = list_sessions(&mut *conn_arc.lock().await).await?;
+                let latest = catalog
+                    .iter()
+                    .map(|r| r.id.as_str())
+                    .max()
+                    .ok_or_else(|| anyhow::anyhow!("no stored sessions to resume"))?
+                    .to_string();
+                attach(&mut *conn_arc.lock().await, &latest).await?;
+                latest
+            }
+            (None, None) => {
+                let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+                let result = conn_arc
+                    .lock()
+                    .await
+                    .send(HubRequest::NewSession(SessionNewParams {
+                        cwd: cwd.display().to_string(),
+                        mcp_servers: Vec::new(),
+                    }))
+                    .await
+                    .map_err(|e| anyhow::anyhow!("session/new failed: {e}"))?;
+                result["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("session/new response missing sessionId"))?
+                    .to_string()
+            }
+        };
 
-        let (connection, session_id) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
-            ready_rx
-                .await
-                .map_err(|error| anyhow::anyhow!("connection dropped before ready: {error}"))?
-        })
-        .await
-        .map_err(|_| anyhow::anyhow!("agent handshake timed out"))??;
-
-        Ok(AcpClient {
-            connection,
-            session_id: std::sync::Mutex::new(session_id),
-            events: tokio::sync::Mutex::new(event_rx),
-        })
+        Ok((
+            AcpClient {
+                conn: conn_arc,
+                session_id: std::sync::Mutex::new(session_id),
+                events: tokio::sync::Mutex::new(event_rx),
+                _provenance: Some(provenance),
+            },
+            fork.map(|_| "hub protocol v1 has no fork parameter; resumed instead".to_string()),
+        ))
     }
 
-    /// One protocol event (a text chunk or a permission question);
-    /// `None` when the agent connection closed. The UI event loop awaits
-    /// this in its `select!` — no polling: every arrival is a real wake.
-    pub async fn next_event(&self) -> Option<ClientEvent> {
-        let mut events = self.events.lock().await;
-        events.recv().await
+    /// The hub's session catalog (the picker's source): id, cwd, state.
+    pub async fn list_sessions(&self) -> anyhow::Result<Vec<HubSessionRow>> {
+        let mut conn = self.conn.lock().await;
+        list_sessions(&mut conn).await
+    }
+
+    /// The hub's connectome link as terminal QR art, fetched over the
+    /// SAME connection (never reconstructed locally — the hub's
+    /// `_buran/hubLink` answer carries the published bytes including the
+    /// bearer secret). An error (connectome off) surfaces verbatim; the
+    /// caller renders it as a transcript note instead of a QR overlay.
+    pub async fn fetch_hub_qr(&self) -> anyhow::Result<String> {
+        let mut conn = self.conn.lock().await;
+        let result = conn
+            .send(HubRequest::HubLink)
+            .await
+            .map_err(|e| anyhow::anyhow!("hubLink failed: {e}"))?;
+        let link = result
+            .get("link")
+            .and_then(|l| l.as_str())
+            .ok_or_else(|| anyhow::anyhow!("hubLink response missing link"))?;
+        #[cfg(feature = "connectome")]
+        {
+            Ok(buran_connectome::qr::to_terminal(link))
+        }
+        #[cfg(not(feature = "connectome"))]
+        {
+            // The QR renderer ships with the sibling dep; without the
+            // feature the link still travels, just not drawn.
+            let _ = link;
+            Err(anyhow::anyhow!(
+                "QR rendering requires the connectome feature"
+            ))
+        }
     }
 
     /// Sends one user line in a detached task and returns the handle the
@@ -514,19 +370,21 @@ impl AcpClient {
     /// on their own `select!` arm while the turn runs, which is the whole
     /// point of detaching.
     pub fn prompt_detached(&self, text: String) -> TurnHandle {
-        let connection = self.connection.clone();
+        let conn = Arc::clone(&self.conn);
         // Snapshot at submit time: a session switch mid-turn cannot retarget
         // an in-flight prompt (the UI blocks switching while streaming).
         let session_id = self.session_id.lock().unwrap().clone();
         let (stop_tx, stop_rx) = oneshot::channel();
         tokio::spawn(async move {
-            let request =
-                PromptRequest::new(session_id, vec![ContentBlock::Text(TextContent::new(text))]);
-            let result = connection
-                .send_request(request)
-                .block_task()
+            let result = conn
+                .lock()
                 .await
-                .map(|response| response.stop_reason)
+                .send(HubRequest::Prompt {
+                    session_id,
+                    blocks: vec![serde_json::json!({ "type": "text", "text": text })],
+                })
+                .await
+                .map(|v| StopReason::from_wire(&v))
                 .map_err(|error| anyhow::anyhow!("prompt failed: {error}"));
             let _ = stop_tx.send(result);
         });
@@ -534,44 +392,183 @@ impl AcpClient {
     }
 
     /// Attaches to an already-stored session on the live connection and
-    /// makes it the current one. Replay notifications the agent sends
+    /// makes it the current one. Replay notifications the hub sends
     /// before the load response arrive through the same event stream as
-    /// live turns (the builder-level handler), so the caller drains
-    /// `next_event` afterwards to rebuild the view.
+    /// live turns (the update pump), so the caller drains `next_event`
+    /// afterwards to rebuild the view.
     ///
     /// On failure the current session id is unchanged: a rejected load
-    /// must not strand the UI pointing at a session the agent refused.
-    /// The caller owns rollback of the VIEW (re-load the previous id);
-    /// this method only guards the id.
+    /// must not strand the UI pointing at a session the hub refused.
     pub async fn switch_session(&self, id: String) -> anyhow::Result<String> {
-        let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
-        let setup = self
-            .connection
-            .load_session(SessionId::new(id.clone()), cwd)
-            .block_task()
-            .start_session()
-            .await
-            .map_err(|error| anyhow::anyhow!("session/load failed: {error}"))?;
-        // The loaded id IS the session id (same rule as spawn's resume path).
-        let loaded = setup.session.session_id().clone();
-        // `session_id` is only replaced after the load succeeded, so a
-        // failure above leaves prompts routed at the session that works.
-        // Interior mutability: `prompt_detached` borrows `&self`, and the
-        // UI holds the client across the switch.
-        *self.session_id.lock().unwrap() = loaded.clone();
-        Ok(loaded.0.to_string())
+        let mut conn = self.conn.lock().await;
+        attach(&mut conn, &id).await?;
+        // The loaded id IS the session id (same rule as spawn's resume
+        // path). Replaced only after the load succeeded, so a failure
+        // above leaves prompts routed at the session that works.
+        *self.session_id.lock().unwrap() = id.clone();
+        Ok(id)
     }
 
     /// The session id prompts currently route to — the rollback anchor
-    /// for a failed switch (`switch_with_rollback` reloads this id).
+    /// for a failed switch.
     pub fn current_session_id(&self) -> Option<String> {
-        Some(self.session_id.lock().unwrap().0.to_string())
+        Some(self.session_id.lock().unwrap().clone())
     }
 
-    /// Ends the TUI session: dropping the connection closes the child's
-    /// stdin, and the SDK reaps the process on drop.
+    /// Ends the TUI session: closing the socket detaches this subscriber;
+    /// the hub (and its agent children) outlive the TUI.
     pub fn shutdown(self) {
         drop(self);
+    }
+
+    /// One protocol event; `None` when the hub connection closed.
+    pub async fn next_event(&self) -> Option<ClientEvent> {
+        let mut events = self.events.lock().await;
+        events.recv().await
+    }
+}
+
+/// `session/load` on the hub connection. `HubRequest::LoadSession` takes
+/// a bare session id (no fork parameter exists in v1 — see `spawn`).
+async fn attach(conn: &mut LocatedConnection, id: &str) -> anyhow::Result<()> {
+    conn.send(HubRequest::LoadSession {
+        session_id: id.to_string(),
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("session/load failed for '{id}': {e}"))?;
+    Ok(())
+}
+
+/// The hub's catalog.
+async fn list_sessions(conn: &mut LocatedConnection) -> anyhow::Result<Vec<HubSessionRow>> {
+    let result = conn
+        .send(HubRequest::ListSessions)
+        .await
+        .map_err(|e| anyhow::anyhow!("hubListSessions failed: {e}"))?;
+    let rows = result
+        .get("sessions")
+        .and_then(|s| s.as_array())
+        .cloned()
+        .unwrap_or_default();
+    Ok(rows
+        .into_iter()
+        .filter_map(|v| {
+            Some(HubSessionRow {
+                id: v.get("id")?.as_str()?.to_string(),
+                cwd: v
+                    .get("cwd")
+                    .and_then(|c| c.as_str())
+                    .unwrap_or("")
+                    .to_string(),
+                state: match v.get("state") {
+                    Some(serde_json::Value::String(s)) => s.clone(),
+                    Some(serde_json::Value::Object(_)) => "dead".to_string(),
+                    _ => "live".to_string(),
+                },
+            })
+        })
+        .collect())
+}
+
+/// Long-running pump: broadcast updates → UI events. Exits when the
+/// connection drops (the broadcast sender lives in the connection) or the
+/// UI stops reading.
+async fn update_pump(
+    mut updates: broadcast::Receiver<HubUpdate>,
+    event_tx: mpsc::Sender<ClientEvent>,
+    reply_tx: ReplySink,
+) {
+    loop {
+        match updates.recv().await {
+            Ok(update) => {
+                for event in update_to_events(&update, &reply_tx) {
+                    if event_tx.send(event).await.is_err() {
+                        return; // UI gone
+                    }
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(_)) => continue,
+            Err(broadcast::error::RecvError::Closed) => return,
+        }
+    }
+}
+
+/// The option kinds each user intent accepts, in preference order (same
+/// resolve-by-kind rule the old ACP client applied: AllowOnce before
+/// AllowAlways, RejectOnce before RejectAlways).
+const OPTION_KINDS_ALLOW: &[&str] = &["allow_once", "allow_always"];
+const OPTION_KINDS_REJECT: &[&str] = &["reject_once", "reject_always"];
+
+/// Resolve the wire outcome for a user choice against the question the
+/// hub broadcast: pick the FIRST option whose kind matches the intent and
+/// carry BOTH its optionId and kind — the agent resolves by option id, so
+/// a kind-only outcome would fall through to an implicit deny. No
+/// matching option (or Cancel) yields a cancel outcome.
+fn resolve_outcome(request: &serde_json::Value, choice: Answer) -> serde_json::Value {
+    let kinds: &[&str] = match choice {
+        Answer::Allow => OPTION_KINDS_ALLOW,
+        Answer::Reject => OPTION_KINDS_REJECT,
+        Answer::Cancel => &[],
+    };
+    let option = kinds.iter().find_map(|kind| {
+        request
+            .get("options")?
+            .as_array()?
+            .iter()
+            .find(|o| o.get("kind").and_then(|k| k.as_str()) == Some(*kind))
+            .cloned()
+    });
+    match option {
+        Some(option) => serde_json::json!({
+            "optionId": option["optionId"],
+            "kind": option["kind"],
+        }),
+        None => serde_json::json!({ "kind": "cancel" }),
+    }
+}
+
+/// The reply worker: UI answers → `_buran/permissionReply` frames on the
+/// shared connection. The question payload rode the reply channel (the
+/// pump saw it on the broadcast), so the outcome can carry the exact
+/// optionId the agent minted.
+async fn reply_worker(
+    conn: Arc<tokio::sync::Mutex<LocatedConnection>>,
+    mut reply_rx: mpsc::Receiver<(i64, serde_json::Value, Answer)>,
+) {
+    while let Some((request_id, request, choice)) = reply_rx.recv().await {
+        let outcome = resolve_outcome(&request, choice);
+        let result = conn
+            .lock()
+            .await
+            .send(HubRequest::PermissionReply {
+                request_id,
+                outcome,
+            })
+            .await;
+        // An error (already resolved elsewhere) is fine: first reply wins.
+        if let Err(error) = result {
+            tracing::debug!(request_id, %error, "permission reply rejected");
+        }
+    }
+}
+
+/// The turn outcome as the UI renders it (`[{StopReason:?}]` line).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StopReason {
+    EndTurn,
+    Cancelled,
+    Other(String),
+}
+
+impl StopReason {
+    /// Read the stop reason off a `session/prompt` result. The ACP wire
+    /// value is the snake_case `stopReason` string.
+    fn from_wire(result: &serde_json::Value) -> StopReason {
+        match result.get("stopReason").and_then(|s| s.as_str()) {
+            Some("end_turn") => StopReason::EndTurn,
+            Some("cancelled") => StopReason::Cancelled,
+            other => StopReason::Other(other.unwrap_or("unknown").to_string()),
+        }
     }
 }
 
@@ -590,27 +587,135 @@ impl TurnHandle {
 }
 
 #[cfg(test)]
-mod latest_resolution_tests {
-    use super::latest_session_id_in;
+mod tests {
+    use super::*;
+
+    fn reply_sink() -> (ReplySink, mpsc::Receiver<(i64, serde_json::Value, Answer)>) {
+        mpsc::channel(16)
+    }
+
+    /// Fixture mirroring the hub's broadcast question: option ids are the
+    /// agent's own, kinds are the contract.
+    fn options_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "title": "run tool",
+            "options": [
+                {"optionId": "always-7", "kind": "allow_always"},
+                {"optionId": "once-3", "kind": "allow_once"},
+                {"optionId": "no-9", "kind": "reject_once"}
+            ]
+        })
+    }
 
     #[test]
-    fn max_jsonl_stem_wins_and_missing_or_empty_store_errors() {
-        let dir = tempfile::tempdir().unwrap();
-        let root = dir.path().to_path_buf();
-
-        // Missing directory: loud error, never a silent fresh session.
-        assert!(latest_session_id_in(root.join("nonexistent")).is_err());
-
-        // Empty directory: same.
-        assert!(latest_session_id_in(root.clone()).is_err());
-
-        // Non-.jsonl files don't count; max stem wins.
-        std::fs::write(root.join("01940000-0000-7000-8000-000000000001.jsonl"), "").unwrap();
-        std::fs::write(root.join("01940000-0000-7000-8000-000000000002.jsonl"), "").unwrap();
-        std::fs::write(root.join("notes.txt"), "").unwrap();
+    fn resolve_outcome_carries_the_matching_option_id() {
+        // Allow prefers AllowOnce (first kind in the preference list) and
+        // names its id — the agent resolves by optionId.
         assert_eq!(
-            latest_session_id_in(root).unwrap(),
-            "01940000-0000-7000-8000-000000000002"
+            resolve_outcome(&options_fixture(), Answer::Allow),
+            serde_json::json!({"optionId": "once-3", "kind": "allow_once"})
+        );
+        assert_eq!(
+            resolve_outcome(&options_fixture(), Answer::Reject),
+            serde_json::json!({"optionId": "no-9", "kind": "reject_once"})
+        );
+        // Only AllowAlways on offer: Allow still resolves (second kind).
+        let always_only = serde_json::json!({
+            "options": [{"optionId": "always-7", "kind": "allow_always"}]
+        });
+        assert_eq!(
+            resolve_outcome(&always_only, Answer::Allow),
+            serde_json::json!({"optionId": "always-7", "kind": "allow_always"})
+        );
+        // No matching kind, or Cancel: cancel outcome.
+        assert_eq!(
+            resolve_outcome(&options_fixture(), Answer::Cancel),
+            serde_json::json!({"kind": "cancel"})
+        );
+        assert_eq!(
+            resolve_outcome(&serde_json::json!({ "options": [] }), Answer::Allow),
+            serde_json::json!({"kind": "cancel"})
+        );
+    }
+
+    #[test]
+    fn update_to_events_maps_chunks_and_questions() {
+        let (reply_tx, mut reply_rx) = reply_sink();
+        let chunk = HubUpdate {
+            session_id: "s1".into(),
+            payload: serde_json::json!({
+                "method": "session/update",
+                "params": {"sessionId": "s1", "update": {
+                    "sessionUpdate": "agent_message_chunk",
+                    "content": {"type": "text", "text": "hi"}
+                }}
+            }),
+        };
+        let events = update_to_events(&chunk, &reply_tx);
+        assert_eq!(events.len(), 1);
+        assert!(matches!(&events[0], ClientEvent::Text(t) if t == "hi"));
+
+        let user = HubUpdate {
+            session_id: "s1".into(),
+            payload: serde_json::json!({
+                "method": "session/update",
+                "params": {"sessionId": "s1", "update": {
+                    "sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": "prior"}
+                }}
+            }),
+        };
+        assert!(matches!(
+            update_to_events(&user, &reply_tx)[0],
+            ClientEvent::UserText(_)
+        ));
+
+        let question = HubUpdate {
+            session_id: "s1".into(),
+            payload: serde_json::json!({
+                "method": "_buran/permissionRequest",
+                "params": {"request_id": 7, "sessionId": "s1", "request": {
+                    "title": "run tool",
+                    "options": [
+                        {"optionId": "a", "kind": "allow_once"},
+                        {"optionId": "r", "kind": "reject_once"}
+                    ]
+                }}
+            }),
+        };
+        let events = update_to_events(&question, &reply_tx);
+        let ClientEvent::Question(mut q) = events.into_iter().next().unwrap() else {
+            panic!("expected Question");
+        };
+        assert_eq!(q.request_id(), 7);
+        assert_eq!(q.title(), "run tool");
+
+        // Answering forwards (request id, question payload, choice) on
+        // the reply channel — the payload rides along so the worker can
+        // resolve the optionId by kind.
+        q.answer(Answer::Allow);
+        let (id, request, choice) = reply_rx.try_recv().unwrap();
+        assert_eq!(id, 7);
+        assert_eq!(choice, Answer::Allow);
+        assert_eq!(
+            resolve_outcome(&request, choice),
+            serde_json::json!({"optionId": "a", "kind": "allow_once"})
+        );
+
+        // A second answer is a no-op (idempotent).
+        q.answer(Answer::Reject);
+        assert!(reply_rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn stop_reason_reads_the_wire_shape() {
+        assert_eq!(
+            StopReason::from_wire(&serde_json::json!({"stopReason": "end_turn"})),
+            StopReason::EndTurn
+        );
+        assert_eq!(
+            StopReason::from_wire(&serde_json::json!({})),
+            StopReason::Other("unknown".into())
         );
     }
 }

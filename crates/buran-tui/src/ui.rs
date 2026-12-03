@@ -37,6 +37,8 @@ pub enum Action {
     OpenPicker,
     /// User picked a session in the picker; the loop switches.
     SwitchSession(String),
+    /// The user asked for the hub-link QR overlay.
+    ShowQr,
     /// Nothing (consumed by the view: typing, scrolling, modal answers).
     None,
 }
@@ -94,6 +96,9 @@ pub struct App {
     pub commands: Vec<CommandRow>,
     /// Menu selection while open; `None` = closed.
     pub menu_selected: Option<usize>,
+    /// The hub-link QR overlay (pre-wrapped terminal art lines); `None` =
+    /// closed. Opened with plain `q` on an empty input, closed with Esc.
+    pub qr: Option<Vec<Line<'static>>>,
 }
 
 impl App {
@@ -167,7 +172,7 @@ impl App {
         self.scroll = None;
     }
 
-    fn push_permission(&mut self, question: &PermissionQuestion, outcome: &str) {
+    pub fn push_permission(&mut self, question: &PermissionQuestion, outcome: &str) {
         self.entries.push(Entry::Permission {
             title: question.title().to_string(),
             outcome: outcome.to_string(),
@@ -242,6 +247,13 @@ impl App {
             return Action::None;
         }
 
+        // The QR overlay captures Esc only; every other key closes it so a
+        // stray press cannot double-apply to the input underneath.
+        if self.qr.is_some() {
+            self.qr = None;
+            return Action::None;
+        }
+
         // The picker captures the keyboard while open: navigation and
         // confirm/cancel are its keys; everything else is dropped so a
         // stray character cannot leak into the input buffer of a session
@@ -283,6 +295,11 @@ impl App {
                 }
                 Action::OpenPicker
             }
+            // QR overlay: plain `q` on an EMPTY input only (the same rule
+            // as '/' — typing a bare "q" into a fresh line would otherwise
+            // be hijacked mid-sentence). The loop fetches the hub link and
+            // fills `qr`; see `Step::ShowQr` in main.rs.
+            (_, KeyCode::Char('q')) if !self.streaming && self.input.is_empty() => Action::ShowQr,
             // Slash menu: '/' opens it (empty query = all commands), Tab
             // completes the selected row into the input, Esc closes. The
             // menu only ever shows rows matching the current `/query`, so
@@ -429,6 +446,9 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     render_input(frame, app, input);
     if let Some(picker) = &app.picker {
         render_picker(frame, picker, frame.area());
+    }
+    if let Some(lines) = &app.qr {
+        render_qr(frame, lines, frame.area());
     }
     if let Some(question) = &app.question {
         render_modal(frame, question, frame.area());
@@ -697,6 +717,34 @@ fn render_menu(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(lines), area);
 }
 
+/// The hub-link QR overlay: bordered box centered on screen, sized to the
+/// art (one row per art line). Esc/any key closes (see `App::on_key`).
+fn render_qr(frame: &mut Frame, lines: &[Line<'static>], area: Rect) {
+    let width = lines
+        .iter()
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.chars().count())
+                .sum::<usize>()
+        })
+        .max()
+        .unwrap_or(20) as u16;
+    let height = (lines.len() as u16 + 2).min(area.height);
+    let width = (width + 2).min(area.width);
+    let box_area = Rect {
+        x: area.x + (area.width.saturating_sub(width)) / 2,
+        y: area.y + (area.height.saturating_sub(height)) / 2,
+        width,
+        height,
+    };
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .title(" hub link — scan to attach, any key closes ")
+        .border_style(Style::default().fg(Color::Cyan));
+    frame.render_widget(Paragraph::new(lines.to_vec()).block(block), box_area);
+}
+
 fn render_modal(frame: &mut Frame, question: &PermissionQuestion, area: Rect) {
     // 60% width, centered, at most 7 lines tall.
     let width = (area.width * 3 / 5).max(30).min(area.width);
@@ -842,5 +890,27 @@ mod tests {
         let logical = vec![Line::from("first"), Line::from(""), Line::from("third")];
         let rows = wrap_lines(logical, 10);
         assert_eq!(rows.len(), 3, "an empty logical line is one visual row");
+    }
+
+    /// Task 5: plain `q` on an EMPTY input asks for the hub-link QR (the
+    /// loop fetches it); typing a bare "q" mid-line must NOT be hijacked,
+    /// and any key closes an open overlay.
+    #[test]
+    fn q_key_opens_qr_only_on_empty_input_and_any_key_closes() {
+        let mut app = App::default();
+        assert!(matches!(
+            app.on_key(key(KeyCode::Char('q'))),
+            Action::ShowQr
+        ));
+
+        app.qr = Some(Vec::new());
+        // Esc (or any key) closes the overlay.
+        assert!(matches!(app.on_key(key(KeyCode::Esc)), Action::None));
+        assert!(app.qr.is_none());
+
+        // Non-empty input: `q` is ordinary typing, not the keybinding.
+        app.on_key(key(KeyCode::Char('h')));
+        assert!(matches!(app.on_key(key(KeyCode::Char('q'))), Action::None));
+        assert_eq!(app.input, "hq");
     }
 }

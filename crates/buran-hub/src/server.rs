@@ -1,0 +1,1449 @@
+//! Hub server: unix-socket accept loop speaking the length-delimited JSON
+//! dialect from Task 2 (`buran_hub_client::framing`).
+//!
+//! TRANSPORT RULING (documented per the Task 4 brief): we do NOT use
+//! `agent-client-protocol-http`'s axum server socket here — the v1 hub
+//! dialect is length-delimited JSON over a unix socket, and the client
+//! side (`buran_hub_client::transport::HubConnection`) already speaks
+//! exactly that. Reusing `framing::{read_frame, write_frame}` keeps both
+//! ends on one codec, so the axum HTTP stack would add a transport the
+//! client never speaks. `agent-client-protocol`'s server-side traits sit
+//! on stdio/HTTP line transports and cannot wrap a `UnixStream` framed
+//! this way either; hence a hand-rolled dispatch table over the FIXED
+//! method list, mirroring `HubRequest::method()` names on the wire.
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
+
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::UnixListener;
+use tokio::sync::Mutex;
+
+use buran_hub_client::framing;
+
+use crate::registry::{RegistryHandle, SessionEntry, SessionState};
+use crate::session_mux::AgentLink;
+use crate::state_file;
+
+/// Resurrected agents awaiting `SessionMux::load`'s attach step. The
+/// loader runs inside a closure the mux owns, so it cannot call
+/// `mux.attach` directly; the hand-off is this global take-once slot,
+/// drained by `load` right after the loader returns. Keyed by session
+/// id; the slot is the last-writer-wins merge point for two concurrent
+/// loads of the same id (both children attach the same transcript; the
+/// earlier child is superseded, and its `ChildGuard` kills it when the
+/// mux drops its link).
+static PENDING_LINKS: std::sync::LazyLock<StdMutex<HashMap<String, Arc<dyn AgentLink>>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+/// Take the agent link a successful loader parked for `session_id`
+/// (take-once: a second resurrection of the same id cannot steal it).
+pub fn take_pending_agent(session_id: &str) -> Option<Arc<dyn AgentLink>> {
+    PENDING_LINKS
+        .lock()
+        .expect("pending links lock")
+        .remove(session_id)
+}
+
+/// The mux clone the loader's spawn path uses for the B1 inbound-request
+/// handlers. `HubState::new` builds the loader closure before the mux is
+/// Arc'd, so the Arc is parked here once and taken per spawn. A `None`
+/// (before the slot is set) degrades the inbound-request handlers to
+/// honest errors rather than a panic.
+static MUX_LOADER_SLOT: StdMutex<Option<Arc<crate::session_mux::SessionMux>>> = StdMutex::new(None);
+
+fn set_mux_loader_slot(mux: Arc<crate::session_mux::SessionMux>) {
+    *MUX_LOADER_SLOT.lock().expect("mux slot lock") = Some(mux);
+}
+
+fn take_mux_loader_slot() -> crate::session_mux::SessionMux {
+    let arc = MUX_LOADER_SLOT
+        .lock()
+        .expect("mux slot lock")
+        .as_ref()
+        .expect("mux loader slot set at HubState::new")
+        .clone();
+    (*arc).clone()
+}
+
+/// Server state shared across connection tasks.
+#[derive(Clone)]
+pub struct HubState {
+    pub registry: RegistryHandle,
+    /// Session multiplexer: fan-out, busy prompts, first-wins permissions.
+    pub mux: Arc<crate::session_mux::SessionMux>,
+    /// fs/terminal delegation to capable subscriber clients.
+    pub delegator: Arc<crate::capabilities::Delegator>,
+    /// Whether spawned agents may serve fs from their bundled MCP fallback
+    /// (the buran-core config line) when no delegate exists.
+    pub bundled_fs_fallback: bool,
+    /// The connectome hub link (`_buran/hubLink` answer), set only when
+    /// `--connectome` is on and the node started. `None` → the method
+    /// errors honestly rather than inventing a link (the QR payload must
+    /// be the published bytes, never a reconstruction).
+    pub connectome_link: Option<ConnectomeLinkInfo>,
+}
+
+/// The `_buran/hubLink` payload: the published link verbatim (bearer
+/// secret included — the requester is a subscriber already inside the
+/// trust boundary) and the link's display name.
+#[derive(Debug, Clone)]
+pub struct ConnectomeLinkInfo {
+    pub link: String,
+    pub name: String,
+}
+
+impl HubState {
+    pub fn new(registry: RegistryHandle) -> Self {
+        Self::with_delegator(
+            registry,
+            Arc::new(crate::capabilities::Delegator::new()),
+            true,
+        )
+    }
+
+    /// Explicit constructor (tests inject a delegator; production wires
+    /// the hub's shared one).
+    pub fn with_delegator(
+        registry: RegistryHandle,
+        delegator: Arc<crate::capabilities::Delegator>,
+        bundled_fs_fallback: bool,
+    ) -> Self {
+        let mut mux = crate::session_mux::SessionMux::unattached();
+        // Resurrection seam (Task 9): the loader clones the state's spawn
+        // knobs, reads the registry entry (cwd, agent_bin), spawns a fresh
+        // agent, and attaches it — the mux's `agents` map gains the new
+        // link, so the session's pump feeds the SAME subscribers.
+        let registry_for_load = registry.clone();
+        let delegator_for_load = Arc::clone(&delegator);
+        let fallback_for_load = bundled_fs_fallback;
+        let death_channel = mux.death_sender();
+        // The loader closure is built BEFORE the mux is Arc'd (it belongs
+        // to the mux itself), so the B1 inbound-request handlers get the
+        // mux through this take-once slot, set right after `mux_arc`
+        // exists below.
+        mux.set_loader(Arc::new(move |session_id: String| {
+            let registry = registry_for_load.clone();
+            let delegator = Arc::clone(&delegator_for_load);
+            let death_channel = death_channel.clone();
+            Box::pin(async move {
+                let entry = registry
+                    .get(&session_id)
+                    .await
+                    .ok_or_else(|| format!("no registry entry for session '{session_id}'"))?;
+                // Liveness authority is the mux's `agents` map (it holds
+                // the live ACP connection; the registry entry is the
+                // listing mirror). A load on a session with a live link
+                // already failed in `SessionMux::load` before this loader
+                // ran, so no Dead-only gate here — a registry entry stuck
+                // at Live while the child died must still resurrect.
+                let spawned = crate::agent::spawn_process(
+                    &entry,
+                    Arc::clone(&delegator),
+                    fallback_for_load,
+                    // A clone of the SAME shared mux state (parked in the
+                    // slot after `mux_arc`): the inbound-request handlers
+                    // (B1) must broadcast to the same subscribers the
+                    // live session uses.
+                    take_mux_loader_slot(),
+                    Some(death_channel.clone()),
+                )
+                .await;
+                match spawned {
+                    Ok(link) => {
+                        // The spawner cannot reach the mux (it is inside
+                        // the loader closure the mux owns); attachment
+                        // happens in `SessionMux::load` after the loader
+                        // returns. Hand the link back via the registry:
+                        // a side channel would be a second owner for one
+                        // link, so instead the loader stores it and
+                        // `load` picks it up.
+                        PENDING_LINKS
+                            .lock()
+                            .expect("pending links lock")
+                            .insert(session_id.clone(), link);
+                        Ok(())
+                    }
+                    Err(error) => Err(error.to_string()),
+                }
+            })
+        }));
+        let mux_arc = Arc::new(mux);
+        // Park the finished mux for the loader's spawn path (B1: the
+        // inbound-request handlers need the same subscriber set).
+        set_mux_loader_slot(Arc::clone(&mux_arc));
+        // Liveness mirror (Task 13): the mux is the authority on agent
+        // death (its spawn worker sees the turn fail); the registry entry
+        // follows so `_buran/hubListSessions` reflects Dead without the
+        // client having to trip over a failing prompt first. Dead flips
+        // back to Live only via `session/load`.
+        let dead_registry = registry.clone();
+        let mux_for_watcher = Arc::clone(&mux_arc);
+        tokio::spawn(async move {
+            let mut dead = mux_for_watcher.dead_sessions();
+            while let Ok(session_id) = dead.recv().await {
+                // The link goes with the child: detach so `session/load`
+                // sees a loadable (link-less) session, then mirror Dead
+                // into the registry listing.
+                mux_for_watcher.detach_agent(&session_id).await;
+                dead_registry
+                    .mark_dead(&session_id, "agent process exited".to_string())
+                    .await;
+            }
+        });
+        Self {
+            registry,
+            mux: mux_arc,
+            delegator,
+            bundled_fs_fallback,
+            connectome_link: None,
+        }
+    }
+}
+
+/// Run the hub on `socket` until SIGINT/SIGTERM. Writes the `hub.json`
+/// state record at start, removes it on graceful shutdown.
+pub async fn run(socket: &Path) -> anyhow::Result<()> {
+    run_inner(
+        socket,
+        &state_file::record_path(),
+        crate::registry::Registry::new().handle(),
+        false,
+    )
+    .await
+}
+
+/// `run` plus the connectome accept path: announce, QR on stderr, inbound
+/// sessions gated by `known_peers`. A connectome start failure leaves the
+/// unix socket up and prints no QR (the feature is off, not fatal).
+#[cfg(feature = "connectome")]
+pub async fn run_connectome(socket: &Path) -> anyhow::Result<()> {
+    run_inner(
+        socket,
+        &state_file::record_path(),
+        crate::registry::Registry::new().handle(),
+        true,
+    )
+    .await
+}
+
+/// `run` with an injected registry and record path (tests avoid touching
+/// the real `~/.local/state`).
+pub async fn run_with(
+    socket: &Path,
+    record: &Path,
+    registry: RegistryHandle,
+) -> anyhow::Result<()> {
+    run_inner(socket, record, registry, false).await
+}
+
+async fn run_inner(
+    socket: &Path,
+    record: &Path,
+    registry: RegistryHandle,
+    connectome: bool,
+) -> anyhow::Result<()> {
+    if let Some(parent) = socket.parent() {
+        tokio::fs::create_dir_all(parent).await?;
+    }
+    // A stale socket file from a crashed previous hub would make bind fail,
+    // but a LIVE hub must not be robbed of its socket: if the path still
+    // answers the dialect handshake, refuse to start (SocketConnection
+    // performs the full `b'J'` exchange, so a non-hub file fails it too).
+    if buran_hub_client::transport::SocketConnection::connect_unix(socket)
+        .await
+        .is_ok()
+    {
+        anyhow::bail!("hub already listening at {}", socket.display());
+    }
+    let _ = tokio::fs::remove_file(socket).await;
+    let listener = UnixListener::bind(socket)?;
+
+    state_file::write(socket, Some(record))?;
+    tracing::info!(socket = %socket.display(), "hub listening");
+
+    let state = HubState::new(registry);
+    // Moved into the accept task. Aborting that task on shutdown drops
+    // the last `ConnectomeRuntime`, which closes the QUIC endpoint.
+    // A start failure is the spec's degraded path: no QR, unix unaffected.
+    // Without the `connectome` feature the flag degrades to a warning:
+    // the binary still runs, it just cannot announce (ADR 0016).
+    let connectome_task: Option<tokio::task::JoinHandle<()>> = if connectome {
+        #[cfg(feature = "connectome")]
+        {
+            let mut state = state.clone();
+            match crate::connectome_server::start_default().await {
+                Ok(server) => {
+                    server.print_qr();
+                    // `_buran/hubLink` serves exactly the published bytes.
+                    let link = server.link().encode();
+                    state.connectome_link = Some(ConnectomeLinkInfo {
+                        link,
+                        name: "buran-hub".to_string(),
+                    });
+                    let state = state.clone();
+                    Some(tokio::spawn(async move {
+                        if let Err(e) = server.accept_loop(state).await {
+                            tracing::warn!(error = %e, "connectome accept loop ended");
+                        }
+                    }))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "connectome unavailable; serving the unix socket only");
+                    None
+                }
+            }
+        }
+        #[cfg(not(feature = "connectome"))]
+        {
+            tracing::warn!("built without the connectome feature; --connectome is a no-op");
+            None
+        }
+    } else {
+        None
+    };
+    let mut shutdown = std::pin::pin!(shutdown_signal());
+
+    loop {
+        tokio::select! {
+            _ = &mut shutdown => break,
+            accepted = listener.accept() => {
+                let (stream, _addr) = match accepted {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "accept failed");
+                        continue;
+                    }
+                };
+                let state = state.clone();
+                tokio::spawn(async move {
+                    // Split here so `serve_connection` is generic over halves.
+                    // The connectome accept path passes `accept_session`'s
+                    // `(reader, writer)` to the same function — no second
+                    // handshake, no second dispatch table.
+                    let (reader, writer) = tokio::io::split(stream);
+                    if let Err(e) = serve_connection(reader, writer, state).await {
+                        tracing::warn!(error = %e, "connection ended with error");
+                    }
+                });
+            }
+        }
+    }
+
+    if let Some(task) = connectome_task {
+        task.abort();
+    }
+    state_file::remove(Some(record))?;
+    tracing::info!("hub shut down");
+    Ok(())
+}
+
+/// SIGINT or SIGTERM, first one wins.
+async fn shutdown_signal() {
+    use tokio::signal::unix::{SignalKind, signal};
+    let mut term = signal(SignalKind::terminate()).expect("SIGTERM handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
+/// Global id source for hub→client JSON-RPC requests (fs/terminal
+/// delegation). The id space is OFFSET from subscriber-initiated ids: a
+/// subscriber's own request ids start at 1, so a method-less message with a
+/// small id must NEVER be consulted against the delegation pending map
+/// (before the offset, subscriber id 1 in flight collided with hub
+/// delegation id 1 and the subscriber's response was swallowed by the
+/// delegation waiter).
+pub const HUB_RPC_ID_OFFSET: u64 = 1_000_000;
+
+fn next_rpc_id() -> u64 {
+    static NEXT: std::sync::atomic::AtomicU64 =
+        std::sync::atomic::AtomicU64::new(HUB_RPC_ID_OFFSET);
+    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+}
+
+/// One client connection: dialect handshake, then JSON-RPC dispatch loop.
+///
+/// Generic over already-split halves so the unix accept loop and the
+/// connectome accept path share this function. `RawSocket::from_io` takes
+/// the same `(reader, writer)` order, but wrapping and splitting again
+/// would put a tokio mutex split on halves that are already independent
+/// (`accept_session` / `tokio::io::split`). Callers pass the halves
+/// straight in. `bridge_stream` wants `(writer, reader)` and is not used
+/// here.
+///
+/// The same loop serves both directions: client→hub requests (dispatch
+/// table) and hub→client requests (delegation responses), keyed by
+/// `pending` correlation.
+pub(crate) async fn serve_connection<R, W>(
+    reader: R,
+    writer: W,
+    state: HubState,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    serve_connection_preloaded(reader, writer, state, None).await
+}
+
+/// [`serve_connection`] plus one frame already read off the wire.
+///
+/// The connectome first-contact path reads the bootstrap `initialize`
+/// before the dialect byte (an unknown peer is closed before that
+/// handshake). Once the peer is admitted, this runs the same `b'J'`
+/// exchange and the same dispatch loop; `preload` is that initialize,
+/// answered before the next read. It is not a substitute for `b'J'`.
+pub(crate) async fn serve_connection_preloaded<R, W>(
+    mut reader: R,
+    mut writer: W,
+    state: HubState,
+    mut preload: Option<Vec<u8>>,
+) -> anyhow::Result<()>
+where
+    R: AsyncRead + Unpin + Send,
+    W: AsyncWrite + Unpin + Send,
+{
+    // Dialect handshake: the client sends `b'J'`, we answer `b'J'`.
+    // Flush: a QUIC send stream may hold the byte until flush, and the
+    // client blocks in `connect_over` until the answer arrives.
+    let mut dialect = [0u8; 1];
+    reader.read_exact(&mut dialect).await?;
+    if dialect[0] != framing::DIALECT_BYTE {
+        anyhow::bail!("unsupported hub dialect byte 0x{:02x}", dialect[0]);
+    }
+    writer.write_all(&[framing::DIALECT_BYTE]).await?;
+    writer.flush().await?;
+
+    let per_conn = PerConnection {
+        next_id: 0,
+        client_label: format!("conn-{}", next_client_label()),
+        sessions: std::collections::HashMap::new(),
+    };
+    let conn = Arc::new(Mutex::new(per_conn));
+
+    // Hub→client delegation channel: the responder closure enqueues its
+    // request frame and its reply slot; the main loop writes the frame and
+    // correlates the response. Keeping the WRITER in the main loop avoids
+    // a second writer owner on the socket.
+    let (to_client, mut from_responder) = tokio::sync::mpsc::unbounded_channel::<ToClient>();
+    let responder: crate::capabilities::Responder = make_responder(to_client.clone());
+
+    // In-flight hub→client delegation requests, correlated by id.
+    let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
+
+    // Live session-update forwarder (Task 13): the connection's mux
+    // label is registered SYNCHRONOUSLY here — before the dispatch loop
+    // can run `session/new` / `session/prompt` / `session/load`, whose
+    // subscribe calls look the label up (a spawn-task race here would
+    // drop the very first session's subscription). The spawned task only
+    // drains the sink and re-shapes mux envelopes (`session/update`,
+    // `_buran/permissionRequest`, `_buran/permissionResolved`,
+    // `_buran/sessionUpdated`) into JSON-RPC notifications for the main
+    // loop (the single writer owner) to write. When the main loop exits
+    // (client gone), the channel closes and this task ends.
+    let client_ref = {
+        let label = conn.lock().await.client_label.clone();
+        state.mux.register_client(&label).await
+    };
+    {
+        let to_client = to_client.clone();
+        let mut updates = match state.mux.subscribe_updates(&client_ref).await {
+            Some(rx) => rx,
+            // Unreachable for a just-registered client, but a silent
+            // skip beats a panic in the connection setup path.
+            None => return Ok(()),
+        };
+        tokio::spawn(async move {
+            while let Some(update) = updates.recv().await {
+                // Every mux envelope is now NAMED (`{method, params,
+                // acp_method}` — final-fix M5/B1), so reshaping is just
+                // adding the `jsonrpc` field. The agent's flat
+                // `SessionNotification` form was pre-named by the pump
+                // (`session/update`).
+                let envelope = serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "method": update["method"],
+                    "params": update.get("params").cloned().unwrap_or(serde_json::Value::Null),
+                });
+                let frame = match serde_json::to_vec(&envelope) {
+                    Ok(f) => f,
+                    Err(_) => break,
+                };
+                if to_client.send(ToClient::Notification { frame }).is_err() {
+                    break;
+                }
+            }
+        });
+    }
+
+    loop {
+        // A connectome first-contact `initialize` was read before the
+        // dialect byte. Dispatch it once, then join the normal select.
+        // BOTH directions wait concurrently otherwise: a delegation request
+        // enqueued while this loop is parked in the socket read must still
+        // go out promptly (an idle-but-healthy subscriber must not stall
+        // the delegation for DELEGATION_TIMEOUT just because it sends nothing).
+        let incoming = if let Some(frame) = preload.take() {
+            Some(frame)
+        } else {
+            tokio::select! {
+            queued = from_responder.recv() => {
+                match queued {
+                    Some(ToClient::Notification { frame }) => {
+                        // One-way session update: write and keep serving.
+                        // Same bounded-write rule as requests.
+                        let write = write_framed(&mut writer, &frame);
+                        if tokio::time::timeout(
+                            crate::capabilities::DELEGATION_TIMEOUT,
+                            write,
+                        )
+                        .await
+                        .is_err()
+                        {
+                            break;
+                        }
+                        continue;
+                    }
+                    Some(ToClient::Request { frame, reply_tx }) => {
+                        let request_id = match extract_request_id(&frame) {
+                            Some(id) => id,
+                            None => {
+                                // Malformed frame: fail this attempt
+                                // honestly rather than correlating id 0.
+                                let _ = reply_tx.send(Err(
+                                    "delegation frame failed to serialize".into(),
+                                ));
+                                continue;
+                            }
+                        };
+                        if let Ok(mut p) = pending.lock() {
+                            p.insert(request_id, reply_tx);
+                        }
+                        // Bounded write: a stuck subscriber fails its own
+                        // delegation attempt instead of stalling this loop
+                        // forever.
+                        let write = write_framed(&mut writer, &frame);
+                        if tokio::time::timeout(crate::capabilities::DELEGATION_TIMEOUT, write)
+                            .await
+                            .is_err()
+                            && let Some(reply_tx) = take_pending(&pending, request_id)
+                        {
+                            let _ = reply_tx.send(Err("write to subscriber timed out".into()));
+                        }
+                        // Serve the next event immediately.
+                        continue;
+                    }
+                    // Responder senders dropped: no more delegation
+                    // requests; keep serving subscriber traffic.
+                    None => None,
+                }
+            }
+            frame = framing::read_frame(&mut reader) => match frame {
+                Ok(p) => Some(p),
+                Err(_) => break,
+            },
+            }
+        };
+
+        let payload = match incoming {
+            Some(p) => p,
+            // Channel closed mid-loop: nothing more to proxy.
+            None => break,
+        };
+        let message: serde_json::Value = match serde_json::from_slice(&payload) {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::warn!(error = %e, "unparseable frame from subscriber");
+                continue;
+            }
+        };
+
+        // A response to a hub→client delegation request? Only ids in the
+        // hub's OFFSET id space can be delegation correlations — a
+        // subscriber response carrying its own small id (its own request
+        // id space) must flow to the dispatch path untouched, never be
+        // consumed by the pending map.
+        if message.get("method").is_none() {
+            if let Some(request_id) = message
+                .get("id")
+                .and_then(|i| i.as_u64())
+                .filter(|id| *id >= HUB_RPC_ID_OFFSET)
+            {
+                let result = if let Some(err) = message.get("error") {
+                    Err(err.to_string())
+                } else {
+                    Ok(message
+                        .get("result")
+                        .map(|r| r.to_string())
+                        .unwrap_or_else(|| "null".to_string()))
+                };
+                if let Some(reply_tx) = take_pending(&pending, request_id) {
+                    let _ = reply_tx.send(result);
+                }
+                continue;
+            }
+            // A response with no hub-range id: ignore (late reply after a
+            // timeout already failed the attempt).
+            continue;
+        }
+
+        let id = message
+            .get("id")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+        let method = message
+            .get("method")
+            .and_then(|m| m.as_str())
+            .unwrap_or_default()
+            .to_string();
+        let params = message
+            .get("params")
+            .cloned()
+            .unwrap_or(serde_json::Value::Null);
+
+        let response = dispatch(&method, &params, &state, &conn, &responder).await;
+        let reply = match response {
+            Ok(result) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": result,
+            }),
+            Err(message) => serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "error": {"code": -32000, "message": message},
+            }),
+        };
+        if write_framed(&mut writer, &serde_json::to_vec(&reply)?)
+            .await
+            .is_err()
+        {
+            break;
+        }
+    }
+
+    // Detach: the subscriber leaves every delegation chain and the mux
+    // (its session subscriptions' channels stay behind as stale entries;
+    // the next fan-out drops the closed channels).
+    let client_label = conn.lock().await.client_label.clone();
+    state.delegator.client_gone(&client_label).await;
+    state.mux.unregister_client(&client_label).await;
+    Ok(())
+}
+
+/// Frame write plus flush. Quinn holds a bidirectional stream's bytes
+/// until flush (or a watermark); without it the peer's `read_exact` of
+/// the dialect answer never completes. A unix socket flush is a no-op
+/// past the kernel buffer, so the existing socket tests are unchanged.
+async fn write_framed<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    framing::write_frame(writer, payload).await?;
+    writer.flush().await
+}
+
+/// One queued hub→client item: a delegation request frame to write, with
+/// the slot its correlated response must land in — or a one-way
+/// session-update notification (Task 13 live streaming).
+enum ToClient {
+    Request {
+        frame: Vec<u8>,
+        reply_tx: tokio::sync::oneshot::Sender<Result<String, String>>,
+    },
+    Notification {
+        frame: Vec<u8>,
+    },
+}
+
+/// Build the hub→client responder closure for one subscriber connection:
+/// enqueue a delegation request frame plus its reply slot; the connection
+/// loop writes the frame and correlates the response.
+fn make_responder(
+    to_client: tokio::sync::mpsc::UnboundedSender<ToClient>,
+) -> crate::capabilities::Responder {
+    Arc::new(move |method: &str, params: &serde_json::Value| {
+        let to_client = to_client.clone();
+        let method = method.to_string();
+        let params = params.clone();
+        Box::pin(async move {
+            let request_id = next_rpc_id();
+            let envelope = serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": request_id,
+                "method": method,
+                "params": params,
+            });
+            let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
+            to_client
+                .send(ToClient::Request {
+                    frame: serde_json::to_vec(&envelope)
+                        .map_err(|e| format!("frame serialize failed: {e}"))?,
+                    reply_tx,
+                })
+                .map_err(|_| "subscriber connection closed".to_string())?;
+            // The delegator bounds each attempt with DELEGATION_TIMEOUT;
+            // this await is covered by that.
+            reply_rx
+                .await
+                .unwrap_or_else(|_| Err("subscriber connection dropped".to_string()))
+        }) as Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+    })
+}
+
+/// Pull the numeric id out of an already-serialized request envelope.
+/// `None` for malformed frames — never correlate id 0 (a malformed frame
+/// must fail its own delegation attempt, not hijack a hypothetical slot).
+fn extract_request_id(frame: &[u8]) -> Option<u64> {
+    serde_json::from_slice::<serde_json::Value>(frame)
+        .ok()?
+        .get("id")?
+        .as_u64()
+}
+
+/// Remove and return one pending reply slot.
+fn take_pending(
+    pending: &PendingMap,
+    request_id: u64,
+) -> Option<tokio::sync::oneshot::Sender<Result<String, String>>> {
+    pending.lock().ok()?.remove(&request_id)
+}
+
+/// Successful dispatch result (already JSON-shaped).
+type DispatchResult = Result<serde_json::Value, String>;
+
+/// In-flight hub→client delegation requests, correlated by id.
+type PendingMap = Arc<StdMutex<HashMap<u64, tokio::sync::oneshot::Sender<Result<String, String>>>>>;
+
+/// Monotonic per-connection label source (delegator key).
+fn next_client_label() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Session bookkeeping local to one client connection: maps the
+/// connection's session ids to their registry entries' agent children
+/// (agent attachment per session is a Task 7+ item; registry wiring is
+/// live now).
+struct PerConnection {
+    next_id: u64,
+    /// This connection's label in the delegator (set at initialize; the
+    /// registry's owner tracking decides `is_owner`, not the label).
+    client_label: String,
+    #[allow(dead_code)] // consumed when per-session agents attach.
+    sessions: std::collections::HashMap<String, SessionEntry>,
+}
+
+/// The dispatch table over the FIXED method list. `session/prompt` and
+/// `session/cancel` forward through the mux; the remaining `session/*`
+/// stubs are filled by later tasks.
+async fn dispatch(
+    method: &str,
+    params: &serde_json::Value,
+    state: &HubState,
+    conn: &Arc<Mutex<PerConnection>>,
+    responder: &crate::capabilities::Responder,
+) -> DispatchResult {
+    match method {
+        // ACP initialize: negotiate protocol version AND register the
+        // subscriber's client capabilities with the delegator, binding the
+        // real hub→client responder (the fs/* request closure over this
+        // connection). is_owner=false here: ownership is a session-level
+        // fact (the session creator), set on `session/new`.
+        "initialize" => {
+            let caps = params
+                .get("clientCapabilities")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            let fs = caps.get("fs");
+            let client_caps = crate::capabilities::ClientCaps {
+                fs: fs
+                    .and_then(|f| f.get("readTextFile").or_else(|| f.get("writeTextFile")))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+                terminal: caps
+                    .get("terminal")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false),
+            };
+            let client = conn.lock().await.client_label.clone();
+            state
+                .delegator
+                .register_with_responder(&client, client_caps, false, Arc::clone(responder))
+                .await;
+            // Register the connection with the mux too (Task 13): every
+            // live subscriber gets a stable ClientRef so `session/prompt`
+            // auto-subscribes and permission broadcasts address it.
+            state.mux.register_client(&client).await;
+            Ok(serde_json::json!({
+                "protocolVersion": params.get("protocolVersion").cloned().unwrap_or(serde_json::json!(1)),
+                "agentCapabilities": {},
+                "authMethods": [],
+            }))
+        }
+        "session/new" => {
+            // I3 ruling (final fix): the hub v1 dialect PARSES
+            // `mcp_servers` (protocol.rs SessionNewParams) but the hub
+            // uses SERVER-SIDE config only — a client-supplied MCP list
+            // is rejected with a clear error rather than silently
+            // dropped. (Wire-compat note: `buran-tui`/`buran-webui` send
+            // an empty list and are unaffected.)
+            if params
+                .get("mcp_servers")
+                .and_then(|m| m.as_array())
+                .is_some_and(|list| !list.is_empty())
+            {
+                return Err(
+                    "the hub ignores client-supplied mcp_servers (v1 uses server-side config only); \
+                     configure MCP servers in the hub's config/.mcp.json instead"
+                        .to_string(),
+                );
+            }
+            let session_id = mint_session_id(conn).await;
+            let cwd = params
+                .get("cwd")
+                .and_then(|c| c.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let entry = SessionEntry {
+                id: session_id.clone(),
+                cwd,
+                agent_bin: "buran serve".to_string(),
+                state: SessionState::Live,
+            };
+            state.registry.upsert(entry.clone()).await;
+            conn.lock().await.sessions.insert(session_id.clone(), entry);
+            // The connection that creates a session is its owner: it heads
+            // every delegation chain for that session (session-level fact,
+            // set once per connection here).
+            let client = conn.lock().await.client_label.clone();
+            state.delegator.set_owner(&client).await;
+            // The creator is auto-subscribed (Task 13): the first
+            // permission question and every live turn update must reach
+            // the connection that minted the session even if it never
+            // prompts (the webui dashboard case).
+            if let Some(client_ref) = state.mux.client(&client).await {
+                state.mux.subscribe(&session_id, client_ref).await;
+            }
+            // Spawn the agent child NOW (Task 13 — the spec's flow:
+            // `session/new` is what starts the agent; `session/load`
+            // resurrects). Without a live link the session registers
+            // but every prompt fails "no agent attached", which is what
+            // the pre-Task-13 stub behavior did. A spawn failure is
+            // returned honestly to the session creator (the registry
+            // entry stays, Dead, so `session/load` can retry).
+            let entry = state
+                .registry
+                .get(&session_id)
+                .await
+                .expect("entry just upserted");
+            // Unlike the load path (whose loader parks the link in
+            // PENDING_LINKS because it runs inside the mux's closure),
+            // this spawn returns the link directly.
+            match crate::agent::spawn_process_with(
+                &entry,
+                Arc::clone(&state.delegator),
+                state.bundled_fs_fallback,
+                None,
+                // The inbound-request handlers (B1) broadcast through the
+                // same mux the session subscribes under.
+                (*state.mux).clone(),
+                Some(state.mux.death_sender()),
+            )
+            .await
+            {
+                Ok(link) => {
+                    state.mux.attach(&session_id, link).await;
+                    state.mux.ensure_session_pump(&session_id).await;
+                    Ok(serde_json::json!({ "sessionId": session_id }))
+                }
+                Err(error) => {
+                    let mut dead_entry = entry;
+                    dead_entry.state = SessionState::Dead {
+                        reason: error.to_string(),
+                    };
+                    state.registry.upsert(dead_entry).await;
+                    Err(error.to_string())
+                }
+            }
+        }
+        "session/load" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let client_label = conn.lock().await.client_label.clone();
+            // The mux answers; the hub's own registry copy mirrors the
+            // outcome (Dead → Live) for `_buran/hubListSessions`.
+            match state.mux.load(&session_id).await {
+                Ok(()) => {
+                    // The loader's connection owns the load response and
+                    // must receive the agent's replayed `session/update`
+                    // notifications (Task 13): the replay fan-out rides
+                    // the same subscription every live turn uses.
+                    if let Some(client) = state.mux.client(&client_label).await {
+                        state.mux.subscribe(&session_id, client).await;
+                    }
+                    if let Some(entry) = state.registry.get(&session_id).await {
+                        let mut entry = entry;
+                        entry.state = SessionState::Live;
+                        state.registry.upsert(entry).await;
+                    }
+                    Ok(serde_json::json!({ "sessionId": session_id, "restored": true }))
+                }
+                Err(crate::session_mux::MuxError::Busy) => {
+                    Err("session is busy with another turn".to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        "session/prompt" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let blocks = params
+                .get("blocks")
+                .and_then(|b| b.as_array())
+                .cloned()
+                .unwrap_or_default();
+            let client_label = conn.lock().await.client_label.clone();
+            // Live streaming (Task 13): the connection that prompts a
+            // session is auto-subscribed BEFORE the turn spawns — the
+            // TUI's natural flow (initialize → session/new → prompt →
+            // next_event loop) must not depend on the client knowing to
+            // call an explicit subscribe. Already-subscribed refs
+            // overwrite harmlessly (same key, fresh channel — but the
+            // same client cannot prompt twice concurrently anyway, the
+            // second gets Busy first).
+            if let Some(client) = state.mux.client(&client_label).await {
+                state.mux.subscribe(&session_id, client).await;
+            }
+            // Streaming dialect ruling (Task 13): the request resolves as
+            // soon as the turn SPAWNS; chunk updates stream to
+            // subscribers while it runs, and the turn worker's stop
+            // result is consumed by this DETACHED waiter (its drop also
+            // releases the turn lock and — via the mux's TurnGuard —
+            // cancels the agent if the hub dies mid-turn). Without the
+            // detach, the request would park on the agent's full turn and
+            // socket clients would never see live text before the end.
+            match state.mux.prompt_turn(&session_id, blocks).await {
+                Ok(()) => {
+                    tracing::debug!(%session_id, "prompt turn spawned");
+                    Ok(serde_json::json!({ "stopReason": "end_turn" }))
+                }
+                Err(crate::session_mux::MuxError::Busy) => {
+                    tracing::debug!(%session_id, "prompt turn busy");
+                    Err("session is busy with another turn".to_string())
+                }
+                Err(error) => {
+                    tracing::debug!(%session_id, %error, "prompt turn rejected");
+                    Err(error.to_string())
+                }
+            }
+        }
+        "session/cancel" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            state
+                .mux
+                .cancel(&session_id)
+                .await
+                .map(|()| serde_json::Value::Null)
+                .map_err(|error| error.to_string())
+        }
+        // Typed protocol methods (the mux-level mock in session_mux.rs
+        // tests covers the notification contract): v1 forwards the raw
+        // params verbatim to the session's agent connection, the way the
+        // bridge forwards everything else. A session with no agent is an
+        // honest error.
+        "session/set_mode" | "session/set_model" => {
+            let session_id = params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            match state.mux.agent_for(&session_id).await {
+                Some(agent) => agent
+                    .forward_method(method, params)
+                    .await
+                    .map(|()| serde_json::Value::Null)
+                    .map_err(crate::session_mux::MuxError::Agent)
+                    .map_err(|error| error.to_string()),
+                None => Err(format!("no agent attached for session '{session_id}'")),
+            }
+        }
+        "_buran/permissionReply" => {
+            let request_id = params
+                .get("request_id")
+                .and_then(|r| r.as_i64())
+                .unwrap_or_default();
+            let outcome = params
+                .get("outcome")
+                .cloned()
+                .unwrap_or(serde_json::Value::Null);
+            match state.mux.permission_reply(request_id, outcome).await {
+                Ok(()) => Ok(serde_json::Value::Null),
+                Err(crate::session_mux::MuxError::AlreadyResolved) => {
+                    Err("permission request already resolved".to_string())
+                }
+                Err(error) => Err(error.to_string()),
+            }
+        }
+        // The one method with real behavior already: list the registry.
+        "_buran/hubListSessions" => {
+            let sessions = state.registry.list().await;
+            Ok(serde_json::json!({ "sessions": sessions }))
+        }
+        // The hub's own connectome link, for clients that render a QR for
+        // OTHER devices (the requester reached this hub some other way).
+        // Off or failed start = a clear error, never a reconstructed link:
+        // the bearer secret lives only in the published bytes.
+        "_buran/hubLink" => match &state.connectome_link {
+            Some(info) => Ok(serde_json::json!({
+                "link": info.link,
+                "name": info.name,
+            })),
+            None => {
+                Err("connectome is not enabled on this hub (start with --connectome)".to_string())
+            }
+        },
+        other => Err(format!("method not found: {other}")),
+    }
+}
+
+async fn mint_session_id(conn: &Arc<Mutex<PerConnection>>) -> String {
+    let mut conn = conn.lock().await;
+    conn.next_id += 1;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    format!("hub-{now}-{}", conn.next_id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    use buran_hub_client::framing;
+    use buran_hub_client::transport::SocketConnection;
+
+    /// A subscriber half speaking hub framing over an in-process socket
+    /// pair (no tempdir, no real accept loop).
+    struct TestSubscriber {
+        stream: tokio::net::UnixStream,
+    }
+
+    impl TestSubscriber {
+        async fn write_frame(&mut self, payload: &[u8]) {
+            framing::write_frame(&mut self.stream, payload)
+                .await
+                .unwrap();
+        }
+
+        async fn read_frame(&mut self) -> serde_json::Value {
+            let frame = framing::read_frame(&mut self.stream).await.unwrap();
+            serde_json::from_slice(&frame).unwrap()
+        }
+
+        /// Perform the `b'J'` dialect handshake as the client side.
+        async fn handshake(&mut self) {
+            use tokio::io::AsyncWriteExt;
+            self.stream
+                .write_all(&[framing::DIALECT_BYTE])
+                .await
+                .unwrap();
+            let mut answer = [0u8; 1];
+            tokio::io::AsyncReadExt::read_exact(&mut self.stream, &mut answer)
+                .await
+                .unwrap();
+            assert_eq!(answer[0], framing::DIALECT_BYTE);
+        }
+    }
+
+    /// Spawn `serve_connection` over a socket pair with a fresh HubState;
+    /// returns (state, subscriber end). `serve_connection` performs the
+    /// handshake on its end.
+    async fn paired_subscriber() -> (HubState, TestSubscriber) {
+        let (hub_end, sub_end) = tokio::net::UnixStream::pair().unwrap();
+        let state = HubState::new(crate::registry::Registry::new().handle());
+        let (reader, writer) = tokio::io::split(hub_end);
+        tokio::spawn(serve_connection(reader, writer, state.clone()));
+        let mut sub = TestSubscriber { stream: sub_end };
+        sub.handshake().await;
+        (state, sub)
+    }
+
+    /// Register the subscriber as the sole fs delegate, the way a real
+    /// `initialize` does (bound responder reachable through the delegator).
+    async fn initialize_fs_subscriber(sub: &mut TestSubscriber) {
+        sub.write_frame(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1, "method": "initialize",
+                "params": {"protocolVersion": 1,
+                    "clientCapabilities": {"fs": {"readTextFile": true}}}
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await;
+        let reply = sub.read_frame().await;
+        assert_eq!(reply["id"], 1);
+    }
+
+    /// Idle subscriber: the hub-initiated delegation request must be
+    /// written to the socket PROMPTLY (far inside DELEGATION_TIMEOUT)
+    /// even though the subscriber sends nothing after `initialize`.
+    /// Regression: the loop parked in `read_frame` and only drained the
+    /// delegation queue when the subscriber happened to send, stalling
+    /// healthy idle subscribers to timeout.
+    #[tokio::test]
+    async fn idle_subscriber_receives_delegation_promptly() {
+        let (state, mut sub) = paired_subscriber().await;
+        initialize_fs_subscriber(&mut sub).await;
+
+        // Fire the delegation concurrently; it will time out (the
+        // subscriber never answers), which is the slow part we must NOT
+        // gate the request write behind.
+        let delegating = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                state
+                    .delegator
+                    .fs_read("s1", "/tmp/a.txt")
+                    .await
+                    .unwrap_err()
+            })
+        };
+        let request =
+            tokio::time::timeout(std::time::Duration::from_millis(1500), sub.read_frame())
+                .await
+                .expect("delegation request never reached the idle subscriber");
+        assert_eq!(request["method"], "fs/read_text_file");
+        assert!(
+            request["id"].as_u64().unwrap() >= HUB_RPC_ID_OFFSET,
+            "hub-initiated ids live in the offset id space"
+        );
+        delegating.abort();
+    }
+
+    /// Concurrent collision: the subscriber's OWN request id 1 is in
+    /// flight while a hub delegation (offset id 1_000_001) fires; the
+    /// subscriber's response must be routed to its dispatch reply, NOT
+    /// consumed by the delegation waiter (and vice versa).
+    #[tokio::test]
+    async fn subscriber_and_hub_ids_do_not_collide() {
+        let (state, mut sub) = paired_subscriber().await;
+        initialize_fs_subscriber(&mut sub).await;
+
+        // Subscriber fires its own request id 1 — one that the hub
+        // dispatch handles slowly? All dispatch arms are fast; use
+        // `session/prompt` on an unknown session... also fast. Instead:
+        // the collision scenario is about RESPONSE ROUTING, so we can
+        // interleave: subscriber sends its id-1 request, then the hub
+        // fires a delegation; the subscriber then answers the DELEGATION
+        // and receives the reply for its own id 1.
+        sub.write_frame(
+            serde_json::json!({
+                "jsonrpc": "2.0", "id": 1,
+                "method": "session/new", "params": {"cwd": "/tmp"}
+            })
+            .to_string()
+            .as_bytes(),
+        )
+        .await;
+        // Hub-side delegation while the subscriber's id-1 request is
+        // being processed (its response not yet written).
+        let delegating = {
+            let state = state.clone();
+            tokio::spawn(async move {
+                // Answer the delegation request when it arrives, with the
+                // HUB id, and observe the resolved contents.
+                state.delegator.fs_read("s1", "/tmp/b.txt").await
+            })
+        };
+
+        // First frame back is EITHER the session/new reply or the
+        // delegation request — both must arrive; the delegation answer we
+        // send must carry the HUB id (offset space) so routing is exact.
+        let mut got_session_reply = false;
+        let mut got_delegation = false;
+        for _ in 0..2 {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(3), sub.read_frame())
+                .await
+                .expect("frames stalled");
+            if frame.get("method").is_some() {
+                let id = frame["id"].as_u64().expect("delegation id");
+                assert!(id >= HUB_RPC_ID_OFFSET, "delegation id in hub space");
+                got_delegation = true;
+                // Answer it; the result flows to the delegator waiter.
+                sub.write_frame(
+                    serde_json::json!({
+                        "jsonrpc": "2.0", "id": id,
+                        "result": "delegated-contents"
+                    })
+                    .to_string()
+                    .as_bytes(),
+                )
+                .await;
+            } else if frame["id"] == 1 && frame.get("method").is_none() {
+                // The subscriber's own reply. Before the offset fix, this
+                // could be swallowed by the delegation pending map if the
+                // hub had fired delegation id 1.
+                assert!(
+                    frame.get("result").is_some(),
+                    "subscriber's own id-1 reply must not be an error: {frame}"
+                );
+                got_session_reply = true;
+            }
+        }
+        assert!(got_session_reply, "subscriber's own reply arrived");
+        assert!(got_delegation, "hub delegation request arrived");
+        let contents = tokio::time::timeout(std::time::Duration::from_secs(3), delegating)
+            .await
+            .expect("delegation never resolved")
+            .unwrap()
+            .expect("delegation answered");
+        assert_eq!(contents, "\"delegated-contents\"");
+    }
+
+    /// A subscriber's `initialize` with fs client capabilities registers
+    /// it with the delegator: `has_fs_delegate()` flips, and the
+    /// advertisement would then declare fs to spawned agents.
+    #[tokio::test]
+    async fn initialize_registers_subscriber_fs_capabilities() {
+        let state = HubState::new(crate::registry::Registry::new().handle());
+        assert!(!state.delegator.has_fs_delegate());
+
+        let conn = Arc::new(Mutex::new(PerConnection {
+            next_id: 0,
+            client_label: next_client_label().to_string(),
+            sessions: std::collections::HashMap::new(),
+        }));
+        let params = serde_json::json!({
+            "protocolVersion": 1,
+            "clientCapabilities": {
+                "fs": { "readTextFile": true, "writeTextFile": true },
+            },
+        });
+        let responder: crate::capabilities::Responder = Arc::new(|_m, _p| {
+            Box::pin(async { Err("test responder".to_string()) })
+                as Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+        });
+        let result = dispatch("initialize", &params, &state, &conn, &responder)
+            .await
+            .expect("initialize succeeds");
+        assert_eq!(result["protocolVersion"], 1);
+
+        assert!(
+            state.delegator.has_fs_delegate(),
+            "initialize with fs caps must register the subscriber"
+        );
+        assert!(!state.delegator.has_terminal_delegate());
+
+        // And the advertisement is now honest about it.
+        let advertised = crate::capabilities::advertise(&state.delegator);
+        assert!(advertised.fs.read_text_file);
+    }
+
+    /// `initialize` without capabilities registers a capability-less
+    /// subscriber — it must NOT flip the delegator.
+    #[tokio::test]
+    async fn initialize_without_capabilities_registers_nothing() {
+        let state = HubState::new(crate::registry::Registry::new().handle());
+        let conn = Arc::new(Mutex::new(PerConnection {
+            next_id: 0,
+            client_label: next_client_label().to_string(),
+            sessions: std::collections::HashMap::new(),
+        }));
+        let responder: crate::capabilities::Responder = Arc::new(|_m, _p| {
+            Box::pin(async { Err("test responder".to_string()) })
+                as Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+        });
+        dispatch(
+            "initialize",
+            &serde_json::json!({ "protocolVersion": 1 }),
+            &state,
+            &conn,
+            &responder,
+        )
+        .await
+        .unwrap();
+        assert!(!state.delegator.has_fs_delegate());
+    }
+
+    /// `_buran/hubLink` answers the published bytes verbatim when the
+    /// connectome node is up, and errors honestly (never a reconstructed
+    /// link) when it is off.
+    #[tokio::test]
+    async fn hub_link_answers_published_bytes_or_errors() {
+        let state = HubState::new(crate::registry::Registry::new().handle());
+        let conn = Arc::new(Mutex::new(PerConnection {
+            next_id: 0,
+            client_label: next_client_label().to_string(),
+            sessions: std::collections::HashMap::new(),
+        }));
+        let responder: crate::capabilities::Responder = Arc::new(|_m, _p| {
+            Box::pin(async { Err("test responder".to_string()) })
+                as Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+        });
+
+        // Off: clear error, no link-shaped payload.
+        let err = dispatch(
+            "_buran/hubLink",
+            &serde_json::json!({}),
+            &state,
+            &conn,
+            &responder,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("connectome"), "{err}");
+
+        // On: link echoes verbatim, name carried.
+        let mut state = state;
+        state.connectome_link = Some(ConnectomeLinkInfo {
+            link: "buran://hub?i=ab&v=1&k=deadbeef".into(),
+            name: "buran-hub".into(),
+        });
+        let result = dispatch(
+            "_buran/hubLink",
+            &serde_json::json!({}),
+            &state,
+            &conn,
+            &responder,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["link"], "buran://hub?i=ab&v=1&k=deadbeef");
+        assert_eq!(result["name"], "buran-hub");
+    }
+
+    #[tokio::test]
+    async fn reject_second_hub_on_live_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let record = dir.path().join("hub.json");
+        let first_registry = crate::registry::Registry::new().handle();
+        let record_clone = record.clone();
+        let first = tokio::spawn({
+            let socket = socket.clone();
+            async move { run_with(&socket, &record_clone, first_registry).await }
+        });
+        let mut conn = None;
+        for _ in 0..50 {
+            if let Ok(c) = SocketConnection::connect_unix(&socket).await {
+                conn = Some(c);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let _conn = conn.expect("first hub did not accept connections");
+
+        // A second hub on the same path must refuse to start...
+        let second = run_with(
+            &socket,
+            &dir.path().join("other.json"),
+            RegistryHandle::default(),
+        )
+        .await;
+        let error = second.unwrap_err();
+        assert!(error.to_string().contains("already listening"), "{error}");
+
+        // ...and the first hub must still answer (its socket was not stolen).
+        let mut conn = SocketConnection::connect_unix(&socket)
+            .await
+            .expect("first hub unreachable after takeover attempt");
+        let result = conn
+            .send(buran_hub_client::protocol::HubRequest::ListSessions)
+            .await
+            .unwrap();
+        assert_eq!(result["sessions"], serde_json::json!([]));
+
+        first.abort();
+    }
+
+    /// End-to-end through a real bound socket path: handshake, dispatch,
+    /// registry visible. Uses the client `SocketConnection` exactly like
+    /// production.
+    #[tokio::test]
+    async fn serves_list_sessions_over_socket() {
+        let dir = tempfile::tempdir().unwrap();
+        let socket = dir.path().join("hub.sock");
+        let registry = crate::registry::Registry::new().handle();
+        let record = dir.path().join("hub.json");
+        let registry_for_assert = registry.clone();
+        let record_clone = record.clone();
+        let task = tokio::spawn({
+            let socket = socket.clone();
+            async move { run_with(&socket, &record_clone, registry).await }
+        });
+
+        // Poll for readiness: bind happens before the state file write.
+        let mut conn = None;
+        for _ in 0..50 {
+            if let Ok(c) = SocketConnection::connect_unix(&socket).await {
+                conn = Some(c);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let mut conn = conn.expect("hub did not accept connections");
+
+        // Empty registry lists empty.
+        let result = conn
+            .send(buran_hub_client::protocol::HubRequest::ListSessions)
+            .await
+            .unwrap();
+        assert_eq!(result["sessions"], serde_json::json!([]));
+
+        // A live registry entry appears in the listing.
+        registry_for_assert
+            .upsert(crate::registry::SessionEntry {
+                id: "s1".into(),
+                cwd: "/tmp/proj".into(),
+                agent_bin: "buran serve".into(),
+                state: SessionState::Live,
+            })
+            .await;
+        let result = conn
+            .send(buran_hub_client::protocol::HubRequest::ListSessions)
+            .await
+            .unwrap();
+        assert_eq!(result["sessions"][0]["id"], "s1");
+
+        // `session/cancel` for an unknown session answers promptly with a
+        // JSON-RPC error (wired to the mux's cancel) — never a hang.
+        let outcome = conn
+            .send(buran_hub_client::protocol::HubRequest::Cancel {
+                session_id: "missing".into(),
+            })
+            .await;
+        assert!(
+            outcome.is_err(),
+            "unknown session cancel must error: {outcome:?}"
+        );
+
+        // Graceful shutdown removes the state record: the running task is
+        // aborted here, so instead assert the record exists with a live
+        // pid while the server runs, and that remove() clears it.
+        let text = std::fs::read_to_string(&record).unwrap();
+        let parsed: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(parsed["pid"], u64::from(std::process::id()));
+        state_file::remove(Some(&record)).unwrap();
+        drop(conn);
+        task.abort();
+    }
+}

@@ -2,9 +2,9 @@
 //! append-after-torn-tail, unknown-record skip. All on tempfile (dev-dep).
 //! ATIF v2.0 events documents (ADR 0014).
 
-use buran::atif::{AtifRecord, Source, Step, TrajectoryEvent};
-use buran::llm::types::ChatMessage;
-use buran::store::{SessionHead, Store};
+use buran_core::atif::{AtifRecord, Source, Step, TrajectoryEvent};
+use buran_core::llm::types::ChatMessage;
+use buran_core::store::{SessionHead, Store};
 
 fn head() -> SessionHead {
     SessionHead {
@@ -18,7 +18,7 @@ fn head() -> SessionHead {
 }
 
 fn user_event(session: &str, text: &str) -> AtifRecord {
-    buran::atif::emit::message_event(session, &ChatMessage::user(text))
+    buran_core::atif::emit::message_event(session, &ChatMessage::user(text))
 }
 
 fn step_text(record: &AtifRecord) -> Option<String> {
@@ -28,7 +28,7 @@ fn step_text(record: &AtifRecord) -> Option<String> {
     event
         .step
         .as_ref()
-        .map(|s| buran::atif::fold::step_text(s))
+        .map(|s| buran_core::atif::fold::step_text(s))
         .filter(|t| !t.is_empty())
 }
 
@@ -226,12 +226,12 @@ fn head_patch_step_source_round_trip() {
     let store = Store::new(dir.path());
     let mut f = store.create(head()).unwrap();
     let id = f.id().to_string();
-    f.append(&buran::atif::emit::message_event(
+    f.append(&buran_core::atif::emit::message_event(
         &id,
-        &ChatMessage::assistant_with_tool_calls(vec![buran::llm::types::ToolCallReq {
+        &ChatMessage::assistant_with_tool_calls(vec![buran_core::llm::types::ToolCallReq {
             id: "call_9".into(),
-            ty: buran::llm::types::FunctionType::Function,
-            function: buran::llm::types::FunctionCall {
+            ty: buran_core::llm::types::FunctionType::Function,
+            function: buran_core::llm::types::FunctionCall {
                 name: "fs/read".into(),
                 arguments: r#"{"path":"a"}"#.into(),
             },
@@ -248,7 +248,7 @@ fn head_patch_step_source_round_trip() {
     assert_eq!(actions[0].action_id, "call_9");
     assert_eq!(actions[0].name.as_deref(), Some("fs/read"));
     // Fold: assistant tool-call message reconstructs.
-    let (history, _, _) = buran::atif::fold::fold_history(&records);
+    let (history, _, _) = buran_core::atif::fold::fold_history(&records);
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].tool_calls.len(), 1);
 

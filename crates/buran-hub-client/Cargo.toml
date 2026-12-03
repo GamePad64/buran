@@ -1,0 +1,26 @@
+[package]
+name = "buran-hub-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+tempfile = "3"
+buran-connectome = { path = "../buran-connectome", optional = true }
+
+[features]
+default = ["connectome"]
+connectome = ["dep:buran-connectome"]
+
+[dev-dependencies]
+# default-features = false: tests that need the runtime are gated behind
+# this crate's own `connectome` feature; leaving the default on here would
+# force the sibling deps to compile even with --no-default-features,
+# defeating the no-sibling CI path (ADR 0016).
+buran-connectome = { path = "../buran-connectome", default-features = false }

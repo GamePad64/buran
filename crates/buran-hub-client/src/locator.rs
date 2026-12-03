@@ -1,0 +1,590 @@
+//! Hub locator: find (or start) a buran-hub instance for a client.
+//!
+//! Precedence: explicit path > `BURAN_HUB_SOCKET` env > state record
+//! (`hub.json`, only when its recorded pid is alive) > systemd user unit >
+//! private spawn. Every candidate is a unix socket that must answer the
+//! `b'J'` dialect handshake to count.
+
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use tokio::process::Command;
+
+use crate::transport::{ConnectError, SocketConnection};
+
+/// Environmental knobs the locator reads; injectable for tests (`Env` is
+/// `pub` only through `test_hooks`).
+#[derive(Debug, Clone, Default)]
+pub struct Env {
+    /// Directory prepended to `PATH` when invoking `systemctl` (tests inject
+    /// a fake script).
+    pub path_prepend: Option<PathBuf>,
+    /// `HOME` override for locating `~/.config/systemd/user/...` (tests).
+    pub home: Option<PathBuf>,
+    /// `XDG_CONFIG_HOME` override: preferred over `home` for the unit
+    /// path, matching `buran_hub::install` (which writes the unit there)
+    /// and systemd's own user-unit lookup.
+    pub config_home: Option<PathBuf>,
+    /// Unit-directory override (tests); production gates on
+    /// `$HOME/.config/systemd/user/buran-hub.service` existing.
+    pub unit_dir: Option<PathBuf>,
+    /// Connectome seed directory for the URL-dispatch dialer. `None` is
+    /// connectome's default (`CONNECTOME_DIR` or
+    /// `$HOME/.config/connectome`), profile `buran`; tests override it
+    /// so the locator node is a fresh identity per test.
+    #[cfg(feature = "connectome")]
+    pub connectome_seed_dir: Option<PathBuf>,
+    /// Quiet knobs for the dialer's runtime (tests): mDNS and NAT probing
+    /// off so a loopback test never binds UDP 5353 or probes a gateway.
+    /// Production (`Env::default()`) leaves both on.
+    #[cfg(feature = "connectome")]
+    pub connectome_quiet: bool,
+}
+
+/// Errors while locating or starting a hub.
+#[derive(Debug, thiserror::Error)]
+pub enum LocateError {
+    #[error("failed to connect to hub socket at {path}")]
+    Connect {
+        path: String,
+        #[source]
+        source: ConnectError,
+    },
+    #[error("failed to spawn private hub: {0}")]
+    Spawn(#[from] std::io::Error),
+    #[error("private hub did not accept connections in time at {path}")]
+    SpawnTimeout { path: String },
+    /// A `buran://hub?…` link was passed but the binary was built without
+    /// the `connectome` feature. A path-shaped value never reaches this arm.
+    #[cfg(feature = "connectome")]
+    #[error("a buran://hub link needs a buran-hub-client build with the `connectome` feature")]
+    ConnectomeUnavailable,
+    /// The URL dial failed before a byte stream existed (no candidates,
+    /// auth, or a relayed reach — a relayed pipe is chunked and cannot
+    /// carry hub frames in v1).
+    #[cfg(feature = "connectome")]
+    #[error("connectome dial failed: {0}")]
+    ConnectomeDial(String),
+    /// The connectome stream came up but the `b'J'` dialect handshake did
+    /// not answer (unknown peer, or a hub that closed first contact).
+    #[cfg(feature = "connectome")]
+    #[error("connectome hub handshake failed")]
+    ConnectomeHandshake,
+}
+
+/// How the located hub came to be; a `PrivateHub` is killed when the guard
+/// drops.
+pub enum HubProvenance {
+    /// Started via `systemctl --user start buran-hub.service` during this
+    /// locate call.
+    SystemdHub,
+    /// An already-running hub (explicit path, env, or state record).
+    ExternalHub,
+    /// Freshly spawned by this client; killed on drop.
+    PrivateHub(Box<PrivateHubGuard>),
+    /// Dialed over connectome from a `buran://hub?…` link; `name` is the
+    /// link's display name (`dn`). The runtime is held because its Drop
+    /// closes the QUIC endpoint under the connection's stream halves.
+    #[cfg(feature = "connectome")]
+    RemoteConnectomeHub {
+        name: String,
+        #[allow(dead_code)] // held for its Drop side effect, never read
+        runtime: buran_connectome::runtime::ConnectomeRuntime,
+    },
+}
+
+// ConnectomeRuntime has no Debug; the provenance enum's Debug is only a
+// log aid, so it prints the discriminant-relevant fields by hand.
+impl std::fmt::Debug for HubProvenance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HubProvenance::SystemdHub => f.write_str("SystemdHub"),
+            HubProvenance::ExternalHub => f.write_str("ExternalHub"),
+            HubProvenance::PrivateHub(guard) => f
+                .debug_struct("PrivateHub")
+                .field("socket", &guard.socket_path())
+                .finish(),
+            #[cfg(feature = "connectome")]
+            HubProvenance::RemoteConnectomeHub { name, .. } => f
+                .debug_struct("RemoteConnectomeHub")
+                .field("name", name)
+                .finish(),
+        }
+    }
+}
+
+/// Default candidate socket: `$XDG_RUNTIME_DIR/buran/hub.sock`, else
+/// `~/.local/state/buran/hub.sock`.
+pub fn default_socket_path() -> PathBuf {
+    if let Some(dir) = std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|d| !d.is_empty())
+    {
+        return PathBuf::from(dir).join("buran").join("hub.sock");
+    }
+    state_dir().join("hub.sock")
+}
+
+/// Canonical state record path: `~/.local/state/buran/hub.json`.
+pub fn state_record_path() -> PathBuf {
+    state_dir().join("hub.json")
+}
+
+fn state_dir() -> PathBuf {
+    if let Some(dir) = std::env::var("XDG_STATE_HOME")
+        .ok()
+        .filter(|d| !d.is_empty())
+    {
+        return PathBuf::from(dir).join("buran");
+    }
+    home_dir()
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join(".local/state/buran")
+}
+
+fn home_dir() -> Option<PathBuf> {
+    std::env::var("HOME")
+        .ok()
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+}
+
+/// Object-safe duplex stream so a unix socket and a connectome QUIC pair
+/// sit behind one connection type. `connect_over` stores split halves by
+/// value; boxing the unsplit stream and splitting it once is the seam,
+/// not a second handshake.
+pub trait Duplex: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Duplex for T {}
+
+/// A hub connection whose transport is not necessarily a unix socket: a
+/// connectome dial yields QUIC stream halves, so the located connection
+/// splits a boxed duplex once. Socket paths behave exactly as before —
+/// only the concrete type is hidden.
+pub type LocatedConnection = crate::transport::HubConnection<Box<dyn Duplex>>;
+
+/// Locate a hub using default paths and the `BURAN_HUB_SOCKET` env override.
+///
+/// `explicit` is usually a socket path; a `buran://hub?…` connectome link
+/// is dispatched to the connectome dialer instead (proof frame first,
+/// then the `b'J'` handshake over the QUIC stream). Socket paths behave
+/// exactly as before.
+pub async fn locate(
+    explicit: Option<&Path>,
+) -> Result<(LocatedConnection, HubProvenance), LocateError> {
+    test_hooks::locate_with_env(state_record_path(), explicit, Env::default()).await
+}
+
+/// Resolve a hub socket PATH (not a connection): same precedence as
+/// [`locate`] — explicit > env > live state record > systemd start >
+/// private spawn — but the caller opens (and may re-open) the socket
+/// itself (the `attach` bridge needs a raw framing socket, not the typed
+/// [`SocketConnection`]). A [`HubProvenance::PrivateHub`] provenance keeps
+/// the spawned hub alive for the caller.
+pub async fn resolve_socket(
+    explicit: Option<&Path>,
+) -> Result<(PathBuf, HubProvenance), LocateError> {
+    let record = state_record_path();
+    // 1. Candidates: explicit > env > live state record.
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(p) = explicit {
+        candidates.push(p.to_path_buf());
+    }
+    if let Ok(p) = std::env::var("BURAN_HUB_SOCKET") {
+        candidates.push(p.into());
+    }
+    if let Some(s) = record_socket_if_alive(&record) {
+        candidates.push(s);
+    }
+    for path in &candidates {
+        if SocketConnection::connect_unix(path).await.is_ok() {
+            return Ok((path.clone(), HubProvenance::ExternalHub));
+        }
+    }
+    // 2. systemd attempt, then re-check (same polling as `locate`).
+    if try_systemd_start(&Env::default()).await {
+        for path in &candidates {
+            if SocketConnection::connect_unix(path).await.is_ok() {
+                return Ok((path.clone(), HubProvenance::SystemdHub));
+            }
+        }
+    }
+    // 3. Private spawn on a fresh scratch socket.
+    let tmp = tempfile::tempdir().map_err(LocateError::Spawn)?;
+    let socket = tmp.path().join("hub.sock");
+    let guard = spawn_private_hub(&socket, Some(tmp)).await?;
+    if connect_polling(&socket).await.is_some() {
+        return Ok((socket, HubProvenance::PrivateHub(Box::new(guard))));
+    }
+    Err(LocateError::SpawnTimeout {
+        path: socket.display().to_string(),
+    })
+}
+
+/// Injectable core (paths only): candidates are tried in order, then
+/// systemd, then a private spawn. A `buran://hub?…` explicit value routes
+/// to the connectome dialer and never reaches the socket candidates.
+pub async fn locate_with(
+    record: PathBuf,
+    explicit: Option<&Path>,
+) -> Result<(LocatedConnection, HubProvenance), LocateError> {
+    test_hooks::locate_with_env(record, explicit, Env::default()).await
+}
+
+/// A `buran://hub?…` link passed as the explicit hub: dial the crypto-id,
+/// write the first-contact proof frame (echoing the scanned URL verbatim,
+/// including the `k` bearer secret), then perform the `b'J'` handshake
+/// over the QUIC stream halves. The proof is written unconditionally —
+/// the client cannot know whether the hub already recorded it, and the
+/// accept side tolerates the leading frame from a known peer.
+///
+/// The first write happens WHILE the hub's `accept_session` is in flight:
+/// quinn 0.11 does not complete `accept_bi` until the opener has written,
+/// so writing after accept returns would deadlock both sides.
+#[cfg(feature = "connectome")]
+async fn dial_connectome(
+    link: &buran_connectome::link::HubLink,
+    seed_dir: Option<PathBuf>,
+    quiet: bool,
+) -> Result<(LocatedConnection, HubProvenance), LocateError> {
+    use crate::transport::HubConnection;
+    use buran_connectome::runtime::{ConnectomeRuntime, DialError, RuntimeConfig};
+
+    let cfg = match seed_dir {
+        Some(dir) => RuntimeConfig::new().seed_dir(dir),
+        None => RuntimeConfig::new(),
+    };
+    // Tests turn mDNS/NAT off (no UDP 5353 bind, no gateway probe);
+    // `Env::default()` leaves them on.
+    let cfg = if quiet {
+        cfg.mdns(false).nat(false)
+    } else {
+        cfg
+    };
+    let (runtime, _discovery) = ConnectomeRuntime::start(cfg)
+        .await
+        .map_err(|e| LocateError::ConnectomeDial(e.to_string()))?;
+    let (reader, mut writer) = runtime.dial_hub(link).await.map_err(|e| match e {
+        DialError::Relayed => LocateError::ConnectomeDial(
+            "hub unreachable (relayed path not supported yet)".to_string(),
+        ),
+        other => LocateError::ConnectomeDial(other.to_string()),
+    })?;
+    // First-contact proof: the scanned URL, verbatim (including the `k`
+    // bearer secret — it is never rebuilt from discovery). The frame is
+    // the first write, so accept_bi completes on the hub side. A hub that
+    // already knows this peer consumes the frame and continues; an
+    // unknown peer is admitted by it.
+    let proof = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "_buran/hubLink": link.encode(),
+        }
+    }))
+    .expect("first-contact frame serializes");
+    crate::framing::write_frame(&mut writer, &proof)
+        .await
+        .map_err(|_| LocateError::ConnectomeHandshake)?;
+    // Dialect byte BEFORE the halves split (the hub answers `b'J'` while
+    // the proof frame it just consumed is still the only thing in flight —
+    // `connect_after_handshake` reads that single answer byte and then
+    // splits). Writing after a split-then-handshake would re-enter the
+    // proof-frame ambiguity the hub's `serve_known` special-cases.
+    use tokio::io::AsyncWriteExt;
+    writer
+        .write_all(&[crate::framing::DIALECT_BYTE])
+        .await
+        .map_err(|_| LocateError::ConnectomeHandshake)?;
+    writer
+        .flush()
+        .await
+        .map_err(|_| LocateError::ConnectomeHandshake)?;
+    // The QUIC halves are re-joined into one unsplit duplex, boxed behind
+    // the object-safe [`Duplex`] trait (the same type erasure the unix
+    // boxed path uses), and split ONCE inside `connect_after_handshake` —
+    // so a connectome stream and a unix socket sit behind one
+    // `LocatedConnection` type with the handshake already consumed.
+    let stream: Box<dyn Duplex> = Box::new(tokio::io::join(reader, writer));
+    let conn = HubConnection::<Box<dyn Duplex>>::connect_after_handshake(stream)
+        .await
+        .map_err(|_| LocateError::ConnectomeHandshake)?;
+    let name = link.name.clone();
+    Ok((conn, HubProvenance::RemoteConnectomeHub { name, runtime }))
+}
+
+/// Test hooks: the real buran-hub binary does not exist until Task 4, so
+/// these seams let tests drive the systemd and private-spawn paths with
+/// stubs.
+pub mod test_hooks {
+    pub use super::Env;
+
+    pub use super::record_socket_if_alive;
+
+    /// The unit path `try_systemd_start` would gate on for `env`; exposed
+    /// so the install test can pin install/locator path agreement.
+    /// The unit path `try_systemd_start` would gate on for `env`; exposed
+    /// so the install test can pin install/locator path agreement.
+    pub fn systemd_unit_path(env: &Env) -> Option<PathBuf> {
+        super::unit_path(env)
+    }
+
+    use super::*;
+
+    /// Locate a hub with fully injected environment (systemd fake tests).
+    pub async fn locate_with_env(
+        record: PathBuf,
+        explicit: Option<&Path>,
+        env: Env,
+    ) -> Result<(LocatedConnection, HubProvenance), LocateError> {
+        // 0. A `buran://hub?…` explicit value is a connectome link, not a
+        // socket path: dial it and never touch the socket candidates.
+        #[cfg(feature = "connectome")]
+        if let Some(explicit) = explicit
+            && let Ok(text) = explicit.to_str().ok_or(())
+            && text.starts_with("buran://hub")
+        {
+            let link = buran_connectome::link::HubLink::parse(text)
+                .map_err(|e| LocateError::ConnectomeDial(e.to_string()))?;
+            return dial_connectome(&link, env.connectome_seed_dir, env.connectome_quiet).await;
+        }
+
+        // 1. Candidates: explicit > env > live state record.
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Some(p) = explicit {
+            candidates.push(p.to_path_buf());
+        }
+        if let Ok(p) = std::env::var("BURAN_HUB_SOCKET") {
+            candidates.push(p.into());
+        }
+        if let Some(s) = record_socket_if_alive(&record) {
+            candidates.push(s);
+        }
+        for path in &candidates {
+            if let Ok(conn) = SocketConnection::connect_unix_boxed(path).await {
+                return Ok((conn, HubProvenance::ExternalHub));
+            }
+        }
+        // 2. systemd attempt, then re-check candidates. A freshly started
+        // unit needs a moment to bind its socket, so poll briefly (brief:
+        // up to 3 s) before giving up on the systemd branch.
+        if try_systemd_start(&env).await {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+            loop {
+                for path in &candidates {
+                    if let Ok(conn) = SocketConnection::connect_unix_boxed(path).await {
+                        return Ok((conn, HubProvenance::SystemdHub));
+                    }
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        }
+        // 3. Private spawn of our own hub on a fresh scratch socket.
+        let tmp = tempfile::tempdir().map_err(LocateError::Spawn)?;
+        let socket = tmp.path().join("hub.sock");
+        let guard = spawn_private_hub(&socket, Some(tmp)).await?;
+        match connect_polling(&socket).await {
+            Some(conn) => Ok((conn, HubProvenance::PrivateHub(Box::new(guard)))),
+            None => Err(LocateError::SpawnTimeout {
+                path: socket.display().to_string(),
+            }),
+        }
+    }
+
+    /// Locate with the private-spawn binary overridden (any long-lived
+    /// process, e.g. a stub script), so the spawn path is testable without
+    /// the real hub binary. Socket arguments are prepended before `extra`.
+    pub async fn spawn_with_override(
+        _record: &Path,
+        bin: &Path,
+        extra: &[String],
+    ) -> Result<(LocatedConnection, HubProvenance), LocateError> {
+        let tmp = tempfile::tempdir().map_err(LocateError::Spawn)?;
+        let socket = tmp.path().join("hub.sock");
+        let guard = spawn_private_hub_with(bin, extra, &socket, Some(tmp)).await?;
+        match connect_polling(&socket).await {
+            Some(conn) => Ok((conn, HubProvenance::PrivateHub(Box::new(guard)))),
+            None => Err(LocateError::SpawnTimeout {
+                path: socket.display().to_string(),
+            }),
+        }
+    }
+}
+
+/// Read the state record and return its socket path only when the recorded
+/// pid is alive; a dead pid (or unparseable record) is ignored.
+pub fn record_socket_if_alive(record: &Path) -> Option<PathBuf> {
+    let text = std::fs::read_to_string(record).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    if v["pid"].as_u64().is_some_and(pid_alive) {
+        v["socket"].as_str().map(PathBuf::from)
+    } else {
+        None
+    }
+}
+
+/// Signal-0 liveness probe without a libc dependency.
+fn pid_alive(pid: u64) -> bool {
+    std::process::Command::new("kill")
+        .args(["-0", &pid.to_string()])
+        .output()
+        .map(|o| o.status.success())
+        .unwrap_or(false)
+}
+
+/// Unit path the systemd gate uses: `unit_dir` override, else
+/// XDG_CONFIG_HOME, else `$HOME/.config` — same order as
+/// `buran_hub::install::config_root`.
+pub(crate) fn unit_path(env: &Env) -> Option<PathBuf> {
+    if let Some(dir) = &env.unit_dir {
+        return Some(dir.join("buran-hub.service"));
+    }
+    let config = env.config_home.clone().or_else(|| {
+        std::env::var("XDG_CONFIG_HOME")
+            .ok()
+            .filter(|d| !d.is_empty())
+            .map(PathBuf::from)
+    });
+    if let Some(base) = config {
+        return Some(base.join("systemd/user/buran-hub.service"));
+    }
+    env.home
+        .clone()
+        .or_else(home_dir)
+        .map(|h| h.join(".config/systemd/user/buran-hub.service"))
+}
+
+/// Start the hub via systemd when the unit is installed and `systemctl`
+/// exists on the (possibly injected) `PATH`. Any failure returns `false` so
+/// the locator falls through to a private spawn; readiness is judged by the
+/// caller's reconnect.
+async fn try_systemd_start(env: &Env) -> bool {
+    // Resolution order mirrors `buran_hub::install::config_root`
+    // (XDG_CONFIG_HOME first, then $HOME/.config): the install gate and
+    // the locate gate must look at the same file.
+    let Some(unit) = unit_path(env) else {
+        return false;
+    };
+    if !unit.exists() {
+        return false;
+    }
+    // Resolve `systemctl` ourselves: std resolves the program with the
+    // *parent's* PATH before env overrides apply, so prepending a fake
+    // directory via `cmd.env("PATH", ...)` alone would never be picked up.
+    let systemctl = match &env.path_prepend {
+        Some(dir) => dir.join("systemctl"),
+        None => PathBuf::from("systemctl"),
+    };
+    // Gate on the binary actually existing before invoking it (brief:
+    // "systemctl on PATH" pre-check); keeps the no-systemd case cheap and
+    // failure-free.
+    match &env.path_prepend {
+        Some(_) => {
+            if !systemctl.exists() {
+                return false;
+            }
+        }
+        None => {
+            if which_systemctl().is_none() {
+                return false;
+            }
+        }
+    }
+    let mut cmd = Command::new(systemctl);
+    if let Some(prepend) = &env.path_prepend {
+        let new_path = std::env::var("PATH")
+            .map(|p| format!("{}:{p}", prepend.display()))
+            .unwrap_or_else(|_| prepend.display().to_string());
+        cmd.env("PATH", new_path);
+    }
+    cmd.args(["--user", "start", "buran-hub.service"])
+        .output()
+        .await
+        .is_ok_and(|out| out.status.success())
+}
+
+/// Look `systemctl` up on `PATH` (the brief's pre-check) without spawning.
+fn which_systemctl() -> Option<PathBuf> {
+    let path = std::env::var("PATH").ok()?;
+    std::env::split_paths(&path)
+        .map(|dir| dir.join("systemctl"))
+        .find(|p| p.is_file())
+}
+
+/// Spawn the real hub binary for a private session (resolved from the
+/// current executable's directory, then `PATH`).
+async fn spawn_private_hub(
+    socket: &Path,
+    tmp: Option<tempfile::TempDir>,
+) -> Result<PrivateHubGuard, LocateError> {
+    let bin = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.join("buran-hub")))
+        .filter(|p| p.exists());
+    let bin = bin.unwrap_or_else(|| PathBuf::from("buran-hub"));
+    spawn_private_hub_with(&bin, &[], socket, tmp).await
+}
+
+/// Spawn a hub process and take ownership of its lifetime in the returned
+/// guard. Invoked as `<bin> serve --socket <path>` plus any `extra`
+/// arguments; test stubs parse the same shape.
+async fn spawn_private_hub_with(
+    bin: &Path,
+    extra: &[String],
+    socket: &Path,
+    tmp: Option<tempfile::TempDir>,
+) -> Result<PrivateHubGuard, LocateError> {
+    let mut cmd = Command::new(bin);
+    cmd.arg("serve");
+    cmd.arg("--socket");
+    cmd.arg(socket);
+    cmd.args(extra);
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::null());
+    cmd.stderr(std::process::Stdio::null());
+    let child = cmd.spawn().map_err(LocateError::Spawn)?;
+    Ok(PrivateHubGuard {
+        child,
+        socket: socket.to_path_buf(),
+        _tmp: tmp,
+    })
+}
+
+/// Poll the boxed unix connector until the hub socket answers the dialect
+/// handshake.
+async fn connect_polling(socket: &Path) -> Option<LocatedConnection> {
+    for _ in 0..10 {
+        if let Ok(conn) = SocketConnection::connect_unix_boxed(socket).await {
+            return Some(conn);
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    None
+}
+
+/// Keeps the privately spawned hub alive while held; kills it on drop.
+#[derive(Debug)]
+pub struct PrivateHubGuard {
+    child: tokio::process::Child,
+    socket: PathBuf,
+    /// Scratch directory holding the socket; removed with the guard so no
+    /// stale socket file outlives the hub.
+    _tmp: Option<tempfile::TempDir>,
+}
+
+impl PrivateHubGuard {
+    pub fn socket_path(&self) -> &Path {
+        &self.socket
+    }
+}
+
+impl Drop for PrivateHubGuard {
+    fn drop(&mut self) {
+        // `start_kill` is async-safe: sends SIGKILL without awaiting.
+        let _ = self.child.start_kill();
+    }
+}

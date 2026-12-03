@@ -1,4 +1,4 @@
-use buran::agentsmd::load_system_instructions;
+use buran_agent::agentsmd::load_system_instructions;
 use std::fs;
 
 #[test]

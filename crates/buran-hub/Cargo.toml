@@ -1,0 +1,32 @@
+[package]
+name = "buran-hub"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Buran hub: session registry, agent spawner, unix-socket ACP server"
+
+[dependencies]
+# default-features = false: hub's own `connectome` feature (below) decides.
+# Leaving hub-client's default on would force the sibling deps to compile
+# even with `--no-default-features` (ADR 0016).
+buran-hub-client = { path = "../buran-hub-client", default-features = false }
+# Optional: the sibling connectome checkout is not distributable (no public
+# repo), so the connectome layer is feature-gated (default on). See ADR 0016.
+buran-connectome = { path = "../buran-connectome", optional = true }
+tokio = { workspace = true, features = ["fs"] }
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+agent-client-protocol = { version = "5", features = ["stdio", "process"] }
+
+[features]
+default = ["connectome"]
+connectome = ["buran-hub-client/connectome", "dep:buran-connectome"]
+
+[dev-dependencies]
+tempfile = "3"

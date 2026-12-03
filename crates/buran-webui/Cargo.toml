@@ -1,0 +1,39 @@
+[package]
+name = "buran-webui"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+name = "buran_webui"
+path = "src/lib.rs"
+
+[[bin]]
+name = "buran-webui"
+path = "src/main.rs"
+
+[dependencies]
+axum = { workspace = true, features = ["ws", "query", "json"] }
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+anyhow.workspace = true
+thiserror.workspace = true
+clap.workspace = true
+tracing.workspace = true
+rust-embed = { version = "8", features = ["interpolate-folder-path"] }
+# default-features = false: feature unification would force the sibling
+# connectome deps to compile under --no-default-features (ADR 0016).
+buran-hub-client = { path = "../buran-hub-client", default-features = false }
+# Feature-gated sibling dep (ADR 0016): the /api/qr endpoint only renders
+# when the hub announced a connectome link.
+buran-connectome = { path = "../buran-connectome", optional = true }
+
+[features]
+default = ["connectome"]
+connectome = ["dep:buran-connectome"]
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+tempfile = "3"

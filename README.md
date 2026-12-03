@@ -192,6 +192,76 @@ The client may call only `initialize / newSession / loadSession / prompt / stop 
 - **HTTP**: `buran serve --listen 127.0.0.1:8080` serves ACP over HTTP/1.1 + WebSocket on `/acp` (plus `GET /health`) via the official [`agent-client-protocol-http`](https://crates.io/crates/agent-client-protocol-http) stack — one connection per ACP session, each with its own MCP children (ADR 0010). Works natively on Windows, macOS, Linux. HTTP/2 is a deliberate later amendment; TLS and auth beyond loopback belong to the reverse proxy in front (caddy/nginx), not to buran.
 - **Unix socket / TCP without HTTP**: stdio is transport-agnostic, so `socat UNIX-LISTEN:buran.sock,fork EXEC:buran serve` (or `TCP-LISTEN:...`) fronts it with zero code — the Unix recipe; Windows has `--listen` instead.
 
+## Hub: one session, many clients
+
+`buran-hub` is the session hub (ADR 0015): it owns every `buran serve` agent process and multiplexes the TUI, the WebUI, and Zed onto shared live sessions. Clients connect over a unix socket; the hub fans `session/update` out to every subscriber, admits one prompt per session at a time (a second concurrent prompt gets `-32000 session busy`), and resolves permission questions first-reply-wins — the first subscriber to answer decides, every other dialog closes via a `_buran/permissionResolved` notification.
+
+```bash
+cargo install --path crates/buran-hub        # the hub binary
+cargo install --path crates/buran-webui      # the web UI (serves the embedded SPA)
+
+buran-hub install                            # write + start the systemd user unit
+systemctl --user status buran-hub            # long-lived hub with a live hub.json
+```
+
+On startup the hub writes `~/.local/state/buran/hub.json` (`{socket, pid, version, started_at}`) and removes it on clean exit; the locator treats a record whose pid is dead as absent, and clients fall back to spawning a private hub (no systemd needed — `buran-tui` works anywhere).
+
+`buran-hub serve --connectome` also announces the hub as a connectome link and prints a QR code of that link to stderr (never stdout). Scan it to attach a remote client. The QR carries a per-start bearer secret (`k`) that is not in the discovery announce, so browsing mDNS is not enough to attach. An inbound session from a peer that is not in `~/.local/state/buran/known_peers.json` is closed before the dialect handshake unless it presents that secret; a successful first contact is recorded there (mode 0600). A phone or `zbarimg` can decode the QR — that check is manual, not CI. If connectome cannot start, the unix socket still comes up and no QR is printed.
+
+### Remote hub over connectome (QR workflow)
+
+The connectome path (ADR 0016) lets a client on another machine — or a phone driving the WebUI — attach to your hub over QUIC without any tunnel. First contact is by link only: the discovery announce never admits anyone, because it carries no secret.
+
+```text
+machine A (hub)                              machine B (client)
+─────────────────                            ──────────────────
+buran-hub serve --connectome
+  → prints buran://hub?i=…&k=… QR to stderr
+          │  scan (phone camera / zbarimg)   │
+          └──────────────────────────────────►buran-tui --hub 'buran://hub?i=…&k=…'
+                                              or: buran-webui --hub 'buran://hub?…'
+                                              → the hub's sessions appear
+```
+
+Both clients take the link as their `--hub` value (`buran-tui --hub 'buran://…'`, `buran-webui --hub 'buran://…'`) — the locator recognizes the scheme and dials connectome instead of a socket. On the client side, scanned sessions behave exactly like local ones: streamed text, prompts, approve/deny.
+
+Security model, in one line each:
+
+- The announce is public (crypto-id, address, name); the bearer secret `k` travels only inside the QR link. First contact must echo the scanned link verbatim (constant-time compare) or the socket closes before any handshake.
+- `k` rotates at hub start — a QR from yesterday's run is dead.
+- Successful first contacts are pinned in `known_peers.json`; after that the secret is not needed again (until the hub restarts with a new one).
+- Relayed dials are not supported in v1: a connectome relay surfaces as "hub unreachable" — direct reachability (LAN, mDNS, hole-punched QUIC) is the assumption.
+
+**Zed cannot dial connectome.** Zed speaks stdio ACP only, and `buran-hub attach` bridges stdio to the *local unix socket*; it has no `buran://` dialer. The remote path for Zed remains an ssh tunnel to the hub host (`ssh -L` the socket path, then run `buran-hub attach` there), or drive the remote hub with `buran-tui`/`buran-webui`, which do speak the link.
+
+**Manual cross-host scenario** (the DoD check for this path; run it on two machines, or two network namespaces on one):
+
+1. On the hub host: `buran-hub serve --connectome`. *Expected*: the unix socket comes up, and a QR encoding `buran://hub?i=<68 hex>&v4=<addr>&dn=buran-hub&k=<secret>&v=1` prints on stderr. Decode it (`zbarimg --qr` or a phone) and copy the plain-text link.
+2. On the client host: `buran-tui --hub '<link>'`. *Expected*: the TUI starts with the hub's session list; provenance is the remote hub, not a locally spawned one.
+3. Prompt from the TUI. *Expected*: streamed `session/update` text renders as on a local hub.
+4. Trigger a tool call that needs approval. *Expected*: the permission dialog appears on the client; Approve runs the tool, Deny returns the refusal to the model.
+5. Restart the hub (same seed) and re-dial with the *old* link. *Expected*: rejection — `k` rotated at restart; scan the fresh QR.
+6. Dial with a tampered link (flip one hex char in `k`). *Expected*: the hub closes the connection before the dialect handshake; nothing is recorded in `known_peers.json`.
+
+**Sharing a session live.** Start `buran-tui` twice: both attach to the same hub, and both see the identical `session/update` stream. Approving a tool call in one closes the permission dialog in the other. If the agent process dies (crash, OOM kill), the registry entry flips to `Dead` and `session/load` spawns a fresh `buran serve --resume <id>` — the conversation replays from the ATIF transcript into every attached client.
+
+**Zed (or any stdio ACP client).** `buran-hub attach` is a stdio ↔ unix-socket bridge; point Zed's custom ACP agent at it:
+
+```json
+{
+  "agent": {
+    "buran": {
+      "command": "buran-hub",
+      "args": ["attach"]
+    }
+  }
+}
+```
+
+Zed's `initialize` capabilities flow through the bridge into the hub's delegator: when the agent asks `fs/read_text_file`, the hub forwards the request to Zed (the session owner) or the longest-connected capable subscriber, falling back to the agent's bundled fs MCP server when no capable client is attached (ADR 0005).
+
+**WebUI.** `buran-webui --listen 127.0.0.1:8090` serves the Svelte SPA (embedded at build time, `npm run build` before `cargo build`) with the dashboard, a live transcript, prompts, and approve/deny — all against the same hub. Browser-side fs requests are path-restricted to the session cwd; non-loopback binds without `--web-token` auto-generate a token.
+
 ## HTTP: hclient
 
 All outbound HTTP goes through [hclient](https://github.com/GamePad64/hclient) — sans-io at the core, native transport (tokio + rustls), its own SSE decoding for streaming responses, and `hclient-mock` for tests. No reqwest, no hand-rolled SSE, no provider SDKs. The `--listen` server side is the official ACP HTTP transport crate, not a buran-built stack.

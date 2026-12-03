@@ -13,7 +13,29 @@ jobs:
         with:
           components: rustfmt, clippy
       - uses: Swatinem/rust-cache@v2.9.3
+      # The connectome layer depends on GamePad64/connectome via a relative
+      # path into a SIBLING checkout. That repo is local-only (no public
+      # remote), so CI cannot check it out; instead we drop in stub manifests
+      # (never compiled) and build with the `connectome` feature off.
+      # See docs/adr/0016-connectome-transport.md ("CI strategy").
+      - run: bash .github/scripts/connectome-stubs.sh ../../connectome/connectome
+      # The webui embeds the built SPA (rust-embed): the frontend must be
+      # built BEFORE cargo tests so the assets directory has real content
+      # and the release binary carries the dashboard.
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: crates/buran-webui/frontend/package-lock.json
+      - run: npm ci
+        working-directory: crates/buran-webui/frontend
+      - run: npm run build
+        working-directory: crates/buran-webui/frontend
+      - run: npx vitest run
+        working-directory: crates/buran-webui/frontend
+      # --no-default-features on every workspace member is what turns the
+      # connectome layer off (each crate's default = ["connectome"]).
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets -- -D warnings
-      - run: cargo test --workspace
-      - run: cargo build --release
+      - run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
+      - run: cargo test --workspace --no-default-features
+      - run: cargo build --release --workspace --no-default-features

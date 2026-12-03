@@ -3,10 +3,10 @@
 //! a system instruction, and optional user focus instructions. Failures
 //! propagate — all-or-nothing, no fake summaries.
 
-use buran::compact::summarizer::{BuiltinSummarizer, Summarizer};
-use buran::config::{ApiKey, ProviderConfig};
-use buran::llm::LlmClient;
-use buran::llm::types::ChatMessage;
+use buran_agent::compact::summarizer::{BuiltinSummarizer, Summarizer};
+use buran_agent::llm::LlmClient;
+use buran_core::config::{ApiKey, ProviderConfig};
+use buran_core::llm::types::ChatMessage;
 use hclient::mock::MockTransport;
 use hclient::{Client, Error as HclientError, ErrorKind};
 
