@@ -219,7 +219,6 @@ async fn buran_url_dispatch_dials_connectome_and_returns_provenance() {
 
     // Hub half: accept one session, read the proof frame, answer the
     // dialect handshake, answer the client's first post-handshake request.
-    // Hub half: accept one session, read the proof frame, answer the
     // dialect handshake, answer the client's first post-handshake request.
     // Joined with the client half (not detached): the hub runtime must
     // stay alive until the response frame has flushed.
