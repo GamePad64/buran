@@ -208,6 +208,41 @@ On startup the hub writes `~/.local/state/buran/hub.json` (`{socket, pid, versio
 
 `buran-hub serve --connectome` also announces the hub as a connectome link and prints a QR code of that link to stderr (never stdout). Scan it to attach a remote client. The QR carries a per-start bearer secret (`k`) that is not in the discovery announce, so browsing mDNS is not enough to attach. An inbound session from a peer that is not in `~/.local/state/buran/known_peers.json` is closed before the dialect handshake unless it presents that secret; a successful first contact is recorded there (mode 0600). A phone or `zbarimg` can decode the QR — that check is manual, not CI. If connectome cannot start, the unix socket still comes up and no QR is printed.
 
+### Remote hub over connectome (QR workflow)
+
+The connectome path (ADR 0016) lets a client on another machine — or a phone driving the WebUI — attach to your hub over QUIC without any tunnel. First contact is by link only: the discovery announce never admits anyone, because it carries no secret.
+
+```text
+machine A (hub)                              machine B (client)
+─────────────────                            ──────────────────
+buran-hub serve --connectome
+  → prints buran://hub?i=…&k=… QR to stderr
+          │  scan (phone camera / zbarimg)   │
+          └──────────────────────────────────►buran-tui --hub 'buran://hub?i=…&k=…'
+                                              or: buran-webui --hub 'buran://hub?…'
+                                              → the hub's sessions appear
+```
+
+Both clients take the link as their `--hub` value (`buran-tui --hub 'buran://…'`, `buran-webui --hub 'buran://…'`) — the locator recognizes the scheme and dials connectome instead of a socket. On the client side, scanned sessions behave exactly like local ones: streamed text, prompts, approve/deny.
+
+Security model, in one line each:
+
+- The announce is public (crypto-id, address, name); the bearer secret `k` travels only inside the QR link. First contact must echo the scanned link verbatim (constant-time compare) or the socket closes before any handshake.
+- `k` rotates at hub start — a QR from yesterday's run is dead.
+- Successful first contacts are pinned in `known_peers.json`; after that the secret is not needed again (until the hub restarts with a new one).
+- Relayed dials are not supported in v1: a connectome relay surfaces as "hub unreachable" — direct reachability (LAN, mDNS, hole-punched QUIC) is the assumption.
+
+**Zed cannot dial connectome.** Zed speaks stdio ACP only, and `buran-hub attach` bridges stdio to the *local unix socket*; it has no `buran://` dialer. The remote path for Zed remains an ssh tunnel to the hub host (`ssh -L` the socket path, then run `buran-hub attach` there), or drive the remote hub with `buran-tui`/`buran-webui`, which do speak the link.
+
+**Manual cross-host scenario** (the DoD check for this path; run it on two machines, or two network namespaces on one):
+
+1. On the hub host: `buran-hub serve --connectome`. *Expected*: the unix socket comes up, and a QR encoding `buran://hub?i=<68 hex>&v4=<addr>&dn=buran-hub&k=<secret>&v=1` prints on stderr. Decode it (`zbarimg --qr` or a phone) and copy the plain-text link.
+2. On the client host: `buran-tui --hub '<link>'`. *Expected*: the TUI starts with the hub's session list; provenance is the remote hub, not a locally spawned one.
+3. Prompt from the TUI. *Expected*: streamed `session/update` text renders as on a local hub.
+4. Trigger a tool call that needs approval. *Expected*: the permission dialog appears on the client; Approve runs the tool, Deny returns the refusal to the model.
+5. Restart the hub (same seed) and re-dial with the *old* link. *Expected*: rejection — `k` rotated at restart; scan the fresh QR.
+6. Dial with a tampered link (flip one hex char in `k`). *Expected*: the hub closes the connection before the dialect handshake; nothing is recorded in `known_peers.json`.
+
 **Sharing a session live.** Start `buran-tui` twice: both attach to the same hub, and both see the identical `session/update` stream. Approving a tool call in one closes the permission dialog in the other. If the agent process dies (crash, OOM kill), the registry entry flips to `Dead` and `session/load` spawns a fresh `buran serve --resume <id>` — the conversation replays from the ATIF transcript into every attached client.
 
 **Zed (or any stdio ACP client).** `buran-hub attach` is a stdio ↔ unix-socket bridge; point Zed's custom ACP agent at it:
