@@ -1,3 +1,5 @@
+#![cfg(feature = "connectome")]
+
 //! Hybrid discovery runtime: Auto falls back to embed when no daemon
 //! answers, the first-run seed is 0600 and never reaches stderr, and two
 //! in-process nodes exchange hub frames over loopback QUIC.

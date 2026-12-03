@@ -16,16 +16,25 @@ thiserror.workspace = true
 # Sibling checkout of GamePad64/connectome, expected next to the buran
 # checkout (`../connectome` from the repo root). Paths are relative to this
 # crate's Cargo.toml in the MAIN checkout layout: four levels up is the
-# directory that contains both buran and connectome. CI checks the sibling
-# out at the same relative spot (see .github/workflows/ci.yml and
-# docs/adr/0016-connectome-transport.md).
-connectome-runtime = { path = "../../../../connectome/connectome/crates/connectome-runtime" }
-connectome-node = { path = "../../../../connectome/connectome/crates/connectome-node" }
-connectome-session = { path = "../../../../connectome/connectome/crates/connectome-session" }
-connectome-crypto = { path = "../../../../connectome/connectome/crates/connectome-crypto" }
+# directory that contains both buran and connectome. CI provisions the
+# sibling at the same relative spot (see .github/workflows/ci.yml and
+# docs/adr/0016-connectome-transport.md). Gated behind the `connectome`
+# feature so builds without a sibling checkout still resolve metadata
+# (a missing path dep fails `cargo metadata` even when optional).
+connectome-runtime = { path = "../../../../connectome/connectome/crates/connectome-runtime", optional = true }
+connectome-node = { path = "../../../../connectome/connectome/crates/connectome-node", optional = true }
+connectome-session = { path = "../../../../connectome/connectome/crates/connectome-session", optional = true }
+connectome-crypto = { path = "../../../../connectome/connectome/crates/connectome-crypto", optional = true }
+
+[features]
+default = ["connectome"]
+connectome = ["dep:connectome-runtime", "dep:connectome-node", "dep:connectome-session", "dep:connectome-crypto"]
 
 [dev-dependencies]
-buran-hub-client = { path = "../buran-hub-client" }
+# default-features = false: enabling hub-client's `connectome` feature from
+# here would force this crate's own sibling deps to build for `cargo test`,
+# defeating the no-sibling CI path (ADR 0016).
+buran-hub-client = { path = "../buran-hub-client", default-features = false }
 serde_json.workspace = true
 tempfile = "3"
 tokio.workspace = true

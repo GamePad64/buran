@@ -1,3 +1,5 @@
+#![cfg(feature = "connectome")]
+
 //! Transport bridge tests: the framing round-trip vectors from
 //! buran-hub-client's framing suite (copied verbatim, see provenance note
 //! below) must survive a trip over [`BridgeStream`] with byte-identical
