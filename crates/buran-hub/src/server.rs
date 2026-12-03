@@ -219,6 +219,7 @@ pub async fn run(socket: &Path) -> anyhow::Result<()> {
 /// `run` plus the connectome accept path: announce, QR on stderr, inbound
 /// sessions gated by `known_peers`. A connectome start failure leaves the
 /// unix socket up and prints no QR (the feature is off, not fatal).
+#[cfg(feature = "connectome")]
 pub async fn run_connectome(socket: &Path) -> anyhow::Result<()> {
     run_inner(
         socket,
@@ -268,28 +269,38 @@ async fn run_inner(
     // Moved into the accept task. Aborting that task on shutdown drops
     // the last `ConnectomeRuntime`, which closes the QUIC endpoint.
     // A start failure is the spec's degraded path: no QR, unix unaffected.
-    let connectome_task = if connectome {
-        let mut state = state.clone();
-        match crate::connectome_server::start_default().await {
-            Ok(server) => {
-                server.print_qr();
-                // `_buran/hubLink` serves exactly the published bytes.
-                let link = server.link().encode();
-                state.connectome_link = Some(ConnectomeLinkInfo {
-                    link,
-                    name: "buran-hub".to_string(),
-                });
-                let state = state.clone();
-                Some(tokio::spawn(async move {
-                    if let Err(e) = server.accept_loop(state).await {
-                        tracing::warn!(error = %e, "connectome accept loop ended");
-                    }
-                }))
+    // Without the `connectome` feature the flag degrades to a warning:
+    // the binary still runs, it just cannot announce (ADR 0016).
+    let connectome_task: Option<tokio::task::JoinHandle<()>> = if connectome {
+        #[cfg(feature = "connectome")]
+        {
+            let mut state = state.clone();
+            match crate::connectome_server::start_default().await {
+                Ok(server) => {
+                    server.print_qr();
+                    // `_buran/hubLink` serves exactly the published bytes.
+                    let link = server.link().encode();
+                    state.connectome_link = Some(ConnectomeLinkInfo {
+                        link,
+                        name: "buran-hub".to_string(),
+                    });
+                    let state = state.clone();
+                    Some(tokio::spawn(async move {
+                        if let Err(e) = server.accept_loop(state).await {
+                            tracing::warn!(error = %e, "connectome accept loop ended");
+                        }
+                    }))
+                }
+                Err(e) => {
+                    tracing::warn!(error = %e, "connectome unavailable; serving the unix socket only");
+                    None
+                }
             }
-            Err(e) => {
-                tracing::warn!(error = %e, "connectome unavailable; serving the unix socket only");
-                None
-            }
+        }
+        #[cfg(not(feature = "connectome"))]
+        {
+            tracing::warn!("built without the connectome feature; --connectome is a no-op");
+            None
         }
     } else {
         None

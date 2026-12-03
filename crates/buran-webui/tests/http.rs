@@ -1,3 +1,5 @@
+#![cfg(feature = "connectome")]
+
 //! Pinned test surface for the webui server shell (Task 10).
 //!
 //! All tests drive `buran_webui::router(test_state())` with

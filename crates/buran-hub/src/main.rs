@@ -59,7 +59,15 @@ fn main() -> anyhow::Result<()> {
             let socket = socket.unwrap_or_else(buran_hub::registry::default_socket_path);
             let runtime = tokio::runtime::Runtime::new()?;
             if connectome {
-                runtime.block_on(buran_hub::server::run_connectome(&socket))
+                #[cfg(feature = "connectome")]
+                {
+                    runtime.block_on(buran_hub::server::run_connectome(&socket))
+                }
+                #[cfg(not(feature = "connectome"))]
+                {
+                    let _ = connectome;
+                    runtime.block_on(buran_hub::server::run(&socket))
+                }
             } else {
                 runtime.block_on(buran_hub::server::run(&socket))
             }

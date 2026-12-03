@@ -359,15 +359,18 @@ async fn list_sessions(State(st): State<AppState>) -> Json<Vec<SessionInfo>> {
 /// (not an invented link) when the hub runs without connectome.
 async fn get_qr(State(st): State<AppState>) -> Response {
     match &st.connectome_link {
+        #[cfg(feature = "connectome")]
         Some(link) => (
             StatusCode::OK,
             [("Content-Type", "image/svg+xml")],
             buran_connectome::qr::to_svg(link),
         )
             .into_response(),
-        None => (
+        // Without the sibling dep the link cannot be drawn; the 404 text
+        // names the feature, not the hub state (the hub may well have one).
+        _ => (
             StatusCode::NOT_FOUND,
-            "connectome is not enabled on this hub".to_string(),
+            "connectome QR rendering not built (connectome feature off)".to_string(),
         )
             .into_response(),
     }

@@ -19,4 +19,8 @@ default = ["connectome"]
 connectome = ["dep:buran-connectome"]
 
 [dev-dependencies]
-buran-connectome = { path = "../buran-connectome" }
+# default-features = false: tests that need the runtime are gated behind
+# this crate's own `connectome` feature; leaving the default on here would
+# force the sibling deps to compile even with --no-default-features,
+# defeating the no-sibling CI path (ADR 0016).
+buran-connectome = { path = "../buran-connectome", default-features = false }

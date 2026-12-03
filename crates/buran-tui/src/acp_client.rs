@@ -349,7 +349,19 @@ impl AcpClient {
             .get("link")
             .and_then(|l| l.as_str())
             .ok_or_else(|| anyhow::anyhow!("hubLink response missing link"))?;
-        Ok(buran_connectome::qr::to_terminal(link))
+        #[cfg(feature = "connectome")]
+        {
+            Ok(buran_connectome::qr::to_terminal(link))
+        }
+        #[cfg(not(feature = "connectome"))]
+        {
+            // The QR renderer ships with the sibling dep; without the
+            // feature the link still travels, just not drawn.
+            let _ = link;
+            Err(anyhow::anyhow!(
+                "QR rendering requires the connectome feature"
+            ))
+        }
     }
 
     /// Sends one user line in a detached task and returns the handle the
