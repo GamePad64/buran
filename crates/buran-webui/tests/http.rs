@@ -413,6 +413,73 @@ async fn token_configured_statics_stay_open_but_ws_gated() {
     assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
 }
 
+// --- /api/qr (Task 5: Connect dialog's QR payload) ---
+
+#[tokio::test]
+async fn qr_endpoint_serves_svg_when_link_configured() {
+    let mut st = test_state().await;
+    st.connectome_link = Some(
+        "buran://hub?i=abababababababababababababababababababababababababababababababababab&v=1"
+            .into(),
+    );
+    let app = buran_webui::router(st);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/qr")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers()["content-type"],
+        "image/svg+xml",
+        "the dialog embeds the SVG directly"
+    );
+    let body = axum::body::to_bytes(res.into_body(), 64 * 1024)
+        .await
+        .unwrap();
+    let text = String::from_utf8(body.to_vec()).unwrap();
+    assert!(text.starts_with("<svg"), "{text}");
+    assert!(text.contains("<path"), "module path present");
+}
+
+#[tokio::test]
+async fn qr_endpoint_is_token_gated() {
+    let mut st = test_state().await;
+    st.web_token = Some("sekrit".into());
+    let app = buran_webui::router(st);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/qr")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn qr_endpoint_404s_without_connectome() {
+    // No connectome_link set: the endpoint must NOT invent a link.
+    let st = test_state().await;
+    let app = buran_webui::router(st);
+    let res = app
+        .oneshot(
+            Request::builder()
+                .uri("/api/qr")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::NOT_FOUND);
+}
+
 #[tokio::test]
 async fn no_token_allows_all_api_requests() {
     let st = test_state().await;

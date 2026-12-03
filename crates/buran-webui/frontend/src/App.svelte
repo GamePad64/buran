@@ -2,6 +2,7 @@
   import { onMount } from 'svelte';
   import { Button } from '$lib/components/ui/button';
   import { Input } from '$lib/components/ui/input';
+  import ConnectDialog from '$lib/components/ConnectDialog.svelte';
   import NewSessionDialog from '$lib/components/NewSessionDialog.svelte';
   import PermissionModal from '$lib/components/PermissionModal.svelte';
   import PromptBox from '$lib/components/PromptBox.svelte';
@@ -46,6 +47,7 @@
         {/each}
       </div>
       <NewSessionDialog />
+      <ConnectDialog />
     </div>
   </header>
 

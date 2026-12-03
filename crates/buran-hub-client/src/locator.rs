@@ -28,6 +28,17 @@ pub struct Env {
     /// Unit-directory override (tests); production gates on
     /// `$HOME/.config/systemd/user/buran-hub.service` existing.
     pub unit_dir: Option<PathBuf>,
+    /// Connectome seed directory for the URL-dispatch dialer. `None` is
+    /// connectome's default (`CONNECTOME_DIR` or
+    /// `$HOME/.config/connectome`), profile `buran`; tests override it
+    /// so the locator node is a fresh identity per test.
+    #[cfg(feature = "connectome")]
+    pub connectome_seed_dir: Option<PathBuf>,
+    /// Quiet knobs for the dialer's runtime (tests): mDNS and NAT probing
+    /// off so a loopback test never binds UDP 5353 or probes a gateway.
+    /// Production (`Env::default()`) leaves both on.
+    #[cfg(feature = "connectome")]
+    pub connectome_quiet: bool,
 }
 
 /// Errors while locating or starting a hub.
@@ -43,11 +54,26 @@ pub enum LocateError {
     Spawn(#[from] std::io::Error),
     #[error("private hub did not accept connections in time at {path}")]
     SpawnTimeout { path: String },
+    /// A `buran://hub?…` link was passed but the binary was built without
+    /// the `connectome` feature. A path-shaped value never reaches this arm.
+    #[cfg(feature = "connectome")]
+    #[error("a buran://hub link needs a buran-hub-client build with the `connectome` feature")]
+    ConnectomeUnavailable,
+    /// The URL dial failed before a byte stream existed (no candidates,
+    /// auth, or a relayed reach — a relayed pipe is chunked and cannot
+    /// carry hub frames in v1).
+    #[cfg(feature = "connectome")]
+    #[error("connectome dial failed: {0}")]
+    ConnectomeDial(String),
+    /// The connectome stream came up but the `b'J'` dialect handshake did
+    /// not answer (unknown peer, or a hub that closed first contact).
+    #[cfg(feature = "connectome")]
+    #[error("connectome hub handshake failed")]
+    ConnectomeHandshake,
 }
 
 /// How the located hub came to be; a `PrivateHub` is killed when the guard
 /// drops.
-#[derive(Debug)]
 pub enum HubProvenance {
     /// Started via `systemctl --user start buran-hub.service` during this
     /// locate call.
@@ -56,6 +82,35 @@ pub enum HubProvenance {
     ExternalHub,
     /// Freshly spawned by this client; killed on drop.
     PrivateHub(Box<PrivateHubGuard>),
+    /// Dialed over connectome from a `buran://hub?…` link; `name` is the
+    /// link's display name (`dn`). The runtime is held because its Drop
+    /// closes the QUIC endpoint under the connection's stream halves.
+    #[cfg(feature = "connectome")]
+    RemoteConnectomeHub {
+        name: String,
+        #[allow(dead_code)] // held for its Drop side effect, never read
+        runtime: buran_connectome::runtime::ConnectomeRuntime,
+    },
+}
+
+// ConnectomeRuntime has no Debug; the provenance enum's Debug is only a
+// log aid, so it prints the discriminant-relevant fields by hand.
+impl std::fmt::Debug for HubProvenance {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            HubProvenance::SystemdHub => f.write_str("SystemdHub"),
+            HubProvenance::ExternalHub => f.write_str("ExternalHub"),
+            HubProvenance::PrivateHub(guard) => f
+                .debug_struct("PrivateHub")
+                .field("socket", &guard.socket_path())
+                .finish(),
+            #[cfg(feature = "connectome")]
+            HubProvenance::RemoteConnectomeHub { name, .. } => f
+                .debug_struct("RemoteConnectomeHub")
+                .field("name", name)
+                .finish(),
+        }
+    }
 }
 
 /// Default candidate socket: `$XDG_RUNTIME_DIR/buran/hub.sock`, else
@@ -94,10 +149,28 @@ fn home_dir() -> Option<PathBuf> {
         .filter(|p| !p.as_os_str().is_empty())
 }
 
+/// Object-safe duplex stream so a unix socket and a connectome QUIC pair
+/// sit behind one connection type. `connect_over` stores split halves by
+/// value; boxing the unsplit stream and splitting it once is the seam,
+/// not a second handshake.
+pub trait Duplex: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static> Duplex for T {}
+
+/// A hub connection whose transport is not necessarily a unix socket: a
+/// connectome dial yields QUIC stream halves, so the located connection
+/// splits a boxed duplex once. Socket paths behave exactly as before —
+/// only the concrete type is hidden.
+pub type LocatedConnection = crate::transport::HubConnection<Box<dyn Duplex>>;
+
 /// Locate a hub using default paths and the `BURAN_HUB_SOCKET` env override.
+///
+/// `explicit` is usually a socket path; a `buran://hub?…` connectome link
+/// is dispatched to the connectome dialer instead (proof frame first,
+/// then the `b'J'` handshake over the QUIC stream). Socket paths behave
+/// exactly as before.
 pub async fn locate(
     explicit: Option<&Path>,
-) -> Result<(SocketConnection, HubProvenance), LocateError> {
+) -> Result<(LocatedConnection, HubProvenance), LocateError> {
     test_hooks::locate_with_env(state_record_path(), explicit, Env::default()).await
 }
 
@@ -148,12 +221,97 @@ pub async fn resolve_socket(
 }
 
 /// Injectable core (paths only): candidates are tried in order, then
-/// systemd, then a private spawn.
+/// systemd, then a private spawn. A `buran://hub?…` explicit value routes
+/// to the connectome dialer and never reaches the socket candidates.
 pub async fn locate_with(
     record: PathBuf,
     explicit: Option<&Path>,
-) -> Result<(SocketConnection, HubProvenance), LocateError> {
+) -> Result<(LocatedConnection, HubProvenance), LocateError> {
     test_hooks::locate_with_env(record, explicit, Env::default()).await
+}
+
+/// A `buran://hub?…` link passed as the explicit hub: dial the crypto-id,
+/// write the first-contact proof frame (echoing the scanned URL verbatim,
+/// including the `k` bearer secret), then perform the `b'J'` handshake
+/// over the QUIC stream halves. The proof is written unconditionally —
+/// the client cannot know whether the hub already recorded it, and the
+/// accept side tolerates the leading frame from a known peer.
+///
+/// The first write happens WHILE the hub's `accept_session` is in flight:
+/// quinn 0.11 does not complete `accept_bi` until the opener has written,
+/// so writing after accept returns would deadlock both sides.
+#[cfg(feature = "connectome")]
+async fn dial_connectome(
+    link: &buran_connectome::link::HubLink,
+    seed_dir: Option<PathBuf>,
+    quiet: bool,
+) -> Result<(LocatedConnection, HubProvenance), LocateError> {
+    use crate::transport::HubConnection;
+    use buran_connectome::runtime::{ConnectomeRuntime, DialError, RuntimeConfig};
+
+    let cfg = match seed_dir {
+        Some(dir) => RuntimeConfig::new().seed_dir(dir),
+        None => RuntimeConfig::new(),
+    };
+    // Tests turn mDNS/NAT off (no UDP 5353 bind, no gateway probe);
+    // `Env::default()` leaves them on.
+    let cfg = if quiet {
+        cfg.mdns(false).nat(false)
+    } else {
+        cfg
+    };
+    let (runtime, _discovery) = ConnectomeRuntime::start(cfg)
+        .await
+        .map_err(|e| LocateError::ConnectomeDial(e.to_string()))?;
+    let (reader, mut writer) = runtime.dial_hub(link).await.map_err(|e| match e {
+        DialError::Relayed => LocateError::ConnectomeDial(
+            "hub unreachable (relayed path not supported yet)".to_string(),
+        ),
+        other => LocateError::ConnectomeDial(other.to_string()),
+    })?;
+    // First-contact proof: the scanned URL, verbatim (including the `k`
+    // bearer secret — it is never rebuilt from discovery). The frame is
+    // the first write, so accept_bi completes on the hub side. A hub that
+    // already knows this peer consumes the frame and continues; an
+    // unknown peer is admitted by it.
+    let proof = serde_json::to_vec(&serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": 1,
+            "_buran/hubLink": link.encode(),
+        }
+    }))
+    .expect("first-contact frame serializes");
+    crate::framing::write_frame(&mut writer, &proof)
+        .await
+        .map_err(|_| LocateError::ConnectomeHandshake)?;
+    // Dialect byte BEFORE the halves split (the hub answers `b'J'` while
+    // the proof frame it just consumed is still the only thing in flight —
+    // `connect_after_handshake` reads that single answer byte and then
+    // splits). Writing after a split-then-handshake would re-enter the
+    // proof-frame ambiguity the hub's `serve_known` special-cases.
+    use tokio::io::AsyncWriteExt;
+    writer
+        .write_all(&[crate::framing::DIALECT_BYTE])
+        .await
+        .map_err(|_| LocateError::ConnectomeHandshake)?;
+    writer
+        .flush()
+        .await
+        .map_err(|_| LocateError::ConnectomeHandshake)?;
+    // The QUIC halves are re-joined into one unsplit duplex, boxed behind
+    // the object-safe [`Duplex`] trait (the same type erasure the unix
+    // boxed path uses), and split ONCE inside `connect_after_handshake` —
+    // so a connectome stream and a unix socket sit behind one
+    // `LocatedConnection` type with the handshake already consumed.
+    let stream: Box<dyn Duplex> = Box::new(tokio::io::join(reader, writer));
+    let conn = HubConnection::<Box<dyn Duplex>>::connect_after_handshake(stream)
+        .await
+        .map_err(|_| LocateError::ConnectomeHandshake)?;
+    let name = link.name.clone();
+    Ok((conn, HubProvenance::RemoteConnectomeHub { name, runtime }))
 }
 
 /// Test hooks: the real buran-hub binary does not exist until Task 4, so
@@ -179,7 +337,19 @@ pub mod test_hooks {
         record: PathBuf,
         explicit: Option<&Path>,
         env: Env,
-    ) -> Result<(SocketConnection, HubProvenance), LocateError> {
+    ) -> Result<(LocatedConnection, HubProvenance), LocateError> {
+        // 0. A `buran://hub?…` explicit value is a connectome link, not a
+        // socket path: dial it and never touch the socket candidates.
+        #[cfg(feature = "connectome")]
+        if let Some(explicit) = explicit
+            && let Ok(text) = explicit.to_str().ok_or(())
+            && text.starts_with("buran://hub")
+        {
+            let link = buran_connectome::link::HubLink::parse(text)
+                .map_err(|e| LocateError::ConnectomeDial(e.to_string()))?;
+            return dial_connectome(&link, env.connectome_seed_dir, env.connectome_quiet).await;
+        }
+
         // 1. Candidates: explicit > env > live state record.
         let mut candidates: Vec<PathBuf> = Vec::new();
         if let Some(p) = explicit {
@@ -192,7 +362,7 @@ pub mod test_hooks {
             candidates.push(s);
         }
         for path in &candidates {
-            if let Ok(conn) = SocketConnection::connect_unix(path).await {
+            if let Ok(conn) = SocketConnection::connect_unix_boxed(path).await {
                 return Ok((conn, HubProvenance::ExternalHub));
             }
         }
@@ -203,7 +373,7 @@ pub mod test_hooks {
             let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
             loop {
                 for path in &candidates {
-                    if let Ok(conn) = SocketConnection::connect_unix(path).await {
+                    if let Ok(conn) = SocketConnection::connect_unix_boxed(path).await {
                         return Ok((conn, HubProvenance::SystemdHub));
                     }
                 }
@@ -232,7 +402,7 @@ pub mod test_hooks {
         _record: &Path,
         bin: &Path,
         extra: &[String],
-    ) -> Result<(SocketConnection, HubProvenance), LocateError> {
+    ) -> Result<(LocatedConnection, HubProvenance), LocateError> {
         let tmp = tempfile::tempdir().map_err(LocateError::Spawn)?;
         let socket = tmp.path().join("hub.sock");
         let guard = spawn_private_hub_with(bin, extra, &socket, Some(tmp)).await?;
@@ -384,10 +554,11 @@ async fn spawn_private_hub_with(
     })
 }
 
-/// Poll `connect_unix` until the hub socket answers the dialect handshake.
-async fn connect_polling(socket: &Path) -> Option<SocketConnection> {
+/// Poll the boxed unix connector until the hub socket answers the dialect
+/// handshake.
+async fn connect_polling(socket: &Path) -> Option<LocatedConnection> {
     for _ in 0..10 {
-        if let Ok(conn) = SocketConnection::connect_unix(socket).await {
+        if let Ok(conn) = SocketConnection::connect_unix_boxed(socket).await {
             return Some(conn);
         }
         tokio::time::sleep(Duration::from_millis(100)).await;

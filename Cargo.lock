@@ -597,6 +597,7 @@ name = "buran-hub-client"
 version = "1.11.0"
 dependencies = [
  "anyhow",
+ "buran-connectome",
  "serde",
  "serde_json",
  "tempfile",
@@ -609,6 +610,7 @@ name = "buran-tui"
 version = "1.11.0"
 dependencies = [
  "anyhow",
+ "buran-connectome",
  "buran-hub",
  "buran-hub-client",
  "clap",
@@ -629,6 +631,7 @@ version = "1.11.0"
 dependencies = [
  "anyhow",
  "axum",
+ "buran-connectome",
  "buran-hub-client",
  "clap",
  "rust-embed",

@@ -76,6 +76,11 @@ impl<W: AsyncWriteExt + Unpin + Send> HubConnection<W> {
         envelope["id"] = serde_json::json!(id);
         let payload = serde_json::to_vec(&envelope)?;
         framing::write_frame(&mut self.writer, &payload).await?;
+        // QUIC send streams buffer until flush; a unix socket flush is a
+        // no-op past the kernel buffer, so this is free on every transport
+        // (the missing flush left the first request on a connectome
+        // connection stuck in the send-stream buffer).
+        self.writer.flush().await?;
         loop {
             match self.events.recv().await {
                 Some(Event::Response(v)) => {
@@ -166,17 +171,39 @@ impl SocketConnection {
         let (reader, writer) = tokio::io::split(stream);
         Self::connect_over(reader, writer).await
     }
+
+    /// Connect over a unix socket and box the connection behind the
+    /// locator's generic write half. The UNsplit socket is boxed and
+    /// split once — re-typing an already-built [`HubConnection`] would
+    /// mean pulling the reader back out of the pump task, which the
+    /// channel does not allow. Boxing the raw stream before the
+    /// handshake keeps both paths on [`HubConnection::connect_over`],
+    /// so the dialect exchange never forks.
+    pub async fn connect_unix_boxed(
+        path: &Path,
+    ) -> Result<crate::locator::LocatedConnection, ConnectError> {
+        let stream = UnixStream::connect(path)
+            .await
+            .map_err(|source| ConnectError::Connect {
+                path: path.display().to_string(),
+                source,
+            })?;
+        let boxed: Box<dyn crate::locator::Duplex> = Box::new(stream);
+        let (reader, writer) = tokio::io::split(boxed);
+        HubConnection::connect_over(reader, writer).await
+    }
 }
 
 impl<W: AsyncWriteExt + Unpin + Send> HubConnection<W> {
     /// Generic constructor for any transport whose halves are already split:
-    /// `tokio::io::split` of the connectome bridge, a unix socket, or a test
-    /// duplex. Performs the `b'J'` dialect handshake and starts the reader pump.
+    /// `tokio::io::split` of a unix socket, or of a test duplex. Performs the
+    /// `b'J'` dialect handshake and starts the reader pump.
     ///
     /// The type parameter stays the *unsplit* stream (`UnixStream` for
     /// [`SocketConnection`], which stores `WriteHalf<W>`). Callers that hold
-    /// one joined `AsyncRead + AsyncWrite` split it first; [`SocketConnection::connect_unix`]
-    /// does the same. The reader is `Send + 'static` because the pump is a
+    /// one joined `AsyncRead + AsyncWrite` split it first;
+    /// [`SocketConnection::connect_unix`] and [`SocketConnection::connect_unix_boxed`]
+    /// do the same. The reader is `Send + 'static` because the pump is a
     /// spawned task — the returned future is `Send` when `W` is.
     pub async fn connect_over<R>(
         mut reader: ReadHalf<R>,
@@ -202,6 +229,39 @@ impl<W: AsyncWriteExt + Unpin + Send> HubConnection<W> {
         Ok(HubConnection {
             writer,
             next_id: 1,
+            events: spawn_pump(reader),
+            pending_updates: std::collections::VecDeque::new(),
+            update_tx: None,
+        })
+    }
+
+    /// Assemble a connection from an UNsplit duplex whose first-contact
+    /// work is already done: the connectome dial path writes the proof
+    /// frame AND the `b'J'` byte on the raw writer BEFORE calling this —
+    /// the hub answers `b'J'` while the halves are still joined, the
+    /// answer is consumed (and checked, not trusted) here, and only then
+    /// is the stream split and the pump started. `connect_over` cannot
+    /// serve this caller: it would write a second proof-time dialect byte
+    /// the hub-side byte-ambiguity window would misread as a frame prefix.
+    pub async fn connect_after_handshake<S>(mut stream: S) -> Result<HubConnection<S>, ConnectError>
+    where
+        S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    {
+        let mut answer = [0u8; 1];
+        stream
+            .read_exact(&mut answer)
+            .await
+            .map_err(|_| ConnectError::Handshake)?;
+        if answer[0] != framing::DIALECT_BYTE {
+            return Err(ConnectError::Handshake);
+        }
+        let (reader, writer) = tokio::io::split(stream);
+        Ok(HubConnection {
+            // The first-contact `initialize` spent id 1 on the wire; the
+            // hub's reply to it is already in flight and must never be
+            // mistaken for the caller's first request response.
+            next_id: 2,
+            writer,
             events: spawn_pump(reader),
             pending_updates: std::collections::VecDeque::new(),
             update_tx: None,
@@ -234,8 +294,6 @@ impl HubConnection<tokio::io::DuplexStream> {
         )
     }
 }
-
-/// Spawn the reader pump: decodes frames and routes responses vs updates.
 fn spawn_pump<R>(mut reader: ReadHalf<R>) -> mpsc::Receiver<Event>
 where
     R: AsyncRead + Unpin + Send + 'static,

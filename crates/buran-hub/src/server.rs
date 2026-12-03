@@ -80,6 +80,20 @@ pub struct HubState {
     /// Whether spawned agents may serve fs from their bundled MCP fallback
     /// (the buran-core config line) when no delegate exists.
     pub bundled_fs_fallback: bool,
+    /// The connectome hub link (`_buran/hubLink` answer), set only when
+    /// `--connectome` is on and the node started. `None` → the method
+    /// errors honestly rather than inventing a link (the QR payload must
+    /// be the published bytes, never a reconstruction).
+    pub connectome_link: Option<ConnectomeLinkInfo>,
+}
+
+/// The `_buran/hubLink` payload: the published link verbatim (bearer
+/// secret included — the requester is a subscriber already inside the
+/// trust boundary) and the link's display name.
+#[derive(Debug, Clone)]
+pub struct ConnectomeLinkInfo {
+    pub link: String,
+    pub name: String,
 }
 
 impl HubState {
@@ -185,6 +199,7 @@ impl HubState {
             mux: mux_arc,
             delegator,
             bundled_fs_fallback,
+            connectome_link: None,
         }
     }
 }
@@ -254,9 +269,16 @@ async fn run_inner(
     // the last `ConnectomeRuntime`, which closes the QUIC endpoint.
     // A start failure is the spec's degraded path: no QR, unix unaffected.
     let connectome_task = if connectome {
+        let mut state = state.clone();
         match crate::connectome_server::start_default().await {
             Ok(server) => {
                 server.print_qr();
+                // `_buran/hubLink` serves exactly the published bytes.
+                let link = server.link().encode();
+                state.connectome_link = Some(ConnectomeLinkInfo {
+                    link,
+                    name: "buran-hub".to_string(),
+                });
                 let state = state.clone();
                 Some(tokio::spawn(async move {
                     if let Err(e) = server.accept_loop(state).await {
@@ -973,6 +995,19 @@ async fn dispatch(
             let sessions = state.registry.list().await;
             Ok(serde_json::json!({ "sessions": sessions }))
         }
+        // The hub's own connectome link, for clients that render a QR for
+        // OTHER devices (the requester reached this hub some other way).
+        // Off or failed start = a clear error, never a reconstructed link:
+        // the bearer secret lives only in the published bytes.
+        "_buran/hubLink" => match &state.connectome_link {
+            Some(info) => Ok(serde_json::json!({
+                "link": info.link,
+                "name": info.name,
+            })),
+            None => {
+                Err("connectome is not enabled on this hub (start with --connectome)".to_string())
+            }
+        },
         other => Err(format!("method not found: {other}")),
     }
 }
@@ -1236,6 +1271,53 @@ mod tests {
         .await
         .unwrap();
         assert!(!state.delegator.has_fs_delegate());
+    }
+
+    /// `_buran/hubLink` answers the published bytes verbatim when the
+    /// connectome node is up, and errors honestly (never a reconstructed
+    /// link) when it is off.
+    #[tokio::test]
+    async fn hub_link_answers_published_bytes_or_errors() {
+        let state = HubState::new(crate::registry::Registry::new().handle());
+        let conn = Arc::new(Mutex::new(PerConnection {
+            next_id: 0,
+            client_label: next_client_label().to_string(),
+            sessions: std::collections::HashMap::new(),
+        }));
+        let responder: crate::capabilities::Responder = Arc::new(|_m, _p| {
+            Box::pin(async { Err("test responder".to_string()) })
+                as Pin<Box<dyn std::future::Future<Output = Result<String, String>> + Send>>
+        });
+
+        // Off: clear error, no link-shaped payload.
+        let err = dispatch(
+            "_buran/hubLink",
+            &serde_json::json!({}),
+            &state,
+            &conn,
+            &responder,
+        )
+        .await
+        .unwrap_err();
+        assert!(err.contains("connectome"), "{err}");
+
+        // On: link echoes verbatim, name carried.
+        let mut state = state;
+        state.connectome_link = Some(ConnectomeLinkInfo {
+            link: "buran://hub?i=ab&v=1&k=deadbeef".into(),
+            name: "buran-hub".into(),
+        });
+        let result = dispatch(
+            "_buran/hubLink",
+            &serde_json::json!({}),
+            &state,
+            &conn,
+            &responder,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["link"], "buran://hub?i=ab&v=1&k=deadbeef");
+        assert_eq!(result["name"], "buran-hub");
     }
 
     #[tokio::test]

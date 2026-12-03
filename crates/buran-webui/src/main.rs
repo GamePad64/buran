@@ -32,7 +32,7 @@ struct Cli {
 /// feeds hub-learned sessions (`session/new` responses) into the webui's
 /// session registry via the shared `hub_registry` handle.
 struct RealHubLink {
-    conn: Mutex<buran_hub_client::transport::SocketConnection>,
+    conn: Mutex<buran_hub_client::locator::LocatedConnection>,
     /// Sessions learned from hub responses are pushed here; AppState's
     /// registry pump moves them into the shared session map.
     registry: std::sync::Arc<Mutex<Vec<SessionInfo>>>,
@@ -110,11 +110,16 @@ async fn main() -> anyhow::Result<()> {
     // (final-fix M4: the old code located the hub a second time just for
     // this listing) — BEFORE the connection moves into the link.
     let initial = list_initial_sessions(&mut conn).await;
+    // The hub's own connectome link for the SPA Connect dialog's QR.
+    // Best-effort: a hub without `--connectome` errors, the endpoint
+    // then 404s and the dialog explains instead of rendering nothing.
+    let connectome_link = fetch_connectome_link(&mut conn).await;
     let hub: Arc<dyn HubLink> = Arc::new(RealHubLink {
         conn: Mutex::new(conn),
         registry: state_registry.clone(),
     });
     let mut state = AppState::new_with_registry(hub, state_registry);
+    state.connectome_link = connectome_link;
     // The state's broadcast channel is the pump's sink: everything the hub
     // emits lands on the same channel the WS handler fans out from.
     buran_webui::pump_hub_updates(updates, state.events.clone());
@@ -151,12 +156,28 @@ async fn main() -> anyhow::Result<()> {
     Ok(())
 }
 
+/// The hub's published connectome link (the `/api/qr` payload), fetched
+/// over the SAME connection. `None` when the hub answers with an error
+/// (connectome off) — the endpoint then reports that honestly.
+async fn fetch_connectome_link(
+    conn: &mut buran_hub_client::locator::LocatedConnection,
+) -> Option<String> {
+    let result = conn
+        .send(buran_hub_client::protocol::HubRequest::HubLink)
+        .await
+        .ok()?;
+    result
+        .get("link")
+        .and_then(|l| l.as_str())
+        .map(String::from)
+}
+
 /// Best-effort initial session list over an EXISTING connection (final-fix
 /// M4: no second locate — the caller's connection already reached the hub).
 /// On any failure the list is empty (the fs endpoints then 404 rather than
 /// mis-restrict).
 async fn list_initial_sessions(
-    conn: &mut buran_hub_client::transport::SocketConnection,
+    conn: &mut buran_hub_client::locator::LocatedConnection,
 ) -> Vec<(String, String)> {
     let result = conn
         .send(buran_hub_client::protocol::HubRequest::ListSessions)

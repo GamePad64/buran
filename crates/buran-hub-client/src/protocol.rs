@@ -43,6 +43,8 @@ pub enum HubRequest {
         outcome: serde_json::Value,
     },
     ListSessions,
+    /// The hub's own connectome link (errors when `--connectome` is off).
+    HubLink,
 }
 
 impl HubRequest {
@@ -58,6 +60,7 @@ impl HubRequest {
             HubRequest::SetSessionModel { .. } => "session/set_model",
             HubRequest::PermissionReply { .. } => "_buran/permissionReply",
             HubRequest::ListSessions => "_buran/hubListSessions",
+            HubRequest::HubLink => "_buran/hubLink",
         }
     }
 
@@ -91,7 +94,7 @@ impl HubRequest {
                 request_id,
                 outcome,
             } => serde_json::json!({ "request_id": request_id, "outcome": outcome }),
-            HubRequest::ListSessions => serde_json::Value::Null,
+            HubRequest::ListSessions | HubRequest::HubLink => serde_json::Value::Null,
         }
     }
 }
