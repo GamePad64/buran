@@ -1,5 +1,5 @@
 //! The hub-client half of the TUI: locates (or spawns) a buran-hub, holds
-//! the [`SocketConnection`] open, and exposes the session to the UI loop.
+//! the [`LocatedConnection`] open, and exposes the session to the UI loop.
 //!
 //! History: before Task 12 this module spawned a `buran serve` child and
 //! spoke raw ACP stdio. The hub is now the sole ACP client of each agent;
@@ -16,8 +16,9 @@
 use std::sync::Arc;
 
 use buran_hub_client::locator;
+use buran_hub_client::locator::LocatedConnection;
 use buran_hub_client::protocol::{HubRequest, SessionNewParams};
-use buran_hub_client::transport::{HubUpdate, SocketConnection};
+use buran_hub_client::transport::HubUpdate;
 use tokio::sync::{broadcast, mpsc, oneshot};
 
 /// How the user answered the permission modal.
@@ -135,7 +136,7 @@ pub struct AcpClient {
     /// The shared hub connection. Request sends (`prompt`, replies,
     /// loads) go through it under a mutex; updates fan out via broadcast
     /// (see `buran_hub_client::transport`'s update ruling).
-    conn: Arc<tokio::sync::Mutex<SocketConnection>>,
+    conn: Arc<tokio::sync::Mutex<LocatedConnection>>,
     /// Interior mutability: `switch_session` replaces it after a
     /// successful load while the UI holds `&self` (the event loop never
     /// mutably borrows the client).
@@ -333,6 +334,24 @@ impl AcpClient {
         list_sessions(&mut conn).await
     }
 
+    /// The hub's connectome link as terminal QR art, fetched over the
+    /// SAME connection (never reconstructed locally — the hub's
+    /// `_buran/hubLink` answer carries the published bytes including the
+    /// bearer secret). An error (connectome off) surfaces verbatim; the
+    /// caller renders it as a transcript note instead of a QR overlay.
+    pub async fn fetch_hub_qr(&self) -> anyhow::Result<String> {
+        let mut conn = self.conn.lock().await;
+        let result = conn
+            .send(HubRequest::HubLink)
+            .await
+            .map_err(|e| anyhow::anyhow!("hubLink failed: {e}"))?;
+        let link = result
+            .get("link")
+            .and_then(|l| l.as_str())
+            .ok_or_else(|| anyhow::anyhow!("hubLink response missing link"))?;
+        Ok(buran_connectome::qr::to_terminal(link))
+    }
+
     /// Sends one user line in a detached task and returns the handle the
     /// UI awaits for the stop reason. Text chunks and permission
     /// questions do NOT flow through here — they arrive via `next_event`
@@ -399,7 +418,7 @@ impl AcpClient {
 
 /// `session/load` on the hub connection. `HubRequest::LoadSession` takes
 /// a bare session id (no fork parameter exists in v1 — see `spawn`).
-async fn attach(conn: &mut SocketConnection, id: &str) -> anyhow::Result<()> {
+async fn attach(conn: &mut LocatedConnection, id: &str) -> anyhow::Result<()> {
     conn.send(HubRequest::LoadSession {
         session_id: id.to_string(),
     })
@@ -409,7 +428,7 @@ async fn attach(conn: &mut SocketConnection, id: &str) -> anyhow::Result<()> {
 }
 
 /// The hub's catalog.
-async fn list_sessions(conn: &mut SocketConnection) -> anyhow::Result<Vec<HubSessionRow>> {
+async fn list_sessions(conn: &mut LocatedConnection) -> anyhow::Result<Vec<HubSessionRow>> {
     let result = conn
         .send(HubRequest::ListSessions)
         .await
@@ -501,7 +520,7 @@ fn resolve_outcome(request: &serde_json::Value, choice: Answer) -> serde_json::V
 /// pump saw it on the broadcast), so the outcome can carry the exact
 /// optionId the agent minted.
 async fn reply_worker(
-    conn: Arc<tokio::sync::Mutex<SocketConnection>>,
+    conn: Arc<tokio::sync::Mutex<LocatedConnection>>,
     mut reply_rx: mpsc::Receiver<(i64, serde_json::Value, Answer)>,
 ) {
     while let Some((request_id, request, choice)) = reply_rx.recv().await {

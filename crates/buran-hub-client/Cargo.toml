@@ -12,5 +12,11 @@ serde_json.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
 tempfile = "3"
+buran-connectome = { path = "../buran-connectome", optional = true }
+
+[features]
+default = ["connectome"]
+connectome = ["dep:buran-connectome"]
 
 [dev-dependencies]
+buran-connectome = { path = "../buran-connectome" }

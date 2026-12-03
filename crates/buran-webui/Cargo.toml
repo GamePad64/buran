@@ -24,6 +24,7 @@ clap.workspace = true
 tracing.workspace = true
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 buran-hub-client = { path = "../buran-hub-client" }
+buran-connectome = { path = "../buran-connectome" }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { decode, encode, type InEnvelope } from './api';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { decode, encode, fetchQr, type InEnvelope } from './api';
 
 describe('envelope codec', () => {
   it('decodes a session_update with flattened payload', () => {
@@ -43,5 +43,41 @@ describe('envelope codec', () => {
       session_id: 's1',
       blocks: [{ type: 'text', text: 'hi' }],
     });
+  });
+});
+
+describe('fetchQr', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  it('decodes an SVG payload', async () => {
+    const svg = '<svg xmlns="http://www.w3.org/2000/svg"><path d="M0,0h1v1h-1z"/></svg>';
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(
+      new Response(svg, { status: 200, headers: { 'content-type': 'image/svg+xml' } }),
+    ));
+    const qr = await fetchQr('sekrit');
+    expect(qr).not.toBeNull();
+    expect(qr?.svg.startsWith('<svg')).toBe(true);
+    expect(qr?.name).toBe('buran-hub');
+  });
+
+  it('sends the token as a query parameter', async () => {
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response('<svg/>', { status: 200 }),
+    );
+    vi.stubGlobal('fetch', fetchMock);
+    await fetchQr('s k/rit');
+    expect(fetchMock.mock.calls[0]?.[0]).toBe('/api/qr?token=s%20k%2Frit');
+  });
+
+  it('returns null on 404 (connectome off)', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('nope', { status: 404 })));
+    expect(await fetchQr()).toBeNull();
+  });
+
+  it('throws on a non-SVG 200', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('oops', { status: 200 })));
+    await expect(fetchQr()).rejects.toThrow('non-SVG');
   });
 });

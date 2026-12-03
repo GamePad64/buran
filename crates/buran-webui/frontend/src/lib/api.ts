@@ -84,3 +84,23 @@ export function decode(raw: string): OutEnvelope {
       return { type: 'error', message: `unrecognized envelope type: ${String(v.type)}` };
   }
 }
+
+// --- Connect dialog: hub-link QR (Task 5) ---
+
+/** The `GET /api/qr` payload: the hub's connectome link rendered as an
+ * embeddable SVG document (the dialog injects it via `{@html}`). */
+export type QrPayload = { svg: string; name: string };
+
+/** Fetch the hub-link QR from the webui. Token-gated like every /api
+ * route: `token` rides the query string (the same channel the WS uses).
+ * Returns null on 404 (hub without `--connectome`) - the dialog shows an
+ * explanation instead of an invented QR. */
+export async function fetchQr(token?: string): Promise<QrPayload | null> {
+  const url = `/api/qr${token ? `?token=${encodeURIComponent(token)}` : ''}`;
+  const res = await fetch(url);
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`qr fetch failed: ${res.status}`);
+  const svg = await res.text();
+  if (!svg.startsWith('<svg')) throw new Error('qr endpoint returned non-SVG');
+  return { svg, name: 'buran-hub' };
+}

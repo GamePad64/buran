@@ -188,3 +188,128 @@ async fn systemd_fake_starts_hub() {
     assert!(matches!(prov, HubProvenance::SystemdHub));
     conn.close();
 }
+
+// --- Task 5: `buran://hub?…` URL dispatch over connectome ---
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn buran_url_dispatch_dials_connectome_and_returns_provenance() {
+    use buran_connectome::runtime::{ConnectomeRuntime, RuntimeConfig};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = |name: &str| {
+        RuntimeConfig::new()
+            .seed_dir(dir.path().join(name))
+            .mdns(false)
+            .px_secs(0)
+            .nat(false)
+    };
+    let (hub, _) = ConnectomeRuntime::start(cfg("hub")).await.unwrap();
+    let port = hub.local_addr().unwrap().port();
+    let link = buran_connectome::link::HubLink {
+        crypto_id: hub.crypto_id(),
+        name: "test-hub".into(),
+        v4: Some(format!("127.0.0.1:{port}")),
+        v6: None,
+        protocol_version: 1,
+        extra: vec![("k".into(), "secret42".into())],
+    };
+    let url = link.encode();
+    let expected_url = url.clone();
+
+    // Hub half: accept one session, read the proof frame, answer the
+    // dialect handshake, answer the client's first post-handshake request.
+    // Hub half: accept one session, read the proof frame, answer the
+    // dialect handshake, answer the client's first post-handshake request.
+    // Joined with the client half (not detached): the hub runtime must
+    // stay alive until the response frame has flushed.
+    // The runtime is borrowed: an owned parameter dropped at fn end would
+    // close the QUIC endpoint under the response frame before the client
+    // reads it.
+    async fn hub_half(
+        hub: &buran_connectome::runtime::ConnectomeRuntime,
+        url: String,
+    ) -> anyhow::Result<()> {
+        let (_peer, (mut reader, mut writer)) = hub
+            .accept_session()
+            .await
+            .map_err(|e| anyhow::anyhow!("accept failed: {e}"))?;
+        let frame = buran_hub_client::framing::read_frame(&mut reader)
+            .await
+            .map_err(|e| anyhow::anyhow!("read proof: {e}"))?;
+        let proof: serde_json::Value = serde_json::from_slice(&frame)?;
+        assert_eq!(proof["method"], "initialize");
+        assert_eq!(
+            proof["params"]["_buran/hubLink"], url,
+            "proof must echo the scanned URL VERBATIM (k secret included)"
+        );
+        // Dialect byte follows the proof.
+        let mut b = [0u8; 1];
+        reader
+            .read_exact(&mut b)
+            .await
+            .map_err(|e| anyhow::anyhow!("read dialect: {e}"))?;
+        assert_eq!(b[0], buran_hub_client::framing::DIALECT_BYTE);
+        writer
+            .write_all(&[buran_hub_client::framing::DIALECT_BYTE])
+            .await?;
+        writer.flush().await?;
+        // Answer the first post-handshake request with a hubLink result.
+        let req = buran_hub_client::framing::read_frame(&mut reader)
+            .await
+            .map_err(|e| anyhow::anyhow!("read request: {e}"))?;
+        let mut v: serde_json::Value = serde_json::from_slice(&req)?;
+        v["result"] = serde_json::json!({"link": url, "name": "test-hub"});
+        v.as_object_mut().unwrap().remove("method");
+        buran_hub_client::framing::write_frame(&mut writer, &serde_json::to_vec(&v)?).await?;
+        writer.flush().await?;
+        Ok(())
+    }
+
+    // Client half: the production dispatch (quiet knobs; the locator's
+    // runtime gets a fresh seed dir).
+    async fn client_half(
+        url: String,
+        record: std::path::PathBuf,
+        seed: std::path::PathBuf,
+    ) -> (
+        buran_hub_client::locator::LocatedConnection,
+        HubProvenance,
+        serde_json::Value,
+    ) {
+        let env = Env {
+            connectome_seed_dir: Some(seed),
+            connectome_quiet: true,
+            ..Env::default()
+        };
+        let (mut conn, provenance) = locate_with_env(record, Some(Path::new(&url)), env)
+            .await
+            .expect("URL dispatch must dial the connectome link");
+        // The first request is sent INSIDE this half: hub_half (joined
+        // alongside) answers it, so sending after the join would deadlock.
+        let result = conn
+            .send(buran_hub_client::protocol::HubRequest::HubLink)
+            .await
+            .map_err(|e| anyhow::anyhow!("send failed: {e}"))
+            .expect("request over connectome connection");
+        (conn, provenance, result)
+    }
+
+    let (served, dialed) = tokio::join!(
+        hub_half(&hub, expected_url),
+        client_half(
+            url.clone(),
+            dir.path().join("record.json"),
+            dir.path().join("client")
+        ),
+    );
+
+    let (_conn, provenance, result) = dialed;
+    match provenance {
+        HubProvenance::RemoteConnectomeHub { name, .. } => assert_eq!(name, "test-hub"),
+        other => panic!("expected RemoteConnectomeHub provenance, got {other:?}"),
+    }
+
+    assert_eq!(result["link"], url);
+    served.expect("hub half");
+}

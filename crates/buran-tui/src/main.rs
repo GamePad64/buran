@@ -82,6 +82,8 @@ enum Step {
     OpenPicker,
     /// The user picked a session; switch with rollback.
     SwitchSession(String),
+    /// The user asked for the hub-link QR overlay.
+    ShowQr,
     /// Only view state changed; redraw and loop.
     Continue,
 }
@@ -204,6 +206,23 @@ async fn run_app(
             Step::SwitchSession(id) => {
                 switch_with_rollback(terminal, &client, &mut app, &mut turn, &id).await;
             }
+            Step::ShowQr => {
+                // Fetched over the live connection (never rebuilt
+                // locally); a connectome-off hub answers with an error,
+                // surfaced as a transcript note instead of an overlay.
+                match client.fetch_hub_qr().await {
+                    Ok(art) => {
+                        let lines: Vec<ratatui::text::Line<'static>> = art
+                            .lines()
+                            .map(|l| ratatui::text::Line::raw(l.to_string()))
+                            .collect();
+                        app.qr = Some(lines);
+                    }
+                    Err(error) => {
+                        app.append_assistant(&format!("\n[hub link unavailable: {error}]"));
+                    }
+                }
+            }
         }
     }
 
@@ -261,6 +280,7 @@ fn on_key(app: &mut App, key: KeyEvent) -> Step {
         ui::Action::Quit => Step::Quit,
         ui::Action::OpenPicker => Step::OpenPicker,
         ui::Action::SwitchSession(id) => Step::SwitchSession(id),
+        ui::Action::ShowQr => Step::ShowQr,
         ui::Action::None => Step::Continue,
     }
 }

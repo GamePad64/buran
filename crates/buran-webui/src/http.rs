@@ -121,6 +121,10 @@ pub struct AppState {
     pub hub_registry: Arc<Mutex<Vec<SessionInfo>>>,
     /// Web token gating `/api/*`; `None` allows all (loopback default).
     pub web_token: Option<String>,
+    /// The hub's connectome link (`GET /api/qr` payload), `None` when the
+    /// hub runs without `--connectome` — the endpoint then answers 404
+    /// rather than inventing a link.
+    pub connectome_link: Option<String>,
     next_browser_id: Arc<Mutex<u64>>,
 }
 
@@ -140,6 +144,7 @@ impl AppState {
             hub_registry: registry,
             hub,
             web_token: None,
+            connectome_link: None,
             next_browser_id: Arc::new(Mutex::new(0)),
         };
         state.drain_registry();
@@ -289,6 +294,7 @@ pub fn router(state: AppState) -> Router {
     let api = Router::new()
         .route("/api/sessions", get(list_sessions))
         .route("/api/fs", get(read_fs).put(write_fs))
+        .route("/api/qr", get(get_qr))
         .route("/api/ws", get(ws_upgrade))
         .route_layer(axum::middleware::from_fn_with_state(
             state.clone(),
@@ -346,6 +352,25 @@ fn mime_for(path: &str) -> &'static str {
 
 async fn list_sessions(State(st): State<AppState>) -> Json<Vec<SessionInfo>> {
     Json(st.sessions.lock().await.values().cloned().collect())
+}
+
+/// `GET /api/qr`: the hub's connectome link as a standalone SVG (the SPA
+/// Connect dialog embeds it). Token-gated with the rest of `/api`; 404
+/// (not an invented link) when the hub runs without connectome.
+async fn get_qr(State(st): State<AppState>) -> Response {
+    match &st.connectome_link {
+        Some(link) => (
+            StatusCode::OK,
+            [("Content-Type", "image/svg+xml")],
+            buran_connectome::qr::to_svg(link),
+        )
+            .into_response(),
+        None => (
+            StatusCode::NOT_FOUND,
+            "connectome is not enabled on this hub".to_string(),
+        )
+            .into_response(),
+    }
 }
 
 #[derive(Debug, Deserialize)]
