@@ -13,16 +13,16 @@ tokio.workspace = true
 qrcodegen = "1"
 thiserror.workspace = true
 
-# Sibling checkout of GamePad64/connectome. Paths are relative to this
-# crate's Cargo.toml. This worktree lives at
-# `buran/.claude/worktrees/buran-hub-spec/`, so the connectome repo
-# (`workspace/connectome/connectome`) is six levels up. From the main
-# buran checkout the same crates are `../../../connectome/connectome/crates/...`.
-# Task 6 owns the CI strategy for this path dep; it is not a crates.io dep.
-connectome-runtime = { path = "../../../../../../connectome/connectome/crates/connectome-runtime" }
-connectome-node = { path = "../../../../../../connectome/connectome/crates/connectome-node" }
-connectome-session = { path = "../../../../../../connectome/connectome/crates/connectome-session" }
-connectome-crypto = { path = "../../../../../../connectome/connectome/crates/connectome-crypto" }
+# Sibling checkout of GamePad64/connectome, expected next to the buran
+# checkout (`../connectome` from the repo root). Paths are relative to this
+# crate's Cargo.toml in the MAIN checkout layout: four levels up is the
+# directory that contains both buran and connectome. CI checks the sibling
+# out at the same relative spot (see .github/workflows/ci.yml and
+# docs/adr/0016-connectome-transport.md).
+connectome-runtime = { path = "../../../../connectome/connectome/crates/connectome-runtime" }
+connectome-node = { path = "../../../../connectome/connectome/crates/connectome-node" }
+connectome-session = { path = "../../../../connectome/connectome/crates/connectome-session" }
+connectome-crypto = { path = "../../../../connectome/connectome/crates/connectome-crypto" }
 
 [dev-dependencies]
 buran-hub-client = { path = "../buran-hub-client" }
