@@ -5,8 +5,8 @@
 //! boundary may split a multibyte character, so a replacement char can appear
 //! at a cursor edge. Acceptable for tail-buffer semantics.
 
-// Wiring into the MCP server (Task 3) is the only consumer; until then the
-// crate is bin-only and the module is exercised by its own tests.
+// Unreferenced from the binary until Task 3 wires the MCP tools; tests
+// exercise it in the meantime.
 #![allow(dead_code)]
 
 use std::collections::{HashMap, VecDeque};
@@ -38,11 +38,16 @@ pub struct OutputDelta {
 }
 
 /// Per-stream bounded buffer shared between the drain task and readers.
+///
+/// Invariant: both `tail` and `ready` are capped at `max_output_bytes` with
+/// drop-oldest on overflow. `ready` being capped means a chatty process that
+/// is never read cannot grow memory without limit; the dropped bytes are
+/// gone for the consumer too, which is the price of the bound.
 #[derive(Debug)]
 struct StreamBuffer {
     /// Bounded tail (drop-oldest on overflow), capped at max_output_bytes.
     tail: VecDeque<u8>,
-    /// Bytes not yet consumed by take_new_output.
+    /// Bytes not yet consumed by take_new_output, capped like `tail`.
     ready: VecDeque<u8>,
     total: u64,
     truncated: bool,
@@ -68,6 +73,10 @@ impl StreamBuffer {
             self.tail.pop_front();
             self.truncated = true;
         }
+        while self.ready.len() > cap_usize {
+            self.ready.pop_front();
+            self.truncated = true;
+        }
     }
 
     fn take(&mut self) -> String {
@@ -89,6 +98,8 @@ struct ProcEntry {
     stdout: Arc<Mutex<StreamBuffer>>,
     stderr: Arc<Mutex<StreamBuffer>>,
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
+    /// OS pid for signal delivery; None once the child is reaped by exit_watch.
+    os_pid: Option<u32>,
 }
 
 /// Cloned snapshot of an entry's shared buffers, so we never hold the table
@@ -110,6 +121,23 @@ struct TableInner {
     procs: HashMap<u32, ProcEntry>,
 }
 
+impl TableInner {
+    fn new() -> Self {
+        // Pids start at 1: pid 0 is never valid here, and on POSIX
+        // `kill -TERM 0` would signal the caller's whole process group.
+        Self {
+            next_pid: 1,
+            procs: HashMap::new(),
+        }
+    }
+
+    fn next_pid(&mut self) -> u32 {
+        let pid = self.next_pid;
+        self.next_pid += 1;
+        pid
+    }
+}
+
 fn resolve_in_path(program: &str) -> Option<PathBuf> {
     use std::os::unix::fs::PermissionsExt;
     let path_var = std::env::var_os("PATH")?;
@@ -126,13 +154,15 @@ fn resolve_in_path(program: &str) -> Option<PathBuf> {
 }
 
 /// Resolve the interpreter: `$SHELL` if set and a file, else `bash`,
-/// else `sh`. Returns `Io` if none resolves.
-fn resolve_shell() -> Result<PathBuf, ProcError> {
-    if let Some(shell) = std::env::var_os("SHELL") {
-        let p = PathBuf::from(shell);
-        if p.is_file() {
-            return Ok(p);
-        }
+/// else `sh`. `shell_env` overrides the `$SHELL` lookup (used by tests to
+/// avoid mutating global process state). Returns `Io` if none resolves.
+fn resolve_shell(shell_env: Option<&std::ffi::OsStr>) -> Result<PathBuf, ProcError> {
+    let shell_path = match shell_env {
+        Some(s) if !s.is_empty() => Some(PathBuf::from(s)),
+        _ => std::env::var_os("SHELL").map(PathBuf::from),
+    };
+    if let Some(p) = shell_path.filter(|p| p.is_file()) {
+        return Ok(p);
     }
     for shell in ["bash", "sh"] {
         if let Some(p) = resolve_in_path(shell) {
@@ -187,8 +217,8 @@ async fn exit_watch(mut child: Child, state: Arc<Mutex<EntryState>>) {
         }
         tokio::time::sleep(std::time::Duration::from_millis(5)).await;
     }
-    let code = status.ok().and_then(|status| {
-        status.code().or_else(|| {
+    let code = match status {
+        Ok(status) => status.code().or_else(|| {
             #[cfg(unix)]
             {
                 use std::os::unix::process::ExitStatusExt;
@@ -198,8 +228,11 @@ async fn exit_watch(mut child: Child, state: Arc<Mutex<EntryState>>) {
             {
                 None
             }
-        })
-    });
+        }),
+        // A wait error must not leave the entry "running" forever (which
+        // would wedge take_new_output's poll loop); publish a sentinel.
+        Err(_) => Some(-1),
+    };
     state.lock().expect("entry state mutex poisoned").exit_code = code;
 }
 
@@ -207,12 +240,33 @@ impl ProcTable {
     pub fn new(limits: Limits) -> Self {
         Self {
             limits,
-            inner: Mutex::new(TableInner::default()),
+            inner: Mutex::new(TableInner::new()),
         }
     }
 
     pub async fn spawn(&self, command: &str, cwd: Option<&Path>) -> Result<u32, ProcError> {
-        let shell_path = resolve_shell()?;
+        self.spawn_inner(command, cwd, None).await
+    }
+
+    /// Test-only override of the `$SHELL` lookup so tests can exercise the
+    /// bash/sh fallback without mutating the global process environment.
+    #[cfg(test)]
+    async fn spawn_with_shell_env(
+        &self,
+        command: &str,
+        cwd: Option<&Path>,
+        shell_env: Option<&std::ffi::OsStr>,
+    ) -> Result<u32, ProcError> {
+        self.spawn_inner(command, cwd, shell_env).await
+    }
+
+    async fn spawn_inner(
+        &self,
+        command: &str,
+        cwd: Option<&Path>,
+        shell_env: Option<&std::ffi::OsStr>,
+    ) -> Result<u32, ProcError> {
+        let shell_path = resolve_shell(shell_env)?;
         let mut cmd = tokio::process::Command::new(&shell_path);
         cmd.arg("-c")
             .arg(command)
@@ -259,10 +313,9 @@ impl ProcTable {
 
         let pid = {
             let mut inner = self.inner.lock().expect("proc table mutex poisoned");
-            let pid = inner.next_pid;
-            inner.next_pid += 1;
-            pid
+            inner.next_pid()
         };
+        let os_pid = child.id();
         tokio::spawn(exit_watch(child, Arc::clone(&state)));
         self.inner
             .lock()
@@ -275,6 +328,7 @@ impl ProcTable {
                     stdout: stdout_buf,
                     stderr: stderr_buf,
                     stdin: Arc::new(AsyncMutex::new(stdin)),
+                    os_pid,
                 },
             );
         Ok(pid)
@@ -364,7 +418,7 @@ impl ProcTable {
     /// Kill the process. Returns true if we terminated it, false if it had
     /// already exited.
     pub async fn kill(&self, pid: u32) -> Result<bool, ProcError> {
-        let state = {
+        let (state, os_pid) = {
             let inner = self.inner.lock().expect("proc table mutex poisoned");
             let entry = inner.procs.get(&pid).ok_or(ProcError::UnknownPid(pid))?;
             if entry
@@ -376,19 +430,26 @@ impl ProcTable {
             {
                 return Ok(false);
             }
-            Arc::clone(&entry.state)
+            (Arc::clone(&entry.state), entry.os_pid)
         };
         #[cfg(unix)]
         {
-            // The child was spawned without process-group semantics; signal by
-            // pid via the `kill` binary to avoid unsafe libc wiring here.
-            let send = |sig: &str| {
-                let _ = std::process::Command::new("kill")
-                    .arg(sig)
-                    .arg(pid.to_string())
-                    .status();
+            // Signal by OS pid: the table pid is our monotonic counter, not
+            // the OS pid. TERM first, escalate to KILL after the grace period.
+            // Uses tokio::process to avoid fork+exec on the runtime's blocking
+            // path.
+            let send = |sig: &str, os_pid: u32| {
+                let mut cmd = tokio::process::Command::new("kill");
+                cmd.arg(sig).arg(os_pid.to_string());
+                cmd.status()
             };
-            send("-TERM");
+            let Some(os_pid) = os_pid else {
+                // Child already reaped; nothing to signal.
+                return Ok(false);
+            };
+            if let Err(e) = send("-TERM", os_pid).await {
+                tracing::warn!(pid, os_pid, error = %e, "failed to send SIGTERM");
+            }
             let deadline = tokio::time::Instant::now()
                 + std::time::Duration::from_millis(self.limits.kill_grace_ms);
             loop {
@@ -405,7 +466,9 @@ impl ProcTable {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            send("-KILL");
+            if let Err(e) = send("-KILL", os_pid).await {
+                tracing::warn!(pid, os_pid, error = %e, "failed to send SIGKILL");
+            }
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
             while state
                 .lock()
@@ -418,7 +481,15 @@ impl ProcTable {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            Ok(true)
+            // Honest answer: true only if the exit code appeared during our
+            // window (we observed the transition caused by our signal). If it
+            // never appeared, the process may still be dying or the kill
+            // failed — do not claim success.
+            Ok(state
+                .lock()
+                .expect("entry state mutex poisoned")
+                .exit_code
+                .is_some())
         }
         #[cfg(not(unix))]
         {
@@ -434,7 +505,6 @@ impl ProcTable {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn limits() -> Limits {
         Limits {
@@ -478,6 +548,17 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pids_start_at_one() {
+        // pid 0 must never be issued: POSIX `kill 0` would signal the whole
+        // process group.
+        let t = ProcTable::new(limits());
+        let p1 = t.spawn("true", None).await.unwrap();
+        let p2 = t.spawn("true", None).await.unwrap();
+        assert_eq!(p1, 1);
+        assert_eq!(p2, 2);
+    }
+
+    #[tokio::test]
     async fn unknown_pid() {
         let t = ProcTable::new(limits());
         assert!(matches!(
@@ -500,12 +581,14 @@ mod tests {
 
     #[tokio::test]
     async fn shell_fallback_without_env() {
-        // $SHELL unset must still work via bash/sh fallback
-        // (remove_var is unsafe in edition 2024: single-threaded test process,
-        // and it is what the brief's test specifies verbatim).
-        unsafe { std::env::remove_var("SHELL") };
+        // $SHELL unset must still work via bash/sh fallback. Instead of
+        // mutating the global env (unsafe + races parallel tests), pass an
+        // empty override, which is equivalent to $SHELL being unset.
         let t = ProcTable::new(limits());
-        let pid = t.spawn("echo fallback", None).await.unwrap();
+        let pid = t
+            .spawn_with_shell_env("echo fallback", None, Some(std::ffi::OsStr::new("")))
+            .await
+            .unwrap();
         loop {
             let d = t.take_new_output(pid).await.unwrap();
             if !d.running {
