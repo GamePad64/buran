@@ -55,10 +55,7 @@ pub async fn call(
         other => panic!("expected object arguments, got {other}"),
     };
     client
-        .call_tool(rmcp::model::CallToolRequestParam {
-            name: name.into(),
-            arguments: Some(arguments),
-        })
+        .call_tool(rmcp::model::CallToolRequestParams::new(name).with_arguments(arguments))
         .await
         .expect("call_tool round trip")
 }

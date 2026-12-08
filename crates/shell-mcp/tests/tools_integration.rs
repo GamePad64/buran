@@ -110,15 +110,14 @@ async fn unknown_pid_error() {
     // The tool maps an unknown pid to invalid_params, which rmcp delivers to
     // the client as a JSON-RPC error result (ServiceError::McpError).
     let result = client
-        .call_tool(rmcp::model::CallToolRequestParam {
-            name: "check_status".into(),
-            arguments: Some(
+        .call_tool(
+            rmcp::model::CallToolRequestParams::new("check_status").with_arguments(
                 serde_json::json!({ "pid": 12345 })
                     .as_object()
                     .cloned()
                     .expect("object"),
             ),
-        })
+        )
         .await;
     let err = result.expect_err("unknown pid must error");
     let msg = err.to_string();
