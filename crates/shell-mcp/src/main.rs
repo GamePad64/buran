@@ -1,6 +1,7 @@
 //! `shell-mcp` — MCP stdio server for shell execution and process management.
 
 mod limits;
+mod proc_table;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
