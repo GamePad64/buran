@@ -19,7 +19,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7"] }
 # rmcp tool schemas (declare-tool macros) generate JSON Schema via schemars.
-rmcp = { version = "0.8", features = ["server", "transport-io", "macros"] }
+rmcp = { version = "3.12", features = ["server", "transport-io", "macros"] }
 schemars = "1"
 agent-client-protocol-http = { version = "5", default-features = false, features = ["server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }

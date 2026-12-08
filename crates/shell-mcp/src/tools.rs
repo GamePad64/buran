@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::handler::server::wrapper::{Json, Parameters};
-use rmcp::model::ServerInfo;
+use rmcp::model::ServerConfig;
 use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
 use serde::{Deserialize, Serialize};
 
@@ -239,19 +239,18 @@ impl ShellMcp {
     }
 }
 
-#[tool_handler]
+#[tool_handler(router = self.tool_router)]
 impl ServerHandler for ShellMcp {
-    fn get_info(&self) -> ServerInfo {
-        ServerInfo {
-            instructions: Some(
-                "Shell execution and process management. run_command returns a pid; \
-                 timed-out commands keep running and stay queryable via check_status."
-                    .into(),
-            ),
-            capabilities: rmcp::model::ServerCapabilities::builder()
+    fn get_info(&self) -> ServerConfig {
+        // rmcp 3.x renamed ServerInfo to ServerConfig (a builder-style new()).
+        ServerConfig::new(
+            rmcp::model::ServerCapabilities::builder()
                 .enable_tools()
                 .build(),
-            ..Default::default()
-        }
+        )
+        .with_instructions(
+            "Shell execution and process management. run_command returns a pid; \
+             timed-out commands keep running and stay queryable via check_status.",
+        )
     }
 }
