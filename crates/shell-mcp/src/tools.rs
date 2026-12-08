@@ -21,7 +21,9 @@ fn tool_error(err: ProcError) -> McpError {
     match err {
         // Caller-supplied pid / closed stdin are bad input; everything else
         // (spawn failure, shell resolution, kill I/O) is a server-side fault.
-        ProcError::UnknownPid(_) | ProcError::StdinClosed(_) => McpError::invalid_params(msg, None),
+        ProcError::UnknownPid(_) | ProcError::StdinClosed(_) | ProcError::NotRunning(_) => {
+            McpError::invalid_params(msg, None)
+        }
         ProcError::Io(_) => McpError::internal_error(msg, None),
     }
 }

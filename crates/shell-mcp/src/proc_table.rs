@@ -23,6 +23,8 @@ pub enum ProcError {
     UnknownPid(u32),
     #[error("stdin of pid {0} is closed")]
     StdinClosed(u32),
+    #[error("process pid {0} is not running")]
+    NotRunning(u32),
     #[error(transparent)]
     Io(#[from] std::io::Error),
 }
@@ -93,6 +95,9 @@ struct EntryState {
     /// Number of streams (stdout/stderr) that reached EOF, so the exit task
     /// only publishes the exit code after all output has landed.
     eof_streams: usize,
+    /// Set the moment `child.wait()` returns (before the exit code is
+    /// published): the OS pid is stale from here on.
+    reaped: bool,
 }
 
 struct ProcEntry {
@@ -100,7 +105,8 @@ struct ProcEntry {
     stdout: Arc<Mutex<StreamBuffer>>,
     stderr: Arc<Mutex<StreamBuffer>>,
     stdin: Arc<AsyncMutex<Option<ChildStdin>>>,
-    /// OS pid for signal delivery; None once the child is reaped by exit_watch.
+    /// OS pid for signal delivery; cleared by exit_watch once the child is
+    /// reaped (pid could be reused by the OS after that point).
     os_pid: Option<u32>,
 }
 
@@ -200,10 +206,13 @@ async fn drain_stream<R: tokio::io::AsyncRead + Unpin + Send + 'static>(
         .eof_streams += 1;
 }
 
-async fn exit_watch(mut child: Child, state: Arc<Mutex<EntryState>>) {
+async fn exit_watch(mut child: Child, state: Arc<Mutex<EntryState>>, _os_pid: Option<u32>) {
     // Wait for the child, then wait for both drain tasks to finish so the
     // published exit code never races the last bytes of output.
     let status = child.wait().await;
+    // Mark reaped immediately: the OS pid is now stale (zombie gone, could
+    // be reused), so kill() must refuse to signal it from this moment.
+    state.lock().expect("entry state mutex poisoned").reaped = true;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         if state
@@ -342,7 +351,7 @@ impl ProcTable {
             inner.next_pid()
         };
         let os_pid = child.id();
-        tokio::spawn(exit_watch(child, Arc::clone(&state)));
+        tokio::spawn(exit_watch(child, Arc::clone(&state), os_pid));
         self.inner
             .lock()
             .expect("proc table mutex poisoned")
@@ -417,13 +426,24 @@ impl ProcTable {
                 });
             }
             if !block {
-                // Snapshot mode: nothing ready now, still running.
+                // Snapshot mode: nothing ready now, still running. Report the
+                // sticky truncation flags so they don't flicker off.
+                let truncated = entry
+                    .stdout
+                    .lock()
+                    .expect("stdout mutex poisoned")
+                    .truncated
+                    || entry
+                        .stderr
+                        .lock()
+                        .expect("stderr mutex poisoned")
+                        .truncated;
                 return Ok(OutputDelta {
                     running: exit_code.is_none(),
                     exit_code,
                     stdout: String::new(),
                     stderr: String::new(),
-                    truncated: false,
+                    truncated,
                 });
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -434,6 +454,12 @@ impl ProcTable {
         let stdin_arc = {
             let inner = self.inner.lock().expect("proc table mutex poisoned");
             let entry = inner.procs.get(&pid).ok_or(ProcError::UnknownPid(pid))?;
+            // Spec wording: writing to an exited process is "not running",
+            // not "stdin closed".
+            let state = entry.state.lock().expect("entry state mutex poisoned");
+            if state.exit_code.is_some() || state.reaped {
+                return Err(ProcError::NotRunning(pid));
+            }
             Arc::clone(&entry.stdin)
         };
         let mut guard = stdin_arc.lock().await;
@@ -471,35 +497,34 @@ impl ProcTable {
         let (state, os_pid) = {
             let inner = self.inner.lock().expect("proc table mutex poisoned");
             let entry = inner.procs.get(&pid).ok_or(ProcError::UnknownPid(pid))?;
-            if entry
-                .state
-                .lock()
-                .expect("entry state mutex poisoned")
-                .exit_code
-                .is_some()
-            {
+            let state = entry.state.lock().expect("entry state mutex poisoned");
+            // Refuse to signal a reaped child: its OS pid is stale (zombie
+            // gone, possibly reused by another process).
+            if state.exit_code.is_some() || state.reaped {
                 return Ok(false);
             }
-            (Arc::clone(&entry.state), entry.os_pid)
+            (std::sync::Arc::clone(&entry.state), entry.os_pid)
         };
         #[cfg(unix)]
         {
-            // Signal by OS pid: the table pid is our monotonic counter, not
-            // the OS pid. TERM first, escalate to KILL after the grace period.
-            // Uses tokio::process to avoid fork+exec on the runtime's blocking
-            // path.
-            let send = |sig: &str, os_pid: u32| {
-                let mut cmd = tokio::process::Command::new("kill");
-                cmd.arg(sig).arg(os_pid.to_string());
-                cmd.status()
+            // Signal by OS pid via libc::kill: no external binary, and a
+            // failed signal delivery is an honest error, not a silent no-op.
+            // Direct syscalls are non-blocking; the async waits below are
+            // the only thing touching the runtime.
+            let send = |sig: i32, os_pid: u32| -> Result<(), ProcError> {
+                // SAFETY: kill(2) with a valid signal is safe to call; the
+                // only failure mode is the returned errno.
+                let rc = unsafe { libc::kill(os_pid as libc::pid_t, sig) };
+                if rc != 0 {
+                    return Err(ProcError::Io(std::io::Error::last_os_error()));
+                }
+                Ok(())
             };
             let Some(os_pid) = os_pid else {
                 // Child already reaped; nothing to signal.
                 return Ok(false);
             };
-            if let Err(e) = send("-TERM", os_pid).await {
-                tracing::warn!(pid, os_pid, error = %e, "failed to send SIGTERM");
-            }
+            send(libc::SIGTERM, os_pid)?;
             let deadline = tokio::time::Instant::now()
                 + std::time::Duration::from_millis(self.limits.kill_grace_ms);
             loop {
@@ -516,9 +541,7 @@ impl ProcTable {
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(10)).await;
             }
-            if let Err(e) = send("-KILL", os_pid).await {
-                tracing::warn!(pid, os_pid, error = %e, "failed to send SIGKILL");
-            }
+            send(libc::SIGKILL, os_pid)?;
             let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
             while state
                 .lock()

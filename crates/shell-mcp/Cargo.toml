@@ -13,6 +13,9 @@ path = "src/main.rs"
 [dependencies]
 rmcp.workspace = true
 schemars.workspace = true
+# Direct kill(2) for signal delivery: no external `kill` binary at runtime.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 tokio = { workspace = true, features = ["full"] }
 serde.workspace = true
 serde_json.workspace = true
