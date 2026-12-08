@@ -25,7 +25,7 @@ Output accounting:
 
 - `max_output_bytes` applies to stdout and stderr **each**, so a single return can carry up to 2× the cap. Both are cut at a UTF-8 char boundary.
 - In-process buffers are bounded separately by the spawn-time global cap (the `--max-output-bytes` value) with drop-oldest on overflow, so a chatty process that nobody reads cannot grow memory without limit.
-- `truncated` is sticky: once any bytes are dropped (buffer overflow or payload cut), it stays `true` for that process.
+- `truncated` reflects buffer overflow only: it is sticky — from the first dropped byte onward it stays `true` for that process. A per-call payload cut (`max_output_bytes`) sets `truncated` in that response only.
 
 ### `write_stdin`
 
@@ -37,7 +37,7 @@ Returns `{ok: true}`. Unknown pid or already-closed stdin is an invalid-params e
 
 ### `check_status`
 
-Returns an incremental `OutputDelta` for a pid: `{running, exit_code, stdout, stderr, truncated}`. Each call returns only the output produced since the previous read (per-stream cursors), so polling gives you the tail without duplication. `truncated` here reports buffer overflow since the last take.
+Returns an incremental `OutputDelta` for a pid: `{running, exit_code, stdout, stderr, truncated}`. Each call returns only the output produced since the previous read (per-stream cursors), so polling gives you the tail without duplication. `truncated` reports sticky buffer-overflow state (true from the first dropped byte onward).
 
 ### `kill`
 
