@@ -8,16 +8,18 @@ use common::{call, client_with_server, structured, wait_stopped};
 
 #[tokio::test]
 async fn concurrent_streams_no_deadlock() {
-    // 400 KB on stdout while stderr fires afterwards — if the harness read
-    // the pipes sequentially instead of concurrently, the stdout pipe would
-    // fill (64 KB default) and the command would deadlock until timeout.
-    // With concurrent draining it must finish well under the 15 s cap.
+    // 400 KB on stdout while stderr fires BEFORE stdout EOF: the background
+    // `cat /dev/zero | head` keeps stdout open after stderr emits `err`, so a
+    // harness reading pipes sequentially (stderr only after stdout EOF) would
+    // block on stdout until the 15 s timeout. `wait` holds the shell open
+    // until the background job finishes, so the exit code reflects the whole
+    // pipeline. With concurrent draining it must finish quickly.
     let (client, server) = client_with_server().await;
     let result = call(
         &client,
         "run_command",
         serde_json::json!({
-            "command": "yes | head -c 400000; sleep 0.3; echo err >&2",
+            "command": "cat /dev/zero | head -c 400000 & sleep 0.3; echo err >&2; wait",
             "timeout_ms": 15000
         }),
     )
@@ -44,9 +46,9 @@ async fn truncation_flag_and_cap() {
     // Note: `run_command_truncates_output` in tools_integration.rs already
     // pins the truncated=true + cap behavior for the sync path; this test is
     // the same contract exercised and left as the canonical per-call-cap
-    // check alongside the concurrent-drain case. Kept distinct by asserting
-    // the lossy-boundary slack (cap + up to 3 bytes of a partial UTF-8
-    // sequence, though `yes` output is pure ASCII).
+    // check alongside the concurrent-drain case. The cap here is strict:
+    // lossy-boundary slack (up to 3 bytes of a partial UTF-8 sequence) only
+    // applies to multibyte output, and `yes` emits pure ASCII.
     let (client, server) = client_with_server().await;
     let v = structured(
         &call(
@@ -74,15 +76,17 @@ async fn graceful_sigterm() {
     // `sleep 30` would not honor TERM within the grace period. Spin in a
     // loop instead — each short sleep lets the shell process signals, so
     // the trap fires and the shell exits 3 before any SIGKILL escalation
-    // (grace is 500 ms via the shared scaffold limits).
+    // (grace is 500 ms via the shared scaffold limits). No explicit
+    // timeout_ms: relies on the scaffold's 5 s cap so run_command returns
+    // (running == true, pid issued) before the loop ever exits on its own —
+    // the kill is what must stop it.
     let (client, server) = client_with_server().await;
     let v = structured(
         &call(
             &client,
             "run_command",
             serde_json::json!({
-                "command": "trap 'exit 3' TERM; while :; do sleep 0.1; done",
-                "timeout_ms": 10000
+                "command": "trap 'exit 3' TERM; while :; do sleep 0.1; done"
             }),
         )
         .await,
