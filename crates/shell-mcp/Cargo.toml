@@ -21,3 +21,7 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 thiserror.workspace = true
 anyhow.workspace = true
+
+[dev-dependencies]
+# The integration tests drive a real rmcp client against the server.
+rmcp = { workspace = true, features = ["client"] }

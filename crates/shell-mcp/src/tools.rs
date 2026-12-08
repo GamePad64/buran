@@ -55,7 +55,10 @@ pub struct RunCommandParams {
     pub cwd: Option<String>,
     /// Per-call timeout in milliseconds; clamped to the server cap.
     pub timeout_ms: Option<u64>,
-    /// Per-call output cap in bytes; clamped to the server cap.
+    /// Per-call cap on the returned payload, in bytes; clamped to the server
+    /// cap. If stdout+stderr exceed it, both are truncated to the cap (at a
+    /// UTF-8 boundary) and `truncated` is set. The in-process buffers stay
+    /// bounded by the spawn-time global cap regardless.
     pub max_output_bytes: Option<u64>,
 }
 
@@ -63,6 +66,23 @@ pub struct RunCommandParams {
 /// limits to `Limits` caps").
 fn clamp(value: u64, cap: u64) -> u64 {
     value.min(cap)
+}
+
+/// Enforce the per-call payload cap: cut both strings at `cap` bytes on a
+/// UTF-8 char boundary. Returns true if anything was cut.
+fn truncate_pair(stdout: &mut String, stderr: &mut String, cap: u64) -> bool {
+    let mut truncated = false;
+    for s in [stdout, stderr] {
+        if s.len() as u64 > cap {
+            let mut end = cap as usize;
+            while end > 0 && !s.is_char_boundary(end) {
+                end -= 1;
+            }
+            s.truncate(end);
+            truncated = true;
+        }
+    }
+    truncated
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -100,7 +120,11 @@ impl ShellMcp {
         Arc::clone(&self.table)
     }
 
-    #[tool(description = "Run a shell command, wait up to the timeout, return captured output")]
+    #[tool(
+        description = "Run a shell command, wait up to the timeout, return captured output. \
+                          Per-call max_output_bytes truncates the returned payload (buffers are \
+                          bounded by the server's global cap)."
+    )]
     async fn run_command(
         &self,
         Parameters(params): Parameters<RunCommandParams>,
@@ -123,18 +147,17 @@ impl ShellMcp {
             .await
             .map_err(tool_error)?;
 
-        // Collect output until exit or the effective timeout; the bounded
-        // buffers in ProcTable enforce the output cap, so the per-call value
-        // here only matters as an upper bound on what we wait to drain.
-        let _ = effective_output;
+        // Collect output until exit or the effective timeout.
         let mut stdout = String::new();
         let mut stderr = String::new();
+        let mut buffer_truncated = false;
         let mut final_delta: Option<OutputDelta> = None;
         let wait = async {
             loop {
                 let delta = self.table.take_new_output(pid).await.map_err(tool_error)?;
                 stdout.push_str(&delta.stdout);
                 stderr.push_str(&delta.stderr);
+                buffer_truncated |= delta.truncated;
                 if !delta.running {
                     final_delta = Some(delta);
                     break;
@@ -147,13 +170,14 @@ impl ShellMcp {
         {
             Ok(Ok(())) => {
                 let delta = final_delta.expect("wait loop guarantees a final non-running delta");
+                let payload_truncated = truncate_pair(&mut stdout, &mut stderr, effective_output);
                 Ok(Json(RunResult {
                     pid,
                     exit_code: delta.exit_code,
                     running: false,
                     stdout,
                     stderr,
-                    truncated: false,
+                    truncated: buffer_truncated || payload_truncated,
                     duration_ms: duration_ms(),
                 }))
             }
@@ -161,13 +185,14 @@ impl ShellMcp {
             Err(_elapsed) => {
                 // Timed out: the process stays in the table and its output
                 // remains queryable via check_status.
+                let payload_truncated = truncate_pair(&mut stdout, &mut stderr, effective_output);
                 Ok(Json(RunResult {
                     pid,
                     exit_code: None,
                     running: true,
                     stdout,
                     stderr,
-                    truncated: false,
+                    truncated: buffer_truncated || payload_truncated,
                     duration_ms: duration_ms(),
                 }))
             }
