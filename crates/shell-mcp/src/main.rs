@@ -48,9 +48,12 @@ fn main() -> Result<()> {
 
 #[tokio::main]
 async fn serve(limits: Limits) -> Result<()> {
-    // Logs go to stderr only: stdout is the MCP JSON-RPC channel.
+    // Logs go to stderr only: stdout is the MCP JSON-RPC channel. Unset
+    // RUST_LOG defaults to info, not silence.
     tracing_subscriber::fmt()
-        .with_env_filter(EnvFilter::from_default_env())
+        .with_env_filter(
+            EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info")),
+        )
         .with_writer(std::io::stderr)
         .init();
     tracing::debug!(
@@ -60,12 +63,8 @@ async fn serve(limits: Limits) -> Result<()> {
         "starting shell-mcp serve"
     );
 
-    let handler = ShellMcp::new(limits);
-    let table = handler.table();
-    let service = handler.serve(rmcp::transport::stdio()).await?;
-
-    // Install the SIGTERM handler up front so an early SIGTERM isn't lost;
-    // failure is fatal before the service loop starts.
+    // Install SIGINT/SIGTERM handlers BEFORE serve(): signals arriving
+    // during startup must hit our handlers, not the process default.
     #[cfg(unix)]
     let mut term = {
         use tokio::signal::unix::{SignalKind, signal};
@@ -73,6 +72,10 @@ async fn serve(limits: Limits) -> Result<()> {
     };
     // On signal: sweep live children (kill is best-effort; kill_on_drop is
     // the backstop), then cancel the running service so we exit cleanly.
+
+    let handler = ShellMcp::new(limits);
+    let table = handler.table();
+    let service = handler.serve(rmcp::transport::stdio()).await?;
     let signal = async {
         #[cfg(unix)]
         {
