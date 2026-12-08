@@ -146,14 +146,38 @@ async fn stdin_cat() {
     assert_eq!(write["ok"], true);
 
     let final_v = wait_stopped(&client, pid).await;
-    // Output arrives incrementally: the last check_status snapshot may not
-    // contain everything, so run_command-style tail is not available here;
-    // we assert on whatever final snapshot carries, falling back to the
-    // earlier run_command result if the stream was already drained.
+    // The accumulated snapshot (across check_status polls after
+    // write_stdin) must carry the echoed line — no fallback to the initial
+    // run_command result, which was taken before any stdin was written.
     let stdout = final_v["stdout"].as_str().unwrap_or_default();
+    assert!(stdout.contains("line"), "cat output missing: {final_v}");
+    server.abort();
+}
+
+#[tokio::test]
+async fn run_command_truncates_output() {
+    // 400 KB through `yes | head -c 400000` against a 1000-byte per-call
+    // cap and a 1024-byte global buffer cap: the returned payload must be
+    // cut and `truncated` must be true.
+    let (client, server) = client_with_server().await;
+    let v = structured(
+        &call(
+            &client,
+            "run_command",
+            serde_json::json!({
+                "command": "yes | head -c 400000",
+                "timeout_ms": 5000,
+                "max_output_bytes": 1000
+            }),
+        )
+        .await,
+    );
+    assert!(!v["running"].as_bool().unwrap_or(true));
+    assert_eq!(v["truncated"], true, "expected truncated: {v}");
     assert!(
-        stdout.contains("line") || v["stdout"].as_str().unwrap_or_default().contains("line"),
-        "cat output missing: {v} / {final_v}"
+        v["stdout"].as_str().unwrap().len() <= 1000,
+        "stdout exceeds per-call cap: {}",
+        v["stdout"].as_str().unwrap().len()
     );
     server.abort();
 }

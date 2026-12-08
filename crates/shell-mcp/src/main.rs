@@ -1,6 +1,6 @@
 //! `shell-mcp` — MCP stdio server for shell execution and process management.
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
 use rmcp::ServiceExt;
 use shell_mcp::limits::Limits;
@@ -64,13 +64,18 @@ async fn serve(limits: Limits) -> Result<()> {
     let table = handler.table();
     let service = handler.serve(rmcp::transport::stdio()).await?;
 
+    // Install the SIGTERM handler up front so an early SIGTERM isn't lost;
+    // failure is fatal before the service loop starts.
+    #[cfg(unix)]
+    let mut term = {
+        use tokio::signal::unix::{SignalKind, signal};
+        signal(SignalKind::terminate()).context("failed to install SIGTERM handler")?
+    };
     // On signal: sweep live children (kill is best-effort; kill_on_drop is
     // the backstop), then cancel the running service so we exit cleanly.
     let signal = async {
         #[cfg(unix)]
         {
-            use tokio::signal::unix::{SignalKind, signal};
-            let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
             tokio::select! {
                 _ = tokio::signal::ctrl_c() => {}
                 _ = term.recv() => {}

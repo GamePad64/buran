@@ -34,6 +34,9 @@ pub struct OutputDelta {
     pub exit_code: Option<i32>,
     pub stdout: String,
     pub stderr: String,
+    /// True if the bounded buffer dropped bytes (buffer overflow) on either
+    /// stream since the last take.
+    pub truncated: bool,
 }
 
 /// Per-stream bounded buffer shared between the drain task and readers.
@@ -399,14 +402,18 @@ impl ProcTable {
                 .ready
                 .len();
             if exit_code.is_some() || out_len > 0 || err_len > 0 {
-                let stdout = entry.stdout.lock().expect("stdout mutex poisoned").take();
-                let stderr = entry.stderr.lock().expect("stderr mutex poisoned").take();
+                let mut stdout = entry.stdout.lock().expect("stdout mutex poisoned");
+                let mut stderr = entry.stderr.lock().expect("stderr mutex poisoned");
+                let truncated = stdout.truncated || stderr.truncated;
+                let stdout = stdout.take();
+                let stderr = stderr.take();
                 let running = exit_code.is_none();
                 return Ok(OutputDelta {
                     running,
                     exit_code,
                     stdout,
                     stderr,
+                    truncated,
                 });
             }
             if !block {
@@ -416,6 +423,7 @@ impl ProcTable {
                     exit_code,
                     stdout: String::new(),
                     stderr: String::new(),
+                    truncated: false,
                 });
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
