@@ -196,6 +196,18 @@ The client may call only `initialize / newSession / loadSession / prompt / stop 
 
 All outbound HTTP goes through [hclient](https://github.com/GamePad64/hclient) — sans-io at the core, native transport (tokio + rustls), its own SSE decoding for streaming responses, and `hclient-mock` for tests. No reqwest, no hand-rolled SSE, no provider SDKs. The `--listen` server side is the official ACP HTTP transport crate, not a buran-built stack.
 
+## Shell tools: shell-mcp
+
+For shell execution, the recommended tool layer is [shell-mcp](crates/shell-mcp/README.md) — an external MCP server (like every buran tool) with four tools: `run_command`, `write_stdin`, `check_status`, `kill`. It keeps long-running commands queryable and applies no sandboxing; the perimeter stays client-side, so pair it with `[permissions] policy`:
+
+```json
+{
+  "mcpServers": {
+    "shell": { "command": "shell-mcp" }
+  }
+}
+```
+
 ## License
 
 MIT. See [LICENSE](LICENSE).
