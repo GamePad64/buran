@@ -1,11 +1,10 @@
 //! `shell-mcp` — MCP stdio server for shell execution and process management.
 
-mod limits;
-mod proc_table;
-
 use anyhow::Result;
 use clap::{Parser, Subcommand};
-use limits::Limits;
+use rmcp::ServiceExt;
+use shell_mcp::limits::Limits;
+use shell_mcp::tools::ShellMcp;
 use tracing_subscriber::EnvFilter;
 
 #[derive(Parser)]
@@ -47,7 +46,8 @@ fn main() -> Result<()> {
     }
 }
 
-fn serve(limits: Limits) -> Result<()> {
+#[tokio::main]
+async fn serve(limits: Limits) -> Result<()> {
     // Logs go to stderr only: stdout is the MCP JSON-RPC channel.
     tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::from_default_env())
@@ -59,5 +59,57 @@ fn serve(limits: Limits) -> Result<()> {
         kill_grace_ms = limits.kill_grace_ms,
         "starting shell-mcp serve"
     );
-    Ok(())
+
+    let handler = ShellMcp::new(limits);
+    let table = handler.table();
+    let service = handler.serve(rmcp::transport::stdio()).await?;
+
+    // On signal: sweep live children (kill is best-effort; kill_on_drop is
+    // the backstop), then cancel the running service so we exit cleanly.
+    let signal = async {
+        #[cfg(unix)]
+        {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut term = signal(SignalKind::terminate()).expect("install SIGTERM handler");
+            tokio::select! {
+                _ = tokio::signal::ctrl_c() => {}
+                _ = term.recv() => {}
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            tokio::signal::ctrl_c().await.ok();
+        }
+    };
+    // The service join handle is shared across select arms; wrap in a
+    // mutex-free await via tokio::select over a clone-free pattern: use the
+    // waiting() future inside a spawned task and await its JoinHandle.
+    let service_ct = service.cancellation_token();
+    let mut serve_task = tokio::spawn(async move { service.waiting().await });
+    let result: Result<()> = tokio::select! {
+        _ = signal => {
+            tracing::info!("signal received, sweeping live children");
+            for pid in table.live_pids() {
+                if let Err(e) = table.kill(pid).await {
+                    tracing::warn!(pid, error = %e, "sweep kill failed");
+                }
+            }
+            // Cancel after the sweep; the service exits its IO loops.
+            service_ct.cancel();
+            match serve_task.await {
+                Ok(Ok(_)) => Ok(()),
+                Ok(Err(e)) => Err(anyhow::Error::new(e).context("service task failed")),
+                Err(e) => Err(anyhow::Error::new(e).context("service task panicked")),
+            }
+        }
+        joined = &mut serve_task => {
+            match joined {
+                Ok(Ok(reason)) => tracing::info!(?reason, "service finished"),
+                Ok(Err(e)) => tracing::warn!(error = %e, "service task failed"),
+                Err(e) => tracing::warn!(error = %e, "service task panicked"),
+            }
+            Ok(())
+        }
+    };
+    result
 }

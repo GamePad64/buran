@@ -5,10 +5,6 @@
 //! boundary may split a multibyte character, so a replacement char can appear
 //! at a cursor edge. Acceptable for tail-buffer semantics.
 
-// Unreferenced from the binary until Task 3 wires the MCP tools; tests
-// exercise it in the meantime.
-#![allow(dead_code)]
-
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -16,6 +12,8 @@ use std::sync::{Arc, Mutex};
 use tokio::io::AsyncReadExt;
 use tokio::process::{Child, ChildStdin};
 use tokio::sync::Mutex as AsyncMutex;
+
+use serde::Serialize;
 
 use crate::limits::Limits;
 
@@ -29,7 +27,8 @@ pub enum ProcError {
     Io(#[from] std::io::Error),
 }
 
-#[derive(Debug, Default)]
+// Serialize + JsonSchema: check_status returns it as structured tool output.
+#[derive(Debug, Default, Serialize, schemars::JsonSchema)]
 pub struct OutputDelta {
     pub running: bool,
     pub exit_code: Option<i32>,
@@ -244,6 +243,30 @@ impl ProcTable {
         }
     }
 
+    /// The caps this table enforces; callers use them to clamp per-call
+    /// parameters.
+    pub fn limits(&self) -> Limits {
+        self.limits
+    }
+
+    /// Pids of entries that have not exited yet, for signal-time sweeps.
+    pub fn live_pids(&self) -> Vec<u32> {
+        self.inner
+            .lock()
+            .expect("proc table mutex poisoned")
+            .procs
+            .iter()
+            .filter(|(_, e)| {
+                e.state
+                    .lock()
+                    .expect("entry state mutex poisoned")
+                    .exit_code
+                    .is_none()
+            })
+            .map(|(&pid, _)| pid)
+            .collect()
+    }
+
     pub async fn spawn(&self, command: &str, cwd: Option<&Path>) -> Result<u32, ProcError> {
         self.spawn_inner(command, cwd, None).await
     }
@@ -335,6 +358,16 @@ impl ProcTable {
     }
 
     pub async fn take_new_output(&self, pid: u32) -> Result<OutputDelta, ProcError> {
+        self.take_new_output_inner(pid, true).await
+    }
+
+    /// Non-blocking snapshot: return whatever is ready now (possibly empty)
+    /// without waiting for output or exit. Used by the check_status tool.
+    pub async fn peek_output(&self, pid: u32) -> Result<OutputDelta, ProcError> {
+        self.take_new_output_inner(pid, false).await
+    }
+
+    async fn take_new_output_inner(&self, pid: u32, block: bool) -> Result<OutputDelta, ProcError> {
         let entry = {
             let inner = self.inner.lock().expect("proc table mutex poisoned");
             let entry = inner.procs.get(&pid).ok_or(ProcError::UnknownPid(pid))?;
@@ -374,6 +407,15 @@ impl ProcTable {
                     exit_code,
                     stdout,
                     stderr,
+                });
+            }
+            if !block {
+                // Snapshot mode: nothing ready now, still running.
+                return Ok(OutputDelta {
+                    running: exit_code.is_none(),
+                    exit_code,
+                    stdout: String::new(),
+                    stderr: String::new(),
                 });
             }
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
@@ -576,7 +618,7 @@ mod tests {
                 break;
             }
         }
-        assert_eq!(t.kill(pid).await.unwrap(), false);
+        assert!(!t.kill(pid).await.unwrap());
     }
 
     #[tokio::test]
