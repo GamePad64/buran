@@ -54,6 +54,10 @@ Input: `{ command: string, cwd?: string, timeout_ms?: u64, max_output_bytes?: u6
   only.
 - Output: `{ pid, exit_code: u32|null, running: bool, stdout, stderr,
   truncated, duration_ms }`.
+- RULING (implementation deviation, recorded): `exit_code` is
+  `i32|null`, not `u32|null` — a killed child is encoded as
+  `128 + signal` (POSIX convention), and i32 carries that without a
+  wrap; matches `ExitStatus::code()`/`signal()` on Unix.
 
 ### `write_stdin`
 
@@ -68,6 +72,9 @@ Input: `{ pid }`. Returns `{ running, exit_code?, stdout_tail,
 stderr_tail }`. Reads are incremental per pid: the server keeps a
 read offset per process, so repeated calls return only *new* output
 (one client per server, so a client-side cursor is unnecessary).
+- RULING (implementation deviation, recorded): the fields are
+  `stdout` / `stderr` (deltas), not `stdout_tail` / `stderr_tail` —
+  same incremental semantics, plain names.
 
 ### `kill`
 
