@@ -17,12 +17,14 @@ async fn start_stores_original_configs() {
             command: "cat".into(),
             args: vec![],
             env: BTreeMap::new(),
+            source: "test".into(),
         },
         McpServerConfig {
             name: "b".into(),
             command: "cat".into(),
             args: vec!["-A".into()],
             env: BTreeMap::new(),
+            source: "test".into(),
         },
     ];
     let manager = McpManager::start(&configs, Duration::from_secs(1))
