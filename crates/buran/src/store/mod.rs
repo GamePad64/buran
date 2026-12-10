@@ -14,7 +14,14 @@ use std::path::{Path, PathBuf};
 
 use crate::atif::AtifRecord;
 
-pub use buran_core::session::{SessionHead, TITLE_MAX_CHARS, rfc3339_now, session_title};
+pub use buran_core::session::{SessionHead, TITLE_MAX_CHARS, session_title};
+
+/// Current UTC time as a typed timestamp. Subsecond precision is kept —
+/// fields are typed `jiff::Timestamp`, so ordering is exact and serde
+/// emits the minimal fraction digits; readers accept any RFC 3339 form.
+pub fn timestamp_now() -> jiff::Timestamp {
+    jiff::Timestamp::now()
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -72,7 +79,7 @@ impl Store {
             meta: crate::atif::DocumentMeta {
                 schema_version: "ATIF-v2.0".into(),
                 document_type: crate::atif::DocumentType::Events,
-                create_time: Some(head.started_at.clone()),
+                create_time: Some(head.started_at),
             },
         };
         let patch = AtifRecord::Event {
@@ -80,7 +87,7 @@ impl Store {
             trajectory_id: Some(id.clone()),
             event: Box::new(crate::atif::TrajectoryEvent {
                 event_id: "head".into(),
-                timestamp: head.started_at.clone(),
+                timestamp: head.started_at,
                 response_id: None,
                 branch: None,
                 trajectory: Some(crate::atif::TrajectoryPatch {

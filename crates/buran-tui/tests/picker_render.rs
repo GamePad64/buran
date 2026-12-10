@@ -11,7 +11,7 @@ fn row(id: &str, title: Option<&str>, cwd: &str) -> SessionRow {
     SessionRow {
         id: id.into(),
         title: title.map(str::to_owned),
-        started_at: "not a date".into(), // renders verbatim; age math is sessions.rs's tests
+        started_at: "2026-11-12T00:00:00Z".parse().unwrap(),
         cwd: cwd.into(),
     }
 }

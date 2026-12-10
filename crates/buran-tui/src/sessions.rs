@@ -20,8 +20,9 @@ pub struct SessionRow {
     /// First user message, whitespace-collapsed and ellipsis-capped.
     /// `None` while the session has no user message.
     pub title: Option<String>,
-    /// RFC 3339 from the transcript head.
-    pub started_at: String,
+    /// Session start instant, typed (jiff serde parses any RFC 3339 form
+    /// the store may have written).
+    pub started_at: jiff::Timestamp,
     pub cwd: PathBuf,
 }
 
@@ -37,16 +38,10 @@ pub struct PickerCatalog {
 // `buran-core`, so the picker and the store cannot drift apart.
 
 /// "12m", "3h", "2d", "4w" — coarse on purpose: the picker is for
-/// recognition, not timestamps. Future or unparseable stamps render as
-/// the raw string rather than a wrong age.
-pub fn relative_age(started_at: &str, now_unix: u64) -> String {
-    let Some(then) = parse_rfc3339(started_at) else {
-        return started_at.to_string();
-    };
-    if then > now_unix {
-        return started_at.to_string();
-    }
-    let secs = now_unix - then;
+/// recognition, not timestamps. A future stamp (clock skew) renders as
+/// "0s" rather than a negative age.
+pub fn relative_age(started_at: jiff::Timestamp, now: jiff::Timestamp) -> String {
+    let secs = (now - started_at).as_secs().max(0) as u64;
     let (n, unit) = if secs < 60 {
         (secs, "s")
     } else if secs < 3600 {
@@ -141,7 +136,7 @@ fn read_row(path: &Path, id: String) -> Option<SessionRow> {
                 .get("event")
                 .and_then(|e| e.get("timestamp"))
                 .and_then(|v| v.as_str())
-                .map(str::to_owned);
+                .and_then(|s| s.parse().ok());
             cwd = patch
                 .get("environments")
                 .and_then(|e| e.get(0))
@@ -179,14 +174,6 @@ fn read_row(path: &Path, id: String) -> Option<SessionRow> {
         started_at: started_at?,
         cwd: cwd?,
     })
-}
-
-/// The timestamp shape buran writes (`YYYY-MM-DDTHH:MM:SSZ`), nothing else.
-/// Parsed by jiff; anything it rejects renders as the raw string.
-fn parse_rfc3339(s: &str) -> Option<u64> {
-    s.parse::<jiff::Timestamp>()
-        .ok()
-        .map(|t| t.as_second() as u64)
 }
 
 #[cfg(test)]
@@ -276,10 +263,11 @@ mod tests {
     #[test]
     fn relative_age_buckets() {
         // 2026-11-12T00:00:00Z == a fixed instant; ages measured from it.
-        let t = parse_rfc3339("2026-11-12T00:00:00Z").unwrap();
-        assert_eq!(relative_age("2026-11-12T00:00:00Z", t + 90), "1m");
-        assert_eq!(relative_age("2026-11-12T00:00:00Z", t + 3 * 3600), "3h");
-        assert_eq!(relative_age("2026-11-12T00:00:00Z", t + 2 * 86_400), "2d");
-        assert_eq!(relative_age("not a date", t), "not a date");
+        let t: jiff::Timestamp = "2026-11-12T00:00:00Z".parse().unwrap();
+        let at = |secs: i64| t + jiff::Span::new().seconds(secs);
+        assert_eq!(relative_age(t, at(90)), "1m");
+        assert_eq!(relative_age(t, at(3 * 3600)), "3h");
+        assert_eq!(relative_age(t, at(2 * 86_400)), "2d");
+        assert_eq!(relative_age(t, at(-5)), "0s", "future stamp, not negative");
     }
 }

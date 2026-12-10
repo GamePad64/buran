@@ -35,7 +35,7 @@ pub struct DocumentMeta {
     pub schema_version: String, // "ATIF-v2.0"
     pub document_type: DocumentType,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub create_time: Option<String>,
+    pub create_time: Option<jiff::Timestamp>,
     // Unknown meta fields MUST be ignored (RFC reader rules); serde's
     // default tolerance covers this — add a catch-all only when needed.
 }
@@ -106,7 +106,7 @@ pub struct ExtensionPayload {
 #[serde(rename_all = "snake_case")]
 pub struct TrajectoryEvent {
     pub event_id: String,
-    pub timestamp: String, // RFC 3339 UTC
+    pub timestamp: jiff::Timestamp,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -205,9 +205,9 @@ pub struct Step {
     pub step_id: Option<u64>, // derived; omitted in events
     pub source: Source,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_time: Option<String>,
+    pub start_time: Option<jiff::Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_time: Option<String>,
+    pub end_time: Option<jiff::Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub content: Option<Vec<ContentPart>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,9 +269,9 @@ pub struct Action {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub approval: Option<ApprovalInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start_time: Option<String>,
+    pub start_time: Option<jiff::Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub end_time: Option<String>,
+    pub end_time: Option<jiff::Timestamp>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub canonical: Option<Value>, // canonical.mcp first (ADR 0014); typed variants later
 }
@@ -284,7 +284,7 @@ pub struct ApprovalInfo {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub decision_time: Option<String>,
+    pub decision_time: Option<jiff::Timestamp>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
