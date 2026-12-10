@@ -14,7 +14,7 @@ fn meta(cwd: &str) -> SessionHead {
     SessionHead {
         model: "m".into(),
         provider: "p".into(),
-        started_at: "2026-11-12T00:00:00Z".into(),
+        started_at: "2026-11-12T00:00:00Z".parse().unwrap(),
         cwd: cwd.into(),
         forked_from: None,
         subagent_of: None,

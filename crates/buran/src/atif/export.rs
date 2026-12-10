@@ -22,7 +22,7 @@ pub fn export(store: &Store, id: &str, out: &Path) -> Result<(), crate::store::S
         "meta": {
             "schema_version": "ATIF-v2.0",
             "document_type": "trajectories",
-            "create_time": crate::store::rfc3339_now(),
+            "create_time": crate::store::timestamp_now(),
         }
     });
     line.push_str(&meta.to_string());
@@ -181,8 +181,8 @@ fn clone_step(step: &Step) -> Step {
     Step {
         step_id: None, // derived at emission
         source: step.source,
-        start_time: step.start_time.clone(),
-        end_time: step.end_time.clone(),
+        start_time: step.start_time,
+        end_time: step.end_time,
         content: step.content.clone(),
         actions: step.actions.clone(),
         compaction: step.compaction.clone(),
@@ -232,6 +232,6 @@ fn merge_action(declared: &mut Action, update: &Action) {
         declared.errored = update.errored;
     }
     if update.end_time.is_some() {
-        declared.end_time = update.end_time.clone();
+        declared.end_time = update.end_time;
     }
 }

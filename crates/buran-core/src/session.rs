@@ -10,7 +10,7 @@ pub struct SessionHead {
     pub model: String,
     pub provider: String,
     /// RFC 3339 timestamp of session start.
-    pub started_at: String,
+    pub started_at: jiff::Timestamp,
     /// Working directory the session was created in.
     pub cwd: std::path::PathBuf,
     /// Session this one forked from (`parent_reason: "fork"`).
@@ -48,14 +48,6 @@ pub fn session_title(raw: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
-/// Current UTC time as an RFC 3339 string, second precision
-/// (`YYYY-MM-DDTHH:MM:SSZ` — the shape every buran timestamp field uses;
-/// subsecond digits would be valid RFC 3339 but would change every
-/// fixture and the TUI's strict parse).
-pub fn rfc3339_now() -> String {
-    format!("{:.0}", jiff::Timestamp::now())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,9 +79,13 @@ mod tests {
         assert_eq!(titled.chars().count(), 5);
     }
 
+    /// The timestamp shape every buran timestamp field uses (second
+    /// precision; subsecond digits would change every fixture and the
+    /// TUI's strict parse) — pinned here because call sites format jiff
+    /// directly.
     #[test]
-    fn rfc3339_now_has_the_pinned_shape() {
-        let t = rfc3339_now();
+    fn rfc3339_now_shape_via_jiff() {
+        let t = format!("{:.0}", jiff::Timestamp::now());
         assert_eq!(t.len(), 20);
         assert!(t.ends_with('Z'));
         assert_eq!(&t[4..5], "-");
@@ -104,7 +100,7 @@ mod tests {
         let head = SessionHead {
             model: "m".into(),
             provider: "p".into(),
-            started_at: "t".into(),
+            started_at: "2026-01-01T00:00:00Z".parse().unwrap(),
             cwd: "/w".into(),
             forked_from: Some("a".into()),
             subagent_of: Some("b".into()),

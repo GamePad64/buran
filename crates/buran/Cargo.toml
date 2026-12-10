@@ -8,6 +8,7 @@ description = "Lightweight ACP agent harness: one binary, zero built-in tools, e
 
 [dependencies]
 buran-core = { path = "../buran-core" }
+jiff.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

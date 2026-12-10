@@ -72,7 +72,7 @@ fn action_output(call_id: &str, text: &str) -> AtifRecord {
         trajectory_id: None,
         event: Box::new(TrajectoryEvent {
             event_id: format!("out-{call_id}"),
-            timestamp: "2026-11-29T00:00:00Z".into(),
+            timestamp: "2026-11-29T00:00:00Z".parse().unwrap(),
             response_id: None,
             branch: None,
             trajectory: None,
@@ -123,7 +123,7 @@ fn event(step: Step) -> AtifRecord {
         trajectory_id: Some("s".into()),
         event: Box::new(TrajectoryEvent {
             event_id: "e".into(),
-            timestamp: "2026-11-29T00:00:00Z".into(),
+            timestamp: "2026-11-29T00:00:00Z".parse().unwrap(),
             response_id: None,
             branch: None,
             trajectory: None,

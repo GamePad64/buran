@@ -79,7 +79,7 @@ pub(super) fn head_meta(path: &Path) -> Result<SessionHead, StoreError> {
             .as_ref()
             .and_then(|m| m.provider.clone())
             .unwrap_or_default(),
-        started_at: event.timestamp.clone(),
+        started_at: event.timestamp,
         cwd: patch
             .environments
             .as_ref()
