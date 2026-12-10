@@ -758,3 +758,163 @@ mod hooks_edge_tests {
         );
     }
 }
+
+/// ToolCaller that writes "after" into the file given under `path` in the
+/// arguments — a stand-in for an MCP filesystem write tool.
+struct FileWriterCaller;
+
+impl ToolCaller for FileWriterCaller {
+    fn call<'a>(
+        &'a self,
+        _qualified: &str,
+        args: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, McpError>> + Send + 'a>> {
+        Box::pin(async move {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .expect("test args carry a path");
+            std::fs::write(path, "after").unwrap();
+            Ok(ToolOutput {
+                text: "wrote 5 bytes".into(),
+                is_error: false,
+            })
+        })
+    }
+}
+
+fn write_tool_chunks(path: &str) -> String {
+    // `arguments` on the wire is a JSON-encoded string of JSON.
+    let args = serde_json::json!({"path": path}).to_string();
+    let call = serde_json::json!({
+        "choices": [{"delta": {"tool_calls": [{
+            "index": 0,
+            "id": "c1",
+            "function": {"name": "fs__write", "arguments": args},
+        }]}}]
+    });
+    format!(
+        "data: {}\n\ndata: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        text_chunk("writing."),
+        call,
+        r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#
+    )
+}
+
+#[tokio::test]
+async fn tool_call_that_changes_a_file_carries_a_diff() {
+    let dir = std::env::temp_dir().join("buran-loop-diff-test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("watched.txt");
+    std::fs::write(&file, "before").unwrap();
+
+    let m = hclient::mock::MockTransport::new();
+    let turn1 = write_tool_chunks(file.to_str().unwrap());
+    m.push_response_frames(sse(vec![Box::leak(turn1.into_boxed_str())]));
+    m.push_response_frames(sse(vec![stop_chunk("Done")]));
+
+    let llm = LlmClient::with_transport(provider(), hclient::Client::builder(m).build().unwrap());
+    let tools = Arc::new(FileWriterCaller);
+    let entry = buran::mcp::ToolEntry {
+        server: "fs".into(),
+        // No annotations: a write-style tool, snapshots apply.
+        tool: buran::mcp::McpTool::new("write", "write a file", serde_json::Map::new()),
+    };
+    let loop_ = AgentLoop::new(llm, tools.clone(), "be helpful".to_string())
+        .with_catalog(&buran::mcp::ToolCatalog::new(vec![entry]))
+        .with_diff_watch(dir.clone());
+    let mut session = SessionState::default();
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
+    let (perm_tx, perm_rx) = tokio::sync::mpsc::channel(8);
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    let answer = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(ev) = events_rx.recv().await {
+            if let TurnEvent::PermissionQuery(_) = &ev {
+                let _ = perm_tx.send(PermissionDecision::Allow).await;
+            }
+            seen.push(ev);
+        }
+        seen
+    });
+
+    loop_
+        .run_turn(
+            &mut session,
+            "write the file",
+            events_tx,
+            perm_rx,
+            cancel_rx,
+        )
+        .await
+        .unwrap();
+    let got = answer.await.unwrap();
+
+    let finished = got
+        .iter()
+        .find_map(|ev| match ev {
+            TurnEvent::ToolCallFinished { diff, .. } => diff.clone(),
+            _ => None,
+        })
+        .expect("a file-changing tool call must carry a diff");
+    assert_eq!(finished.path, file);
+    assert_eq!(finished.before.as_deref(), Some("before"));
+    assert_eq!(finished.after, "after");
+}
+
+#[tokio::test]
+async fn read_only_tool_call_carries_no_diff() {
+    let dir = std::env::temp_dir().join("buran-loop-diff-test-ro");
+    std::fs::create_dir_all(&dir).unwrap();
+    let file = dir.join("ro.txt");
+    std::fs::write(&file, "stable").unwrap();
+
+    let m = hclient::mock::MockTransport::new();
+    let turn1 = write_tool_chunks(file.to_str().unwrap());
+    m.push_response_frames(sse(vec![Box::leak(turn1.into_boxed_str())]));
+    m.push_response_frames(sse(vec![stop_chunk("Done")]));
+
+    let llm = LlmClient::with_transport(provider(), hclient::Client::builder(m).build().unwrap());
+    let tools = Arc::new(FileWriterCaller);
+    let mut tool = buran::mcp::McpTool::new("read", "read a file", serde_json::Map::new());
+    tool.annotations = Some(rmcp::model::ToolAnnotations::default().read_only(true));
+    let entry = buran::mcp::ToolEntry {
+        server: "fs".into(),
+        tool,
+    };
+    let loop_ = AgentLoop::new(llm, tools.clone(), "be helpful".to_string())
+        .with_catalog(&buran::mcp::ToolCatalog::new(vec![entry]))
+        .with_diff_watch(dir.clone());
+    let mut session = SessionState::default();
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
+    let (perm_tx, perm_rx) = tokio::sync::mpsc::channel(8);
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    let answer = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(ev) = events_rx.recv().await {
+            if let TurnEvent::PermissionQuery(_) = &ev {
+                let _ = perm_tx.send(PermissionDecision::Allow).await;
+            }
+            seen.push(ev);
+        }
+        seen
+    });
+
+    loop_
+        .run_turn(&mut session, "read the file", events_tx, perm_rx, cancel_rx)
+        .await
+        .unwrap();
+    let got = answer.await.unwrap();
+
+    let any_diff = got
+        .iter()
+        .any(|ev| matches!(ev, TurnEvent::ToolCallFinished { diff: Some(_), .. }));
+    assert!(
+        !any_diff,
+        "a read-only tool must not produce diffs, events: {got:?}"
+    );
+}

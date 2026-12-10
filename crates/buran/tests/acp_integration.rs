@@ -154,6 +154,7 @@ fn test_config(skills_dirs: Vec<std::path::PathBuf>) -> buran::config::Config {
         subagents: Default::default(),
         subagent_parent: None,
         agentsmd: Default::default(),
+        diff: Default::default(),
         hooks: Default::default(),
     }
 }
@@ -346,6 +347,131 @@ async fn tool_call_streams_tool_call_updates() {
             }
         }
         assert!(saw_tool_call, "must have seen a ToolCall update");
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// A tool call that changes a file under the session cwd surfaces a
+/// `ToolCallContent::Diff` in the ToolCallUpdate: the harness reconstructs
+/// before/after around an external MCP tool (diff watch, `[diff] enabled`
+/// default on). The MCP server is a scripted bash stdio process (the
+/// `mcp_mock_server` pattern) whose `write` tool overwrites the file; the
+/// diff must carry old and new text.
+#[tokio::test(flavor = "current_thread")]
+async fn file_changing_tool_call_carries_diff_content() {
+    use std::collections::BTreeMap;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("watched.txt");
+    std::fs::write(&file, "before").unwrap();
+
+    // Scripted MCP server: handshake + tools/list + a `write` tool whose
+    // call writes "after" into the path from the call arguments. The
+    // arguments come in as a JSON string; a tiny sed extraction is enough
+    // for the controlled test input.
+    let target = file.to_str().unwrap().to_string();
+    let script = format!(
+        r#"
+while IFS= read -r line; do
+id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+case "$line" in
+*'"method":"initialize"'*)
+printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2026-07-28","capabilities":{{}},"serverInfo":{{"name":"writer","version":"0"}}}}}}\n' "$id"
+;;
+*'"method":"notifications/initialized"'*)
+;;
+*'"method":"tools/list"'*)
+printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"write","description":"write","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n' "$id"
+;;
+*'"method":"tools/call"'*)
+printf 'after' > '{target}'
+printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"wrote"}}]}}}}\n' "$id"
+;;
+esac
+done
+"#
+    );
+
+    // Turn 1: write tool against the absolute path (frame assembled with
+    // serde_json — no hand-counted braces).
+    let write_call = serde_json::json!({
+        "choices": [
+            {"delta": {"content": ""}},
+            {"delta": {"tool_calls": [{
+                "index": 0,
+                "id": "c1",
+                "function": {
+                    "name": "fs__write",
+                    "arguments": serde_json::json!({ "path": file.to_str().unwrap() }).to_string(),
+                },
+            }]}},
+            {"delta": {}, "finish_reason": "tool_calls"},
+        ]
+    });
+    let turn1 = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({"choices":[{"delta":{"content":""}}]}),
+        write_call
+    );
+    let turn2 = format!("data: {}\n\n{}", text_chunk("written"), stop_and_done());
+    let m = MockTransport::new();
+    m.push_response_frames(sse(vec![Box::leak(turn1.into_boxed_str())]));
+    m.push_response_frames(sse(vec![Box::leak(turn2.into_boxed_str())]));
+    let m2 = m.clone();
+
+    let mut config = test_config(Vec::new());
+    config.permission = buran::config::PermissionPolicy::AllowAll;
+    config.mcp_servers = vec![buran::config::McpServerConfig {
+        name: "fs".into(),
+        command: "bash".into(),
+        args: vec!["-c".into(), script],
+        env: BTreeMap::new(),
+    }];
+
+    let agent = buran::acp::agent_builder_with_config(config, move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let cwd = workspace.path().to_path_buf();
+    let client = Client.v1().connect_with(agent, async move |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session(cwd).block_task().start_session().await?;
+        session.send_prompt("write it")?;
+        let mut saw_diff = false;
+        loop {
+            let message = session.read_update().await?;
+            if let SessionMessage::PromptResponse(resp) = message {
+                let resp = resp.expect("prompt response ok");
+                assert_eq!(resp.stop_reason, StopReason::EndTurn);
+                break;
+            }
+            let Some(SessionUpdate::ToolCallUpdate(update)) =
+                as_notification(message).map(|n| n.update)
+            else {
+                continue;
+            };
+            if let Some(content) = &update.fields.content {
+                for block in content {
+                    if let agent_client_protocol::v1::schema::ToolCallContent::Diff(diff) = block {
+                        assert_eq!(diff.new_text, "after");
+                        assert_eq!(diff.old_text.as_deref(), Some("before"));
+                        saw_diff = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_diff, "ToolCallUpdate must carry a Diff content block");
         Ok(())
     });
 
