@@ -162,22 +162,17 @@ impl From<McpServerToml> for McpServerConfig {
     }
 }
 
-/// `.mcp.json` entry: `command` is required, `args`/`env` optional
+/// `.mcp.json` entry: `command` optional at parse (entries without one are
+/// skipped with a report, not a fatal error), `args`/`env` optional
 /// (Claude-Code-style de-facto standard format).
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct McpJsonServer {
-    command: String,
+    command: Option<String>,
     #[serde(default)]
     args: Vec<String>,
     #[serde(default)]
     env: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Deserialize)]
-struct McpJsonFile {
-    #[serde(rename = "mcpServers", default)]
-    mcp_servers: BTreeMap<String, McpJsonServer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -515,20 +510,26 @@ impl Config {
 
             let mcp_json = project_dir.join(".mcp.json");
             if mcp_json.is_file() {
-                let file = read_mcp_json(&mcp_json)?;
-                for (name, server) in file.mcp_servers {
+                let (servers, skipped) = read_mcp_json_with_report(&mcp_json)?;
+                for SkippedMcpServer { name, reason } in skipped {
+                    tracing::warn!("skipped .mcp.json server `{name}`: {reason}");
+                }
+                for (name, server) in servers {
+                    let command = server
+                        .command
+                        .expect("report-filtered entries have a command");
                     // Project wins name collisions: replace, keeping first-seen order.
                     if let Some(existing) = mcp_servers.iter_mut().find(|s| s.name == name) {
                         *existing = McpServerConfig {
                             name,
-                            command: server.command,
+                            command,
                             args: server.args,
                             env: server.env,
                         };
                     } else {
                         mcp_servers.push(McpServerConfig {
                             name,
-                            command: server.command,
+                            command,
                             args: server.args,
                             env: server.env,
                         });
@@ -616,13 +617,153 @@ fn read_config_file(path: &Path) -> Result<ConfigFile, ConfigError> {
     })
 }
 
-fn read_mcp_json(path: &Path) -> Result<McpJsonFile, ConfigError> {
+// ---------------------------------------------------------------------------
+// `.mcp.json` tolerant parsing (fix: mixed-transport files failed wholesale)
+// ---------------------------------------------------------------------------
+// Real-world `.mcp.json` files (Claude Code, Gemini CLI, VS Code) routinely
+// mix transport types: `"type": "http"|"sse"` entries carry `url` and no
+// `command`. Deserializing `command` as required made ONE remote entry
+// poison the whole file — every healthy stdio server in it was lost
+// (dogfood finding: /mnt/devenv/workspace/.mcp.json with 6 http entries
+// failed to load its 3 stdio servers). v1 buran speaks stdio only, so the
+// fix is: `command` optional at parse, non-stdio entries skipped with a
+// warning, not an error.
+
+/// A parsed-but-unusable `.mcp.json` entry: reported to the user, never
+/// silently dropped.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SkippedMcpServer {
+    pub name: String,
+    pub reason: String,
+}
+
+/// Which `.mcp.json` entries buran can actually use (v1: stdio only).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum McpJsonTransport {
+    Stdio,
+    Remote,
+}
+
+fn classify_mcp_json_entry(value: &serde_json::Value) -> (McpJsonTransport, String) {
+    let command_present = value.get("command").is_some();
+    let url_present = value.get("url").is_some();
+    match value.get("type").and_then(|t| t.as_str()) {
+        // Explicit types are trusted, but a stdio entry without a command
+        // is still unusable.
+        Some("http" | "sse" | "streamable-http") => (
+            McpJsonTransport::Remote,
+            "remote transport (http/sse) — not supported in v1 (stdio only)".into(),
+        ),
+        Some("stdio") | None if command_present => (McpJsonTransport::Stdio, String::new()),
+        _ if url_present => (
+            McpJsonTransport::Remote,
+            "remote transport (url, no command) — not supported in v1 (stdio only)".into(),
+        ),
+        _ => (
+            McpJsonTransport::Remote,
+            "no `command` field — cannot spawn".into(),
+        ),
+    }
+}
+
+/// Loads a `.mcp.json`, keeping only usable stdio entries. Remote entries
+/// are reported via the returned skip list so callers (doctor, mcp list)
+/// can surface them; the merge into `mcp_servers` stays name-collision
+/// aware exactly as before.
+fn read_mcp_json_with_report(
+    path: &Path,
+) -> Result<(BTreeMap<String, McpJsonServer>, Vec<SkippedMcpServer>), ConfigError> {
     let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    serde_json::from_str(&text).map_err(|source| ConfigError::Parse {
-        path: path.to_path_buf(),
-        source: Box::new(source),
-    })
+    let doc: serde_json::Value =
+        serde_json::from_str(&text).map_err(|source| ConfigError::Parse {
+            path: path.to_path_buf(),
+            source: Box::new(source),
+        })?;
+    let raw: BTreeMap<String, serde_json::Value> = match doc.get("mcpServers") {
+        None | Some(serde_json::Value::Null) => BTreeMap::new(),
+        Some(serde_json::Value::Object(map)) => {
+            map.iter().map(|(k, v)| (k.clone(), v.clone())).collect()
+        }
+        Some(_) => {
+            return Err(ConfigError::Parse {
+                path: path.to_path_buf(),
+                source: "`mcpServers` must be an object".into(),
+            });
+        }
+    };
+
+    let mut servers = BTreeMap::new();
+    let mut skipped = Vec::new();
+    for (name, value) in raw {
+        // A usable v1 entry must name a command to spawn; anything else is
+        // reported via the skip list (classified by the same rules as remote
+        // entries) instead of failing the whole file.
+        if value.get("command").and_then(|c| c.as_str()).is_none() {
+            let (_, reason) = classify_mcp_json_entry(&value);
+            skipped.push(SkippedMcpServer {
+                name: name.clone(),
+                reason,
+            });
+            continue;
+        }
+        let server: McpJsonServer =
+            serde_json::from_value(value).map_err(|source| ConfigError::Parse {
+                path: path.to_path_buf(),
+                source: format!("server `{name}`: {source}").into(),
+            })?;
+        servers.insert(name, server);
+    }
+    Ok((servers, skipped))
+}
+
+#[cfg(test)]
+mod mcp_json_tests {
+    use super::*;
+
+    #[test]
+    fn http_entries_are_skipped_stdio_entries_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".mcp.json");
+        std::fs::write(
+            &path,
+            r#"{
+  "mcpServers": {
+    "gitlab.com": { "type": "http", "url": "https://gitlab.com/api/v4/mcp" },
+    "gitlab_glab": { "type": "stdio", "command": "glab", "args": ["mcp", "serve"] },
+    "context7": { "type": "http", "url": "https://mcp.context7.com/mcp", "headers": {"X": "y"} },
+    "playwright": { "command": "npx", "args": ["@playwright/mcp@latest"], "env": {} }
+  }
+}"#,
+        )
+        .unwrap();
+        let (servers, skipped) = read_mcp_json_with_report(&path).unwrap();
+        let names: Vec<&str> = servers.keys().map(String::as_str).collect();
+        assert_eq!(names, ["gitlab_glab", "playwright"]);
+        assert_eq!(
+            {
+                let mut names = skipped.iter().map(|s| s.name.as_str()).collect::<Vec<_>>();
+                names.sort_unstable();
+                names
+            },
+            ["context7", "gitlab.com"],
+            "remote entries are skipped, not fatal"
+        );
+    }
+
+    #[test]
+    fn url_without_command_is_skipped_not_fatal() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".mcp.json");
+        std::fs::write(
+            &path,
+            r#"{"mcpServers": {"mdn": {"url": "https://mcp.mdn.mozilla.net/"}, "fs": {"command": "act"}}}"#,
+        )
+        .unwrap();
+        let (servers, skipped) = read_mcp_json_with_report(&path).unwrap();
+        assert_eq!(servers.len(), 1);
+        assert_eq!(skipped[0].name, "mdn");
+    }
 }
