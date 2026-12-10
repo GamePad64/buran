@@ -119,3 +119,66 @@ fn follow_mode_reaches_the_bottom_of_wrapped_content() {
         "follow mode must show the turn-end marker on a wrapped transcript; got:\n{screen}"
     );
 }
+
+/// A tool call with an attached diff renders the diff lines under the
+/// call line: `-` removals, `+` additions, and the hidden-lines footer
+/// when over budget (Claude-Code-style transcript transparency).
+#[test]
+fn tool_call_diff_renders_minus_plus_and_footer() {
+    use buran_tui::diff::diff_lines;
+
+    let old = (0..40).map(|i| format!("line {i}\n")).collect::<String>();
+    // Remove 5 lines at the head, append 30 additions: the removals plus
+    // header fit the budget, and at least one `+new` line renders before
+    // the hidden-count footer.
+    let new: String = (5..40).map(|i| format!("line {i}\n")).collect::<String>()
+        + &(0..30).map(|i| format!("new{i}\n")).collect::<String>();
+    let view = diff_lines("src/app.rs", Some(&old), &new);
+    assert!(view.hidden > 0, "test data must overflow the budget");
+
+    let screen = screen_with(
+        vec![Entry::ToolCall {
+            title: "fs__write".into(),
+            status: Some("completed".into()),
+            diff: Some(view),
+        }],
+        80,
+        40,
+    );
+
+    assert!(
+        screen.contains("-line 0"),
+        "removed lines visible: {screen}"
+    );
+    assert!(screen.contains("+new0"), "added lines visible: {screen}");
+    assert!(
+        screen.contains("more changed lines"),
+        "hidden footer visible: {screen}"
+    );
+    assert!(
+        screen.contains("src/app.rs"),
+        "path header visible: {screen}"
+    );
+}
+
+/// A new-file diff (no old_text) renders every line as an addition.
+#[test]
+fn tool_call_new_file_diff_all_plus() {
+    use buran_tui::diff::diff_lines;
+
+    let view = diff_lines("new.rs", None, "fn main() {}\n");
+    let screen = screen_with(
+        vec![Entry::ToolCall {
+            title: "fs__write".into(),
+            status: Some("completed".into()),
+            diff: Some(view),
+        }],
+        80,
+        20,
+    );
+    assert!(screen.contains("+fn main()"), "addition visible: {screen}");
+    assert!(
+        !screen.lines().any(|l| l.contains("-fn")),
+        "no removals in a new-file diff: {screen}"
+    );
+}

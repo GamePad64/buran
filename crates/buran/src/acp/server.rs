@@ -13,12 +13,13 @@ use agent_client_protocol::{
     Agent, Client as AcpClient, Stdio, on_receive_notification, on_receive_request,
     v1::ConnectionTo,
     v1::schema::{
-        AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification,
-        ContentBlock, ContentChunk, InitializeRequest, InitializeResponse, LoadSessionRequest,
-        LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-        SessionId, SessionMode, SessionModeId, SessionModeState, SessionNotification,
-        SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent,
-        ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+        AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification, Content,
+        ContentBlock, ContentChunk, Diff, InitializeRequest, InitializeResponse,
+        LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
+        PromptRequest, PromptResponse, SessionId, SessionMode, SessionModeId, SessionModeState,
+        SessionNotification, SessionUpdate, SetSessionModeRequest, SetSessionModeResponse,
+        StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus,
+        ToolCallUpdate, ToolCallUpdateFields, ToolKind,
     },
 };
 use tokio::sync::{mpsc, watch};
@@ -37,6 +38,9 @@ pub type LlmFactory = Arc<dyn Fn(&ProviderConfig) -> Result<LlmClient, LlmError>
 struct SessionHandle {
     system_prompt: String,
     skills: Vec<crate::skills::SkillDescription>,
+    /// Client-declared session directory: relative paths in tool-call
+    /// arguments resolve against it (diff watch, system prompt line 1).
+    cwd: std::path::PathBuf,
     session: SessionState,
     cancel_tx: watch::Sender<bool>,
     /// Handle to this session's store-writer task (owns the transcript
@@ -282,6 +286,7 @@ fn build_agent(
                         SessionHandle {
                             system_prompt,
                             skills,
+                            cwd: req.cwd.clone(),
                             session: SessionState::default(),
                             cancel_tx,
                             store_file,
@@ -338,6 +343,7 @@ fn build_agent(
                             &state_load.config.agentsmd.files,
                         ),
                         skills: crate::skills::scan(&state_load.config.skills_dirs),
+                        cwd: req.cwd.clone(),
                         session: SessionState {
                             history,
                             compaction_points,
@@ -691,7 +697,7 @@ async fn run_prompt_turn(
     // History length BEFORE `mem::take`, under the same lock: everything
     // the turn appends past this mark belongs to this turn's transcript
     // slice (persisted in the guard block below).
-    let (starting_history_len, session, system_prompt, skills, cancel_rx) = {
+    let (starting_history_len, session, system_prompt, skills, cwd, cancel_rx) = {
         let mut sessions = state.sessions.lock().expect("sessions lock");
         let handle = sessions.get_mut(&req.session_id).ok_or_else(|| {
             PromptError::Rejected(anyhow::anyhow!(
@@ -713,6 +719,7 @@ async fn run_prompt_turn(
             std::mem::take(&mut handle.session),
             handle.system_prompt.clone(),
             handle.skills.clone(),
+            handle.cwd.clone(),
             cancel_rx,
         )
     };
@@ -723,6 +730,7 @@ async fn run_prompt_turn(
         session,
         system_prompt,
         skills,
+        cwd,
         cancel_rx,
     };
     let result = run_prompt_turn_inner(state, provider, req, conn, turn).await;
@@ -946,6 +954,8 @@ struct TurnContext {
     session: SessionState,
     system_prompt: String,
     skills: Vec<crate::skills::SkillDescription>,
+    /// Session cwd (diff watch roots candidate paths here).
+    cwd: std::path::PathBuf,
     cancel_rx: tokio::sync::watch::Receiver<bool>,
 }
 
@@ -966,6 +976,7 @@ fn build_turn_context(
         session: std::mem::take(&mut handle.session),
         system_prompt: handle.system_prompt.clone(),
         skills: handle.skills.clone(),
+        cwd: handle.cwd.clone(),
         cancel_rx: handle.cancel_tx.subscribe(),
     })
 }
@@ -984,6 +995,7 @@ async fn run_prompt_turn_inner(
         mut session,
         system_prompt,
         skills,
+        cwd,
         mut cancel_rx,
     } = turn;
     let llm = (state.llm_factory)(provider)?;
@@ -992,6 +1004,10 @@ async fn run_prompt_turn_inner(
     let loop_ = AgentLoop::new(llm, tools, system_prompt)
         .with_catalog(&catalog)
         .with_skills(skills)
+        // Diff watch (config `[diff] enabled`, default on): reconstruct
+        // before/after for file-changing tool calls so the client renders
+        // a diff. Fail-open per snapshot; the model never sees the diff.
+        .with_diff_watch_if(state.config.diff.enabled, cwd)
         // Spec (hardening v1.5.1, Section 2): the streak threshold
         // *defaults* to 4 — production turns always carry the guard;
         // tests opt into other thresholds explicitly via the builder.
@@ -1073,19 +1089,33 @@ async fn run_prompt_turn_inner(
                         break;
                     }
                 }
-                TurnEvent::ToolCallFinished { call_id, output } => {
+                TurnEvent::ToolCallFinished {
+                    call_id,
+                    output,
+                    diff,
+                } => {
                     let status = if output.is_error {
                         ToolCallStatus::Failed
                     } else {
                         ToolCallStatus::Completed
                     };
+                    // Diff first (clients render it as the primary widget),
+                    // the tool's own text output second.
+                    let mut content = Vec::new();
+                    if let Some(diff) = &diff {
+                        content.push(ToolCallContent::Diff(
+                            Diff::new(diff.path.clone(), diff.after.clone())
+                                .old_text(diff.before.clone()),
+                        ));
+                    }
+                    content.push(ToolCallContent::Content(Content::new(ContentBlock::Text(
+                        TextContent::new(output.text.clone()),
+                    ))));
                     let notification = SessionNotification::new(
                         session_id.clone(),
                         SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                             ToolCallId::new(call_id),
-                            ToolCallUpdateFields::new()
-                                .status(status)
-                                .content(Vec::from([output.text.into()])),
+                            ToolCallUpdateFields::new().status(status).content(content),
                         )),
                     );
                     if conn2.send_notification(notification).is_err() {

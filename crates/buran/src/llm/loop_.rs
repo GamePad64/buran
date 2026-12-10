@@ -65,6 +65,10 @@ pub enum TurnEvent {
     ToolCallFinished {
         call_id: String,
         output: ToolOutput,
+        /// Reconstructed file change, when the call modified a snapshotted
+        /// file (diff-watch, see [`AgentLoop::with_diff_watch`]). `None`
+        /// for read-only tools and when nothing changed.
+        diff: Option<super::diff_watch::FileDiff>,
     },
     TurnDone(FinishReason),
 }
@@ -197,7 +201,18 @@ pub struct AgentLoop {
     /// Per-hook wall-clock cap, seconds (from `[hooks] timeout_secs`).
     hook_timeout_secs: u64,
     skills: Vec<crate::skills::SkillDescription>,
+    /// Diff-watch root (the session cwd): when set, file-changing tool
+    /// calls get their target files snapshotted before execution and
+    /// compared after, so the ACP client can render a diff. `None`
+    /// disables the whole mechanism (no reads, no diffs).
+    diff_watch_root: Option<std::path::PathBuf>,
+    /// Wire names (`server__tool`) whose MCP `readOnlyHint` annotation is
+    /// `true` — file snapshots are pointless for them.
+    read_only_tools: std::collections::BTreeSet<String>,
 }
+
+/// Re-exported for consumers of [`TurnEvent::ToolCallFinished`].
+pub use crate::llm::diff_watch::FileDiff;
 
 impl AgentLoop {
     pub fn new(llm: LlmClient, tools: Arc<dyn ToolCaller>, system: String) -> Self {
@@ -213,6 +228,8 @@ impl AgentLoop {
             max_turns: 32,
             same_tool_streak_guard: None,
             skills: Vec::new(),
+            diff_watch_root: None,
+            read_only_tools: std::collections::BTreeSet::new(),
         }
     }
 
@@ -241,7 +258,38 @@ impl AgentLoop {
                     parameters,
                 },
             });
-            self.tool_map.insert(wire_name, qualified);
+            self.tool_map.insert(wire_name.clone(), qualified);
+            if entry
+                .tool
+                .annotations
+                .as_ref()
+                .and_then(|a| a.read_only_hint)
+                .unwrap_or(false)
+            {
+                self.read_only_tools.insert(wire_name);
+            }
+        }
+        self
+    }
+
+    /// Enables diff reconstruction for file-changing tool calls: candidate
+    /// files (from the call arguments, resolved against `root`) are
+    /// snapshotted before execution and compared after; the change travels
+    /// on [`TurnEvent::ToolCallFinished`] as a
+    /// [`FileDiff`](super::diff_watch::FileDiff). Fail-open: any snapshot
+    /// read error simply means no diff, never a turn error.
+    pub fn with_diff_watch(mut self, root: std::path::PathBuf) -> Self {
+        self.diff_watch_root = Some(root);
+        self
+    }
+
+    /// [`Self::with_diff_watch`], gated by the `[diff] enabled` config:
+    /// `false` leaves the whole mechanism off (no reads, no diffs).
+    pub fn with_diff_watch_if(mut self, enabled: bool, root: std::path::PathBuf) -> Self {
+        if enabled {
+            self.diff_watch_root = Some(root);
+        } else {
+            self.diff_watch_root = None;
         }
         self
     }
@@ -483,6 +531,19 @@ impl AgentLoop {
                         let args =
                             serde_json::from_str::<serde_json::Value>(&call.function.arguments)
                                 .unwrap_or(serde_json::Value::Null);
+                        // Diff watch: snapshot candidate files before the
+                        // call touches them. Read-only tools are skipped —
+                        // their calls cannot change files by contract.
+                        let snapshot = match (
+                            &self.diff_watch_root,
+                            self.read_only_tools.contains(&call.function.name),
+                        ) {
+                            (Some(root), false) => {
+                                let candidates = super::diff_watch::candidate_paths(&args, root);
+                                Some(super::diff_watch::snapshot(&candidates).await)
+                            }
+                            _ => None,
+                        };
                         let qualified = self
                             .tool_map
                             .get(call.function.name.as_str())
@@ -501,10 +562,28 @@ impl AgentLoop {
                             is_error: true,
                         });
                         tool_calls_made += 1;
+                        // Diff watch: compare the snapshots against the
+                        // post-call disk state; each real change becomes a
+                        // FileDiff on the finished event. First change wins
+                        // for the event field — multi-file calls are rare,
+                        // and the full per-file detail lives in the tool's
+                        // own output text anyway.
+                        let mut reconstructed = None;
+                        if let Some(snapshot) = &snapshot {
+                            for (path, before) in snapshot {
+                                if let Some(diff) =
+                                    super::diff_watch::diff_for(path, before.as_ref()).await
+                                {
+                                    reconstructed = Some(diff);
+                                    break;
+                                }
+                            }
+                        }
                         let _ = events
                             .send(TurnEvent::ToolCallFinished {
                                 call_id: call.id.clone(),
                                 output: output.clone(),
+                                diff: reconstructed,
                             })
                             .await;
                         // `post_tool_use` hook (ADR 0012): the rewritten

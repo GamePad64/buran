@@ -22,7 +22,7 @@ use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PermissionOption,
     PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
     RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
-    SessionUpdate, StopReason, TextContent,
+    SessionUpdate, StopReason, TextContent, ToolCallContent,
 };
 use agent_client_protocol::{AcpAgent, Agent, Client, on_receive_notification, on_receive_request};
 use tokio::sync::{mpsc, oneshot};
@@ -129,8 +129,14 @@ pub enum ClientEvent {
     /// `allow_all` policies where no permission modal asks (ADR 0012
     /// sibling need — transparency replaces the modal).
     ToolCallStarted { title: String },
-    /// A tool call resolved: status is "completed" or "failed".
-    ToolCallFinished { call_id: String, status: String },
+    /// A tool call resolved: status is "completed" or "failed"; `diff`
+    /// carries a prepared diff view when the call changed a file (the
+    /// agent's `ToolCallContent::Diff`, computed once on arrival).
+    ToolCallFinished {
+        call_id: String,
+        status: String,
+        diff: Option<crate::diff::DiffView>,
+    },
 }
 
 /// How long the permission handler waits for the UI answer before
@@ -339,10 +345,24 @@ impl AcpClient {
                                     .status
                                     .map(|s| format!("{s:?}").to_lowercase())
                                     .unwrap_or_default();
+                                // Diff watch: the agent reconstructed
+                                // before/after for file-changing calls.
+                                // Computed here, not in the render path.
+                                let diff = update.fields.content.as_ref().and_then(|blocks| {
+                                    blocks.iter().find_map(|block| match block {
+                                        ToolCallContent::Diff(d) => Some(crate::diff::diff_lines(
+                                            &d.path.to_string_lossy(),
+                                            d.old_text.as_deref(),
+                                            &d.new_text,
+                                        )),
+                                        _ => None,
+                                    })
+                                });
                                 let _ = event_tx_chunk
                                     .send(ClientEvent::ToolCallFinished {
                                         call_id: update.tool_call_id.0.to_string(),
                                         status,
+                                        diff,
                                     })
                                     .await;
                             }

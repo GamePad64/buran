@@ -217,10 +217,27 @@ pub struct Config {
     /// `[agentsmd]` searched instruction-file names (default
     /// `["AGENTS.md"]`; adding "CLAUDE.md" absorbs Claude Code projects).
     pub agentsmd: AgentsMdConfig,
+    /// `[diff]` file-change diff watch (tool calls that modify files get
+    /// a reconstructed before/after diff, shown to the ACP client).
+    pub diff: DiffConfig,
     /// Parent session id when this server runs AS a subagent
     /// (`--subagent-of`); newSession writes it into the transcript head.
     /// Not a config-file key — a CLI-injected runtime field.
     pub subagent_parent: Option<String>,
+}
+
+/// `[diff]`: the diff-watch knobs. Enabled by default — the diff travels
+/// only to the client UI (never into model history), so the cost is one
+/// file read per candidate path on a changing call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffConfig {
+    pub enabled: bool,
+}
+
+impl Default for DiffConfig {
+    fn default() -> Self {
+        Self { enabled: true }
+    }
 }
 
 /// `[agentsmd]`: which instruction-file names the loader searches
@@ -315,6 +332,13 @@ struct ConfigFile {
     subagents: Option<SubagentsToml>,
     hooks: Option<HooksToml>,
     agentsmd: Option<AgentsMdToml>,
+    diff: Option<DiffToml>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct DiffToml {
+    enabled: Option<bool>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -384,6 +408,7 @@ impl Config {
         let mut subagents = SubagentsConfig::default();
         let mut hooks = HooksConfig::default();
         let mut agentsmd_files: Option<Vec<String>> = None;
+        let mut diff_enabled = DiffConfig::default().enabled;
         let mut seen_provider = false;
 
         if let Some(home) = home.as_deref() {
@@ -419,6 +444,11 @@ impl Config {
                     if let Some(secs) = h.timeout_secs {
                         hooks.timeout_secs = secs;
                     }
+                }
+                if let Some(d) = &file.diff
+                    && let Some(enabled) = d.enabled
+                {
+                    diff_enabled = enabled;
                 }
                 if let Some(a) = &file.agentsmd
                     && a.files.is_some()
@@ -482,6 +512,11 @@ impl Config {
                     if let Some(secs) = h.timeout_secs {
                         hooks.timeout_secs = secs;
                     }
+                }
+                if let Some(d) = &file.diff
+                    && let Some(enabled) = d.enabled
+                {
+                    diff_enabled = enabled;
                 }
                 if let Some(a) = &file.agentsmd
                     && a.files.is_some()
@@ -573,6 +608,9 @@ impl Config {
             subagents,
             subagent_parent: None,
             hooks,
+            diff: DiffConfig {
+                enabled: diff_enabled,
+            },
             agentsmd: AgentsMdConfig {
                 files: agentsmd_files.unwrap_or_else(|| {
                     buran_default_names()
