@@ -435,6 +435,7 @@ dependencies = [
  "agent-client-protocol-http",
  "anyhow",
  "axum",
+ "buran-core",
  "clap",
  "futures",
  "hclient",
@@ -452,11 +453,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "buran-core"
+version = "1.11.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "buran-tui"
 version = "1.11.0"
 dependencies = [
  "agent-client-protocol",
  "anyhow",
+ "buran-core",
  "clap",
  "crossterm",
  "ratatui",

@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Lightweight ACP agent harness: one binary, zero built-in tools, everything via MCP"
 
 [dependencies]
+buran-core = { path = "../buran-core" }
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

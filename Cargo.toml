@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/buran", "crates/buran-tui", "crates/shell-mcp"]
+members = ["crates/buran-core", "crates/buran", "crates/buran-tui", "crates/shell-mcp"]
 
 [workspace.package]
 edition = "2024"
