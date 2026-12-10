@@ -16,6 +16,7 @@ fn server(name: &str, command: &str, args: &[&str]) -> McpServerConfig {
         command: command.to_string(),
         args: args.iter().map(|s| s.to_string()).collect(),
         env: BTreeMap::new(),
+        source: std::path::PathBuf::from("test"),
     }
 }
 

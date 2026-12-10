@@ -190,10 +190,24 @@ pub async fn agent_builder_with_config(
 /// session start so they can render completion menus. Skills join this
 /// same registry when they become commands; one line each here.
 fn command_registry() -> Vec<AvailableCommand> {
-    vec![AvailableCommand::new(
-        "compact",
-        "Compact the conversation into a summary; optional text focuses what the summary keeps",
-    )]
+    vec![
+        AvailableCommand::new(
+            "compact",
+            "Compact the conversation into a summary; optional text focuses what the summary keeps",
+        ),
+        AvailableCommand::new(
+            "tools",
+            "List all tools available to the model (MCP catalog plus built-ins)",
+        ),
+        AvailableCommand::new(
+            "skills",
+            "List all discovered skills with their SKILL.md paths",
+        ),
+        AvailableCommand::new(
+            "mcp",
+            "List connected MCP servers and the config file each one comes from",
+        ),
+    ]
 }
 
 fn build_agent(
@@ -582,6 +596,117 @@ fn window_estimate(session: &SessionState) -> usize {
         .div_ceil(4)
 }
 
+/// Renders the body of one introspection command (`/tools`, `/skills`,
+/// `/mcp`) to plain text. Sync on purpose: everything it needs is either
+/// already in memory or handed in pre-fetched — the async I/O (catalog,
+/// failures) happens once in [`run_introspection_command`].
+type IntrospectionFn = fn(&IntrospectionView) -> String;
+
+/// What the introspection renderers see: the config plus the live MCP
+/// state, pre-fetched so the renderers stay synchronous and testable.
+struct IntrospectionView<'a> {
+    config: &'a crate::config::Config,
+    catalog: crate::mcp::ToolCatalog,
+    /// `(name, reason)` of servers that failed to start (manager-degraded).
+    failures: Vec<(String, String)>,
+}
+
+/// Shared body of the introspection commands: fetch the live MCP state,
+/// render the report, and send it as one agent-message chunk, then
+/// EndTurn. No LLM round, no history mutation, no permission gate — these
+/// commands only read harness state the user is entitled to see.
+async fn run_introspection_command(
+    state: &ServerState,
+    req: &PromptRequest,
+    conn: &ConnectionTo<AcpClient>,
+    render: IntrospectionFn,
+) -> Result<StopReason, PromptError> {
+    let view = IntrospectionView {
+        config: &state.config,
+        catalog: state.mcp.catalog().await,
+        failures: state.mcp.failures().await,
+    };
+    let text = render(&view);
+    let _ = conn.send_notification(SessionNotification::new(
+        req.session_id.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            text,
+        )))),
+    ));
+    Ok(StopReason::EndTurn)
+}
+
+/// `/tools`: every tool the model can currently call — the MCP catalog
+/// (all healthy servers, qualified `server/tool` names, exactly what
+/// `AgentLoop` was handed at turn start) plus the harness's built-in
+/// `<skill>` load convention.
+fn run_tools_command(view: &IntrospectionView) -> String {
+    let mut out = String::from("Available tools:\n");
+    if view.catalog.is_empty() {
+        out.push_str("  (no MCP tools: no servers connected)\n");
+    }
+    for entry in view.catalog.entries() {
+        let description = entry
+            .tool
+            .description
+            .as_ref()
+            .map(|d| d.as_ref())
+            .unwrap_or("");
+        out.push_str(&format!(
+            "  {} — {}\n",
+            entry.qualified_name(),
+            description.lines().next().unwrap_or("")
+        ));
+    }
+    out.push_str("\nBuilt-in tools (no MCP server):\n");
+    out.push_str("  <skill>Name</skill> — load a skill body into context (see /skills)\n");
+    out
+}
+
+/// `/skills`: every skill description in the scan, with its SKILL.md path.
+fn run_skills_command(view: &IntrospectionView) -> String {
+    let skills = crate::skills::scan(&view.config.skills_dirs);
+    let mut out = String::from("Available skills:\n");
+    if skills.is_empty() {
+        out.push_str("  (none: no SKILL.md found in the configured skills directories)\n");
+    }
+    for skill in skills {
+        out.push_str(&format!(
+            "  {} — {} (from {})\n",
+            skill.name,
+            skill.description,
+            skill.source_path.display()
+        ));
+    }
+    out
+}
+
+/// `/mcp`: every configured server with the config file responsible for
+/// it, plus servers that failed to start (the manager degrades instead
+/// of aborting — the user must be able to see what degraded).
+fn run_mcp_command(view: &IntrospectionView) -> String {
+    let mut out = String::from("Configured MCP servers:\n");
+    if view.config.mcp_servers.is_empty() {
+        out.push_str("  (none configured)\n");
+    }
+    for server in &view.config.mcp_servers {
+        out.push_str(&format!(
+            "  {} — {} {} (from {})\n",
+            server.name,
+            server.command,
+            server.args.join(" "),
+            server.source.display()
+        ));
+    }
+    if !view.failures.is_empty() {
+        out.push_str("\nFailed to start:\n");
+        for (name, reason) in &view.failures {
+            out.push_str(&format!("  {name}: {reason}\n"));
+        }
+    }
+    out
+}
+
 /// `/compact [instructions]` (ADR 0006): cut the span, summarize it, and
 /// record a CompactionPoint — all-or-nothing. A Summarizer failure sends
 /// a message chunk and leaves the conversation untouched; the turn is a
@@ -691,6 +816,23 @@ async fn run_prompt_turn(
     if let Some(args) = text.strip_prefix("/compact") {
         return run_compact_command(state, provider, &req.session_id, conn, args.trim_start())
             .await;
+    }
+
+    // `/tools`, `/skills`, `/mcp`: introspection commands. They answer
+    // without any LLM round — the harness already holds everything they
+    // print, and an LLM would only be able to paraphrase it unreliably.
+    // Same pattern as /compact: clean EndTurn either way.
+    for (prefix, renderer) in [
+        ("/tools", run_tools_command as IntrospectionFn),
+        ("/skills", run_skills_command),
+        ("/mcp", run_mcp_command),
+    ] {
+        if text
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return run_introspection_command(state, req, conn, renderer).await;
+        }
     }
 
     let retry_text = text.clone();

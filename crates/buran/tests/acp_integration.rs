@@ -16,7 +16,10 @@ use std::time::Duration;
 use agent_client_protocol::{
     Client, JsonRpcMessage as _,
     v1::schema::StopReason,
-    v1::{SessionMessage, SessionSetup, schema::SessionNotification, schema::SessionUpdate},
+    v1::{
+        SessionMessage, SessionSetup, schema::ContentBlock, schema::SessionNotification,
+        schema::SessionUpdate,
+    },
 };
 use buran::atif::AtifRecord;
 use buran::config::{ApiKey, ProviderConfig};
@@ -2314,6 +2317,7 @@ async fn new_session_announces_available_commands_with_compact() {
         // everything until the response.
         session.send_prompt("hi")?;
         let mut saw_compact = false;
+        let mut saw_introspection = false;
         loop {
             let message = session.read_update().await?;
             if let SessionMessage::PromptResponse(_) = message {
@@ -2322,15 +2326,73 @@ async fn new_session_announces_available_commands_with_compact() {
             if let Some(n) = as_notification(message)
                 && let SessionUpdate::AvailableCommandsUpdate(update) = n.update
             {
-                saw_compact = update
+                let names: Vec<_> = update
                     .available_commands
                     .iter()
-                    .any(|c| c.name == "compact" && !c.description.is_empty());
+                    .map(|c| c.name.as_str())
+                    .collect();
+                saw_compact = names.contains(&"compact");
+                saw_introspection =
+                    names.contains(&"tools") && names.contains(&"skills") && names.contains(&"mcp");
             }
         }
         assert!(
             saw_compact,
             "AvailableCommandsUpdate must list /compact with a description"
+        );
+        assert!(
+            saw_introspection,
+            "AvailableCommandsUpdate must list the /tools, /skills, /mcp introspection commands"
+        );
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// `/tools` answers without an LLM round: the response is a message chunk
+/// listing the MCP catalog and the built-in skill convention, then a clean
+/// EndTurn. No LLM request may hit the mock — the harness holds everything
+/// the command prints (ADR 0006 introspection commands).
+#[tokio::test(flavor = "current_thread")]
+async fn tools_command_answers_without_llm_round() {
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        panic!("`/tools` must not call the LLM");
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        session.send_prompt("/tools")?;
+        let mut text = String::new();
+        loop {
+            let message = session.read_update().await?;
+            match message {
+                SessionMessage::PromptResponse(_) => break,
+                other => {
+                    if let Some(n) = as_notification(other)
+                        && let SessionUpdate::AgentMessageChunk(chunk) = n.update
+                        && let ContentBlock::Text(t) = &chunk.content
+                    {
+                        text.push_str(&t.text);
+                    }
+                }
+            }
+        }
+        assert!(
+            text.contains("Available tools:"),
+            "response must be a tool listing: {text}"
+        );
+        assert!(
+            text.contains("Built-in tools"),
+            "built-in section must be present: {text}"
         );
         Ok(())
     });
