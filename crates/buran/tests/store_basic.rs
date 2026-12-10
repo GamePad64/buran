@@ -10,7 +10,7 @@ fn head() -> SessionHead {
     SessionHead {
         model: "test-model".into(),
         provider: "test".into(),
-        started_at: "2026-11-12T00:00:00Z".into(),
+        started_at: "2026-11-12T00:00:00Z".parse().unwrap(),
         cwd: std::path::PathBuf::from("/tmp/proj"),
         forked_from: None,
         subagent_of: None,
@@ -268,7 +268,7 @@ fn head_patch_step_source_round_trip() {
     };
     let _ = TrajectoryEvent {
         event_id: String::new(),
-        timestamp: String::new(),
+        timestamp: jiff::Timestamp::UNIX_EPOCH,
         response_id: None,
         branch: None,
         trajectory: None,

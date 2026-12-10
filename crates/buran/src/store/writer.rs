@@ -124,10 +124,8 @@ mod tests {
         let (tx, rx) = mpsc::channel::<StoreCmd>(4);
         drop(rx);
         let writer = WriterHandle { tx };
-        let record = crate::store::legacy::to_atif(&crate::session::TranscriptRecord::Message(
-            crate::llm::types::ChatMessage::user("x"),
-        ))
-        .unwrap();
+        let record =
+            crate::atif::emit::message_event("s", &crate::llm::types::ChatMessage::user("x"));
         let result = writer.append_acked(&record).await;
         assert!(result.is_err(), "send to dead task must error: {result:?}");
     }

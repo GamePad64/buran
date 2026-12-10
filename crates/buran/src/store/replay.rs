@@ -1,8 +1,6 @@
 //! Reader rules (ADR 0007 + ATIF RFC 0004): unknown record types are
 //! skipped; a torn final line is a warning + stop; a corrupt line
-//! anywhere else is fatal. Legacy (pre-0014) `TranscriptRecord` files
-//! are detected by a non-ATIF line 1 and upgraded in memory (ADR 0014
-//! §8 — the file on disk is never rewritten).
+//! anywhere else is fatal.
 
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -10,7 +8,6 @@ use std::path::Path;
 
 use super::{SessionHead, StoreError};
 use crate::atif::AtifRecord;
-use crate::session::TranscriptRecord;
 
 /// All records from a well-formed prefix of the file.
 pub(super) fn replay(path: &Path) -> Result<Vec<AtifRecord>, StoreError> {
@@ -23,8 +20,8 @@ pub(super) fn good_prefix_len(path: &Path) -> Result<u64, StoreError> {
     replay_inner(path).map(|(_, len)| len)
 }
 
-/// Session head (line 1 meta + line 2 trajectory patch) from either an
-/// ATIF events file or a legacy transcript (for `Store::list`/`head`).
+/// Session head (line 1 meta + line 2 trajectory patch) from an ATIF
+/// events file (for `Store::list`/`head`).
 pub(super) fn head_meta(path: &Path) -> Result<SessionHead, StoreError> {
     let file = File::open(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => StoreError::NotFound(
@@ -39,21 +36,7 @@ pub(super) fn head_meta(path: &Path) -> Result<SessionHead, StoreError> {
     let mut line = String::new();
     reader.read_line(&mut line).map_err(StoreError::Io)?;
     let trimmed = line.trim_end_matches(['\n', '\r']);
-
-    // Legacy head: a `TranscriptRecord::Metadata` line.
-    if let Ok(TranscriptRecord::Metadata(meta)) = serde_json::from_str::<TranscriptRecord>(trimmed)
-    {
-        return Ok(SessionHead {
-            model: meta.model,
-            provider: meta.provider,
-            started_at: meta.started_at,
-            cwd: meta.cwd,
-            forked_from: meta.forked_from,
-            subagent_of: meta.subagent_of,
-        });
-    }
-    // ATIF: line 1 is meta; the head identity lives on line 2's
-    // trajectory patch.
+    // Line 1 is meta; the head identity lives on line 2's trajectory patch.
     let meta: AtifRecord = serde_json::from_str(trimmed).map_err(|e| StoreError::Corrupt {
         path: path.to_path_buf(),
         reason: format!("head line: {e}"),
@@ -96,7 +79,7 @@ pub(super) fn head_meta(path: &Path) -> Result<SessionHead, StoreError> {
             .as_ref()
             .and_then(|m| m.provider.clone())
             .unwrap_or_default(),
-        started_at: event.timestamp.clone(),
+        started_at: event.timestamp,
         cwd: patch
             .environments
             .as_ref()
@@ -142,20 +125,10 @@ pub(super) fn first_user_title(path: &Path, max_chars: usize) -> Option<String> 
     None
 }
 
-/// `step.source == "user"` text from one ATIF event line, or a legacy
-/// user `Message` record's text.
+/// `step.source == "user"` text from one ATIF event line.
 fn first_user_step_text(line: &str) -> Option<String> {
     let value: serde_json::Value = serde_json::from_str(line).ok()?;
-    // Legacy: {"type":"message","role":"user","content":"..."}
-    if value.get("type").and_then(|t| t.as_str()) == Some("message")
-        && value.get("role").and_then(|r| r.as_str()) == Some("user")
-    {
-        return value
-            .get("content")
-            .and_then(|c| c.as_str())
-            .map(str::to_owned);
-    }
-    // ATIF: {"type":"event","event":{"step":{"source":"user",...}}}
+    // {"type":"event","event":{"step":{"source":"user",...}}}
     let step = value.get("event")?.get("step")?;
     if step.get("source").and_then(|s| s.as_str()) != Some("user") {
         return None;
@@ -169,10 +142,9 @@ fn first_user_step_text(line: &str) -> Option<String> {
 }
 
 /// Single pass: each line is judged as it is read, and a parse failure is
-/// torn-tail-tolerated only when nothing follows the failed line. ATIF
-/// lines parse as [`AtifRecord`]; a legacy file's lines parse through the
-/// shim; unknown ATIF row types (parse failure on valid JSON) are
-/// skipped per the RFC reader rules.
+/// torn-tail-tolerated only when nothing follows the failed line. Lines
+/// parse as [`AtifRecord`]; unknown row types (parse failure on valid
+/// JSON) are skipped per the RFC reader rules.
 fn replay_inner(path: &Path) -> Result<(Vec<AtifRecord>, u64), StoreError> {
     let file = File::open(path).map_err(|e| match e.kind() {
         std::io::ErrorKind::NotFound => StoreError::NotFound(
@@ -185,7 +157,6 @@ fn replay_inner(path: &Path) -> Result<(Vec<AtifRecord>, u64), StoreError> {
     })?;
     let mut reader = BufReader::new(file);
     let mut records: Vec<AtifRecord> = Vec::new();
-    let mut legacy = false;
     let mut good_len = 0u64;
     let mut line_no = 0usize;
     loop {
@@ -197,39 +168,6 @@ fn replay_inner(path: &Path) -> Result<(Vec<AtifRecord>, u64), StoreError> {
         line_no += 1;
         let trimmed = line.trim_end_matches(['\n', '\r']);
         if trimmed.is_empty() {
-            good_len += n as u64;
-            continue;
-        }
-        // First non-empty line decides the file dialect (ADR 0014 §8):
-        // a legacy head record means the whole file replays through the
-        // shim; anything else is an ATIF line.
-        if !legacy
-            && records.is_empty()
-            && let Ok(record) = serde_json::from_str::<TranscriptRecord>(trimmed)
-            && matches!(record, TranscriptRecord::Metadata(_))
-        {
-            legacy = true;
-            records.push(crate::store::legacy::to_atif_head(&record));
-            good_len += n as u64;
-            continue;
-        }
-        if legacy {
-            let record: TranscriptRecord = match serde_json::from_str(trimmed) {
-                Ok(r) => r,
-                Err(_) if !has_more_lines(&mut reader)? => {
-                    tracing::warn!(?path, line_no, "torn final line — replay stops here");
-                    break;
-                }
-                Err(e) => {
-                    return Err(StoreError::Corrupt {
-                        path: path.to_path_buf(),
-                        reason: format!("line {line_no}: {e}"),
-                    });
-                }
-            };
-            if let Some(atif) = crate::store::legacy::to_atif(&record) {
-                records.push(atif);
-            }
             good_len += n as u64;
             continue;
         }
