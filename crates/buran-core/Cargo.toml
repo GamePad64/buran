@@ -1,0 +1,11 @@
+[package]
+name = "buran-core"
+description = "Shared buran types: ATIF v2.0 trajectory records, OpenAI-compatible wire types, session identity"
+version = "1.11.0"
+edition = "2024"
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+serde_json = { workspace = true }

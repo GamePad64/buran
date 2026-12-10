@@ -11,11 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// Longest title, matching `buran::store::TITLE_MAX_CHARS`. The two copies
-/// exist because this crate must not depend on that one; the cap is part
-/// of the displayed contract, so a drift shows up as a truncated title,
-/// not a crash.
-const TITLE_MAX_CHARS: usize = 80;
+use buran_core::session::{TITLE_MAX_CHARS, session_title};
 
 /// One catalog row the picker can render.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,16 +33,8 @@ pub struct PickerCatalog {
     pub hidden: usize,
 }
 
-/// First user message, one line, ellipsis-capped. Same rule as
-/// `buran::store::session_title`.
-pub fn session_title(raw: &str, max: usize) -> String {
-    let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= max {
-        return one_line;
-    }
-    let cut: String = one_line.chars().take(max - 1).collect();
-    format!("{cut}…")
-}
+// The title rule (`session_title` + `TITLE_MAX_CHARS`) is shared through
+// `buran-core`, so the picker and the store cannot drift apart.
 
 /// "12m", "3h", "2d", "4w" — coarse on purpose: the picker is for
 /// recognition, not timestamps. Future or unparseable stamps render as
