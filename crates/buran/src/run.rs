@@ -201,7 +201,12 @@ pub fn mcp_list() -> Result<()> {
             line.push(' ');
             line.push_str(arg);
         }
-        println!("{}\t{}", server.name, line);
+        println!(
+            "{}\t{}\t(from {})",
+            server.name,
+            line,
+            server.source.display()
+        );
     }
     Ok(())
 }

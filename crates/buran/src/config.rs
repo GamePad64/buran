@@ -141,6 +141,9 @@ pub struct McpServerToml {
     pub args: Vec<String>,
     #[serde(default)]
     pub env: BTreeMap<String, String>,
+    /// Not parsed from TOML/JSON: stamped by the loader with the file path.
+    #[serde(skip)]
+    pub source: PathBuf,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,6 +152,10 @@ pub struct McpServerConfig {
     pub command: String,
     pub args: Vec<String>,
     pub env: BTreeMap<String, String>,
+    /// The config file this server came from (`~/.config/buran/config.toml`,
+    /// a project `buran.config.toml`, or the project `.mcp.json`). surfaced
+    /// by `/mcp` and `mcp list` so the user can find the file to edit.
+    pub source: PathBuf,
 }
 
 impl From<McpServerToml> for McpServerConfig {
@@ -158,6 +165,7 @@ impl From<McpServerToml> for McpServerConfig {
             command: t.command,
             args: t.args,
             env: t.env,
+            source: t.source,
         }
     }
 }
@@ -392,7 +400,10 @@ impl Config {
                 let file = read_config_file(&global)?;
                 provider_toml = file.provider;
                 seen_provider = provider_toml.base_url.is_some() || provider_toml.model.is_some();
-                mcp_servers.extend(file.mcp_servers.into_iter().map(Into::into));
+                mcp_servers.extend(file.mcp_servers.into_iter().map(|mut s| {
+                    s.source = global.clone();
+                    s.into()
+                }));
                 skills_dirs.extend(file.skills_dirs.iter().map(PathBuf::from));
                 if let Some(p) = file.permissions.and_then(|p| p.policy)
                     && let Some(policy) = PermissionPolicy::parse(&p)
@@ -505,7 +516,10 @@ impl Config {
                 // Project [[mcp_servers]] merge like lists do (README:
                 // "lists concatenate") — the silent drop here meant a
                 // project toml could not add an MCP server at all.
-                mcp_servers.extend(file.mcp_servers.into_iter().map(Into::into));
+                mcp_servers.extend(file.mcp_servers.into_iter().map(|mut s| {
+                    s.source = project_config.clone();
+                    s.into()
+                }));
             }
 
             let mcp_json = project_dir.join(".mcp.json");
@@ -525,6 +539,7 @@ impl Config {
                             command,
                             args: server.args,
                             env: server.env,
+                            source: mcp_json.clone(),
                         };
                     } else {
                         mcp_servers.push(McpServerConfig {
@@ -532,6 +547,7 @@ impl Config {
                             command,
                             args: server.args,
                             env: server.env,
+                            source: mcp_json.clone(),
                         });
                     }
                 }
