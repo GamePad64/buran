@@ -456,6 +456,7 @@ dependencies = [
 name = "buran-core"
 version = "1.11.0"
 dependencies = [
+ "jiff 1.1.0",
  "serde",
  "serde_json",
 ]
@@ -469,6 +470,7 @@ dependencies = [
  "buran-core",
  "clap",
  "crossterm",
+ "jiff 1.1.0",
  "ratatui",
  "serde",
  "serde_json",
@@ -1788,6 +1790,7 @@ dependencies = [
  "portable-atomic",
  "portable-atomic-util",
  "serde_core",
+ "windows-link 0.2.1",
 ]
 
 [[package]]

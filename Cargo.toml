@@ -18,6 +18,7 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7"] }
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 # rmcp tool schemas (declare-tool macros) generate JSON Schema via schemars.
 rmcp = { version = "3.12", features = ["server", "transport-io", "macros"] }
 schemars = "1"

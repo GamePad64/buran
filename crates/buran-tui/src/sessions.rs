@@ -182,29 +182,11 @@ fn read_row(path: &Path, id: String) -> Option<SessionRow> {
 }
 
 /// The timestamp shape buran writes (`YYYY-MM-DDTHH:MM:SSZ`), nothing else.
+/// Parsed by jiff; anything it rejects renders as the raw string.
 fn parse_rfc3339(s: &str) -> Option<u64> {
-    if s.len() != 20 || !s.ends_with('Z') {
-        return None;
-    }
-    let b = s.as_bytes();
-    let year: i64 = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
-    let month: u32 = std::str::from_utf8(&b[5..7]).ok()?.parse().ok()?;
-    let day: u32 = std::str::from_utf8(&b[8..10]).ok()?.parse().ok()?;
-    let hour: u64 = std::str::from_utf8(&b[11..13]).ok()?.parse().ok()?;
-    let min: u64 = std::str::from_utf8(&b[14..16]).ok()?.parse().ok()?;
-    let sec: u64 = std::str::from_utf8(&b[17..19]).ok()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    // Days from civil (Howard Hinnant), inverse of `rfc3339_now`.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy as u64;
-    let days = (era * 146_097 + doe as i64 - 719_468) as u64;
-    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
+    s.parse::<jiff::Timestamp>()
+        .ok()
+        .map(|t| t.as_second() as u64)
 }
 
 #[cfg(test)]
