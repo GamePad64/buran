@@ -3,7 +3,6 @@
 //! listing IS the catalog — no index file; any future index is a derived
 //! cache (ADR 0007 policy).
 
-mod legacy;
 mod replay;
 mod writer;
 
@@ -128,12 +127,6 @@ impl Store {
         self.root.join(format!("{id}.atif-e.jsonl"))
     }
 
-    /// A legacy (pre-0014) transcript path; kept for `open` detection and
-    /// the fork/read paths that still touch old files.
-    fn legacy_path_for(&self, id: &str) -> PathBuf {
-        self.root.join(format!("{id}.jsonl"))
-    }
-
     pub fn create(&self, head: SessionHead) -> Result<SessionFile, StoreError> {
         fs::create_dir_all(&self.root)?;
         let id = uuid::Uuid::now_v7().to_string();
@@ -193,15 +186,10 @@ impl Store {
     /// past the last good line. Torn final line: warning + stop (crash
     /// tolerance, ADR 0007); corrupt line elsewhere: fatal.
     pub fn open(&self, id: &str) -> Result<(SessionFile, Vec<AtifRecord>), StoreError> {
-        // Prefer the ATIF file; fall back to the legacy name (pre-0014
-        // sessions read through the legacy shim, ADR 0014 §8).
-        let path = if self.path_for(id).exists() {
-            self.path_for(id)
-        } else if self.legacy_path_for(id).exists() {
-            self.legacy_path_for(id)
-        } else {
+        let path = self.path_for(id);
+        if !path.exists() {
             return Err(StoreError::NotFound(id.to_string()));
-        };
+        }
         let records = replay::replay(&path)?;
         // Truncate any torn tail so the next append starts on a clean
         // line boundary (Review Focus #5: torn tail + append must stay
@@ -234,11 +222,7 @@ impl Store {
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let stem = name
-                .strip_suffix(".atif-e.jsonl")
-                .map(str::to_owned)
-                .or_else(|| name.strip_suffix(".jsonl").map(str::to_owned));
-            let Some(stem) = stem else {
+            let Some(stem) = name.strip_suffix(".atif-e.jsonl").map(str::to_owned) else {
                 continue;
             };
             let head = replay::head_meta(&entry.path())?;
@@ -264,17 +248,7 @@ impl Store {
     /// copy the source's model/provider/cwd into the fork head without
     /// mutating or repairing the source.
     pub fn head(&self, id: &str) -> Result<SessionHead, StoreError> {
-        replay::head_meta(&self.path_for_or_legacy(id))
-    }
-
-    /// ATIF path if present, legacy otherwise (open's resolution, shared
-    /// with `head` so both agree on which file a session id names).
-    fn path_for_or_legacy(&self, id: &str) -> PathBuf {
-        if self.path_for(id).exists() {
-            self.path_for(id)
-        } else {
-            self.legacy_path_for(id)
-        }
+        replay::head_meta(&self.path_for(id))
     }
 
     /// Copies all records except the head; writes a fresh head carrying
@@ -283,7 +257,7 @@ impl Store {
     /// handle, so a torn tail on the source is NOT truncated as a side
     /// effect (a fork repairs nothing in the transcript it forks from).
     pub fn fork(&self, id: &str, mut fork_head: SessionHead) -> Result<SessionFile, StoreError> {
-        let path = self.path_for_or_legacy(id);
+        let path = self.path_for(id);
         if !path.exists() {
             return Err(StoreError::NotFound(id.to_string()));
         }
@@ -310,7 +284,7 @@ impl Store {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), StoreError> {
-        let path = self.path_for_or_legacy(id);
+        let path = self.path_for(id);
         if !path.exists() {
             return Err(StoreError::NotFound(id.to_string()));
         }

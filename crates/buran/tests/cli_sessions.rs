@@ -28,14 +28,29 @@ fn seed_two_sessions(home: &std::path::Path) -> (&'static str, &'static str) {
     std::fs::create_dir_all(&store_root).unwrap();
     let write = |id: &str, cwd: &str, ask: &str| {
         std::fs::write(
-            store_root.join(format!("{id}.jsonl")),
+            store_root.join(format!("{id}.atif-e.jsonl")),
             format!(
-                "{}\n{}\n",
+                "{}\n{}\n{}\n",
                 serde_json::json!({
-                    "type": "metadata", "model": "seed-model", "provider": "seed-provider",
-                    "started_at": "2026-11-12T00:00:00Z", "ended_at": null, "cwd": cwd
+                    "type": "meta",
+                    "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}
                 }),
-                serde_json::json!({"type": "message", "role": "user", "content": ask}),
+                serde_json::json!({
+                    "type": "event", "event": {
+                        "event_id": "head", "timestamp": "2026-11-12T00:00:00Z",
+                        "trajectory": {
+                            "status": "running",
+                            "agent": {"name": "buran",
+                                "model": {"name": "seed-model", "provider": "seed-provider"}},
+                            "environments": [{"cwd": cwd}]
+                        }
+                    }
+                }),
+                serde_json::json!({
+                    "type": "event", "event": {
+                        "event_id": "u1", "timestamp": "2026-11-12T00:00:01Z",
+                        "step": {"source": "user", "content": [{"type": "text", "text": ask}]}}
+                }),
             ),
         )
         .unwrap();
@@ -61,14 +76,24 @@ fn seed_session(home: &std::path::Path) -> &'static str {
     let store_root = home.join(".local/state/buran/sessions");
     std::fs::create_dir_all(&store_root).unwrap();
     std::fs::write(
-        store_root.join("01940000-0000-7000-8000-000000000001.jsonl"),
+        store_root.join("01940000-0000-7000-8000-000000000001.atif-e.jsonl"),
         format!(
-            "{}\n",
+            "{}\n{}\n",
             serde_json::json!({
-                "type": "metadata", "model": "seed-model", "provider": "seed-provider",
-                "started_at": "2026-11-12T00:00:00Z", "ended_at": null,
-                "cwd": "/w"
-            })
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}
+            }),
+            serde_json::json!({
+                "type": "event", "event": {
+                    "event_id": "head", "timestamp": "2026-11-12T00:00:00Z",
+                    "trajectory": {
+                        "status": "running",
+                        "agent": {"name": "buran",
+                            "model": {"name": "seed-model", "provider": "seed-provider"}},
+                        "environments": [{"cwd": "/w"}]
+                    }
+                }
+            }),
         ),
     )
     .unwrap();
@@ -215,13 +240,13 @@ fn serve_fork_creates_the_branch_file_then_serves() {
     let original = std::fs::read_to_string(
         home.path()
             .join(".local/state/buran/sessions")
-            .join(format!("{id}.jsonl")),
+            .join(format!("{id}.atif-e.jsonl")),
     )
     .unwrap();
     assert_eq!(
         original.lines().count(),
-        1,
-        "original keeps exactly its head line"
+        2,
+        "original keeps exactly its ATIF head (meta + trajectory patch)"
     );
 
     // serve exits on stdin EOF (Stdio::null); wait for it.
@@ -254,14 +279,25 @@ fn sessions_list_marks_subagent_transcripts() {
     let store_root = home.path().join(".local/state/buran/sessions");
     std::fs::create_dir_all(&store_root).unwrap();
     std::fs::write(
-        store_root.join("01940000-0000-7000-8000-000000000005.jsonl"),
+        store_root.join("01940000-0000-7000-8000-000000000005.atif-e.jsonl"),
         format!(
-            "{}\n",
+            "{}\n{}\n",
             serde_json::json!({
-                "type": "metadata", "model": "m", "provider": "p",
-                "started_at": "2026-11-18T00:00:00Z", "ended_at": null,
-                "cwd": "/w", "subagent_of": "01940000-0000-7000-8000-000000000001"
-            })
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}
+            }),
+            serde_json::json!({
+                "type": "event", "event": {
+                    "event_id": "head", "timestamp": "2026-11-18T00:00:00Z",
+                    "trajectory": {
+                        "status": "running",
+                        "parent_trajectory_id": "01940000-0000-7000-8000-000000000001",
+                        "parent_reason": "subagent",
+                        "agent": {"name": "buran", "model": {"name": "m", "provider": "p"}},
+                        "environments": [{"cwd": "/w"}]
+                    }
+                }
+            }),
         ),
     )
     .unwrap();

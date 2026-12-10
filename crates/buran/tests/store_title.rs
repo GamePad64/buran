@@ -156,18 +156,4 @@ fn subagent_of_marker_flows_through_head_list_and_old_files() {
         .find(|i| i.subagent_of.is_some())
         .expect("child row");
     assert_eq!(child.subagent_of.as_deref(), Some("parent-1234"));
-
-    // A PRE-v2 transcript (no field) loads fine: serde default.
-    let legacy = dir
-        .path()
-        .join("01940000-0000-7000-8000-000000000099.jsonl");
-    std::fs::write(
-        &legacy,
-        r#"{"type":"metadata","model":"m","provider":"p","started_at":"2026-11-18T00:00:00Z","ended_at":null,"cwd":"/w"}"#,
-    )
-    .unwrap();
-    let store2 = Store::new(dir.path());
-    let infos = store2.list().unwrap();
-    let legacy_row = infos.iter().find(|i| i.id.ends_with("099")).unwrap();
-    assert_eq!(legacy_row.subagent_of, None, "old head parses, no marker");
 }

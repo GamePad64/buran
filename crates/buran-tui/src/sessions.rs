@@ -90,7 +90,7 @@ pub fn catalog(root: &Path, here: &Path) -> PickerCatalog {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let id = name.strip_suffix(".jsonl")?.to_string();
+            let id = name.strip_suffix(".atif-e.jsonl")?.to_string();
             read_row(&entry.path(), id)
         })
         .collect();
@@ -142,22 +142,47 @@ fn read_row(path: &Path, id: String) -> Option<SessionRow> {
             break;
         };
         if i == 0 {
-            if value.get("type").and_then(|t| t.as_str()) != Some("metadata") {
+            // Line 1: ATIF meta header.
+            if value.get("type").and_then(|t| t.as_str()) != Some("meta") {
                 return None;
             }
+        } else if started_at.is_none() {
+            // Line 2: the head trajectory patch carries the identity.
+            let patch = value.get("event").and_then(|e| e.get("trajectory"))?;
             started_at = value
-                .get("started_at")
+                .get("event")
+                .and_then(|e| e.get("timestamp"))
                 .and_then(|v| v.as_str())
                 .map(str::to_owned);
-            cwd = value.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
-        } else if title.is_none()
-            && value.get("type").and_then(|t| t.as_str()) == Some("message")
-            && value.get("role").and_then(|r| r.as_str()) == Some("user")
-            && let Some(content) = value.get("content").and_then(|c| c.as_str())
-            && content.split_whitespace().next().is_some()
-        {
-            title = Some(session_title(content, TITLE_MAX_CHARS));
-            break;
+            cwd = patch
+                .get("environments")
+                .and_then(|e| e.get(0))
+                .and_then(|e| e.get("cwd"))
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from);
+        } else if title.is_none() {
+            // A user step: {"type":"event","event":{"step":{"source":"user",...}}}
+            let Some(step) = value.get("event").and_then(|e| e.get("step")) else {
+                continue;
+            };
+            if step.get("source").and_then(|s| s.as_str()) != Some("user") {
+                continue;
+            }
+            let text: String = step
+                .get("content")
+                .and_then(|c| c.as_array())
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            if text.split_whitespace().next().is_some() {
+                title = Some(session_title(&text, TITLE_MAX_CHARS));
+                break;
+            }
         }
     }
     Some(SessionRow {
@@ -200,19 +225,32 @@ mod tests {
 
     fn write_session(dir: &Path, id: &str, cwd: &str, ask: Option<&str>) {
         let mut body = format!(
-            "{}\n",
+            "{}\n{}\n",
             serde_json::json!({
-                "type": "metadata", "model": "m", "provider": "p",
-                "started_at": "2026-11-12T00:00:00Z", "cwd": cwd
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}
+            }),
+            serde_json::json!({
+                "type": "event", "event": {
+                    "event_id": "head", "timestamp": "2026-11-12T00:00:00Z",
+                    "trajectory": {
+                        "status": "running",
+                        "agent": {"name": "buran", "model": {"name": "m", "provider": "p"}},
+                        "environments": [{"cwd": cwd}]
+                    }
+                }
             })
         );
         if let Some(ask) = ask {
             body.push_str(&format!(
                 "{}\n",
-                serde_json::json!({"type": "message", "role": "user", "content": ask})
+                serde_json::json!({
+                    "type": "event", "event": {"event_id": "e1", "timestamp": "2026-11-12T00:00:01Z",
+                        "step": {"source": "user", "content": [{"type": "text", "text": ask}]}}
+                })
             ));
         }
-        std::fs::write(dir.join(format!("{id}.jsonl")), body).unwrap();
+        std::fs::write(dir.join(format!("{id}.atif-e.jsonl")), body).unwrap();
     }
 
     #[test]
