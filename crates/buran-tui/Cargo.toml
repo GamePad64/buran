@@ -8,6 +8,7 @@ description = "TUI client for buran over ACP stdio"
 
 [dependencies]
 buran-core = { path = "../buran-core" }
+jiff.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true

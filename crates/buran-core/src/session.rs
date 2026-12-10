@@ -1,5 +1,7 @@
 //! Session identity: the head metadata a transcript carries, the
-//! human-readable title rule, and the shared RFC 3339 clock format.
+//! human-readable title rule, and the shared RFC 3339 clock format
+//! (jiff — `Timestamp`'s serde impl emits exactly the `…Z` string buran
+//! stores, so formatting stays in one library, not hand-rolled code).
 
 /// Head identity of a session, as persisted in the ATIF trajectory-patch
 /// head event (line 2).
@@ -46,29 +48,12 @@ pub fn session_title(raw: &str, max: usize) -> String {
     format!("{cut}…")
 }
 
-/// Current UTC time as an RFC 3339 string. Hand-rolled civil-from-days
-/// conversion (Howard Hinnant's algorithm) — no chrono/jiff dependency for
-/// one timestamp.
+/// Current UTC time as an RFC 3339 string, second precision
+/// (`YYYY-MM-DDTHH:MM:SSZ` — the shape every buran timestamp field uses;
+/// subsecond digits would be valid RFC 3339 but would change every
+/// fixture and the TUI's strict parse).
 pub fn rfc3339_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // Civil-from-days algorithm (Howard Hinnant), UTC.
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (h, m, s) = (rem / 3600, rem % 3600 / 60, rem % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mth <= 2 { y + 1 } else { y };
-    format!("{y:04}-{mth:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+    format!("{:.0}", jiff::Timestamp::now())
 }
 
 #[cfg(test)]
@@ -109,6 +94,9 @@ mod tests {
         assert!(t.ends_with('Z'));
         assert_eq!(&t[4..5], "-");
         assert_eq!(&t[10..11], "T");
+        // Round-trips through jiff's own parser.
+        let parsed: jiff::Timestamp = t.parse().unwrap();
+        assert_eq!(format!("{parsed:.0}"), t);
     }
 
     #[test]
