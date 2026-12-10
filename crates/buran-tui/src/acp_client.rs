@@ -19,10 +19,10 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::AvailableCommand;
 use agent_client_protocol::v1::schema::{
-    ContentBlock, InitializeRequest, NewSessionRequest, PermissionOption, PermissionOptionKind,
-    PromptRequest, RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionId, SessionNotification, SessionUpdate, StopReason,
-    TextContent,
+    CancelNotification, ContentBlock, InitializeRequest, NewSessionRequest, PermissionOption,
+    PermissionOptionKind, PromptRequest, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
+    SessionUpdate, StopReason, TextContent,
 };
 use agent_client_protocol::{AcpAgent, Agent, Client, on_receive_notification, on_receive_request};
 use tokio::sync::{mpsc, oneshot};
@@ -57,7 +57,7 @@ pub struct PermissionQuestion {
 }
 
 impl PermissionQuestion {
-    fn new(
+    pub(crate) fn new(
         title: String,
         options: Vec<PermissionOption>,
         answer: oneshot::Sender<ResolvedAnswer>,
@@ -506,6 +506,19 @@ impl AcpClient {
     pub async fn next_event(&self) -> Option<ClientEvent> {
         let mut events = self.events.lock().await;
         events.recv().await
+    }
+
+    /// Requests cancellation of the in-flight turn (ACP `session/cancel`).
+    /// Fire-and-forget: the agent keeps running until it answers the
+    /// prompt with `StopReason::Cancelled` — the UI learns of the stop
+    /// through the existing turn-completion path, not from this call.
+    pub fn cancel(&self) {
+        let session_id = self.session_id.lock().unwrap().clone();
+        // Fire-and-forget: if the connection is already gone, cancellation
+        // is moot — the turn-completion path handles the fallout.
+        let _ = self
+            .connection
+            .send_notification(CancelNotification::new(session_id));
     }
 
     /// Sends one user line in a detached task and returns the handle the

@@ -65,7 +65,10 @@ fn action_output_update_parses_the_spec_fixture() {
     let out = action.output.as_ref().unwrap();
     assert_eq!(out.len(), 1);
     assert_eq!(out[0].text.as_deref(), Some("M src/auth.py"));
-    assert_eq!(action.end_time.as_deref(), Some("2026-10-30T10:00:04Z"));
+    assert_eq!(
+        action.end_time,
+        Some("2026-10-30T10:00:04Z".parse().unwrap())
+    );
 }
 
 /// Unknown row types are skipped by the reader (RFC rule) — the enum
@@ -86,7 +89,7 @@ fn buran_agent_step_with_action_serializes_cleanly() {
         trajectory_id: Some("s".into()),
         event: Box::new(TrajectoryEvent {
             event_id: "e-3".into(),
-            timestamp: "2026-11-29T00:00:00Z".into(),
+            timestamp: "2026-11-29T00:00:00Z".parse().unwrap(),
             response_id: None,
             branch: None,
             trajectory: None,

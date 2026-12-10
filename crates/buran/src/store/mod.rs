@@ -3,7 +3,6 @@
 //! listing IS the catalog — no index file; any future index is a derived
 //! cache (ADR 0007 policy).
 
-mod legacy;
 mod replay;
 mod writer;
 
@@ -15,34 +14,13 @@ use std::path::{Path, PathBuf};
 
 use crate::atif::AtifRecord;
 
-/// Head identity of a session, as persisted in the ATIF trajectory-patch
-/// head event (line 2) — replaces the old `TranscriptMeta` record.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionHead {
-    pub model: String,
-    pub provider: String,
-    /// RFC 3339 timestamp of session start.
-    pub started_at: String,
-    /// Working directory the session was created in.
-    pub cwd: std::path::PathBuf,
-    /// Session this one forked from (`parent_reason: "fork"`).
-    pub forked_from: Option<String>,
-    /// Parent session id for SUBAGENT transcripts (`parent_reason:
-    /// "subagent"`, ADR 0011).
-    pub subagent_of: Option<String>,
-}
+pub use buran_core::session::{SessionHead, TITLE_MAX_CHARS, session_title};
 
-impl SessionHead {
-    /// The ATIF lineage reason for the head patch, if any.
-    fn parent_reason(&self) -> Option<&'static str> {
-        if self.forked_from.is_some() {
-            Some("fork")
-        } else if self.subagent_of.is_some() {
-            Some("subagent")
-        } else {
-            None
-        }
-    }
+/// Current UTC time as a typed timestamp. Subsecond precision is kept —
+/// fields are typed `jiff::Timestamp`, so ordering is exact and serde
+/// emits the minimal fraction digits; readers accept any RFC 3339 form.
+pub fn timestamp_now() -> jiff::Timestamp {
+    jiff::Timestamp::now()
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -68,47 +46,6 @@ pub struct SessionInfo {
     pub subagent_of: Option<String>,
 }
 
-/// Longest title `list` carries; the ellipsis is part of the count.
-pub const TITLE_MAX_CHARS: usize = 80;
-
-/// Human-readable session title from the first user message: one line,
-/// internal whitespace collapsed, ellipsis-capped at `max` chars
-/// (chars, not bytes — a cut inside a multibyte char must not split it).
-pub fn session_title(raw: &str, max: usize) -> String {
-    let one_line: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= max {
-        return one_line;
-    }
-    let cut: String = one_line.chars().take(max - 1).collect();
-    format!("{cut}…")
-}
-
-/// Current UTC time as an RFC 3339 string. Hand-rolled civil-from-days
-/// conversion (Howard Hinnant's algorithm) — no chrono/jiff dependency for
-/// one timestamp; `pub` because the CLI's `run.rs` needs it across the
-/// crate boundary.
-pub fn rfc3339_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // Civil-from-days algorithm (Howard Hinnant), UTC.
-    let days = (secs / 86_400) as i64;
-    let rem = secs % 86_400;
-    let (h, m, s) = (rem / 3600, rem % 3600 / 60, rem % 60);
-    let z = days + 719_468;
-    let era = z.div_euclid(146_097);
-    let doe = z.rem_euclid(146_097);
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let mth = if mp < 10 { mp + 3 } else { mp - 9 };
-    let y = if mth <= 2 { y + 1 } else { y };
-    format!("{y:04}-{mth:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
-}
-
 pub struct Store {
     root: PathBuf,
 }
@@ -128,12 +65,6 @@ impl Store {
         self.root.join(format!("{id}.atif-e.jsonl"))
     }
 
-    /// A legacy (pre-0014) transcript path; kept for `open` detection and
-    /// the fork/read paths that still touch old files.
-    fn legacy_path_for(&self, id: &str) -> PathBuf {
-        self.root.join(format!("{id}.jsonl"))
-    }
-
     pub fn create(&self, head: SessionHead) -> Result<SessionFile, StoreError> {
         fs::create_dir_all(&self.root)?;
         let id = uuid::Uuid::now_v7().to_string();
@@ -148,7 +79,7 @@ impl Store {
             meta: crate::atif::DocumentMeta {
                 schema_version: "ATIF-v2.0".into(),
                 document_type: crate::atif::DocumentType::Events,
-                create_time: Some(head.started_at.clone()),
+                create_time: Some(head.started_at),
             },
         };
         let patch = AtifRecord::Event {
@@ -156,7 +87,7 @@ impl Store {
             trajectory_id: Some(id.clone()),
             event: Box::new(crate::atif::TrajectoryEvent {
                 event_id: "head".into(),
-                timestamp: head.started_at.clone(),
+                timestamp: head.started_at,
                 response_id: None,
                 branch: None,
                 trajectory: Some(crate::atif::TrajectoryPatch {
@@ -193,15 +124,10 @@ impl Store {
     /// past the last good line. Torn final line: warning + stop (crash
     /// tolerance, ADR 0007); corrupt line elsewhere: fatal.
     pub fn open(&self, id: &str) -> Result<(SessionFile, Vec<AtifRecord>), StoreError> {
-        // Prefer the ATIF file; fall back to the legacy name (pre-0014
-        // sessions read through the legacy shim, ADR 0014 §8).
-        let path = if self.path_for(id).exists() {
-            self.path_for(id)
-        } else if self.legacy_path_for(id).exists() {
-            self.legacy_path_for(id)
-        } else {
+        let path = self.path_for(id);
+        if !path.exists() {
             return Err(StoreError::NotFound(id.to_string()));
-        };
+        }
         let records = replay::replay(&path)?;
         // Truncate any torn tail so the next append starts on a clean
         // line boundary (Review Focus #5: torn tail + append must stay
@@ -234,11 +160,7 @@ impl Store {
         for entry in fs::read_dir(&self.root)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
-            let stem = name
-                .strip_suffix(".atif-e.jsonl")
-                .map(str::to_owned)
-                .or_else(|| name.strip_suffix(".jsonl").map(str::to_owned));
-            let Some(stem) = stem else {
+            let Some(stem) = name.strip_suffix(".atif-e.jsonl").map(str::to_owned) else {
                 continue;
             };
             let head = replay::head_meta(&entry.path())?;
@@ -264,17 +186,7 @@ impl Store {
     /// copy the source's model/provider/cwd into the fork head without
     /// mutating or repairing the source.
     pub fn head(&self, id: &str) -> Result<SessionHead, StoreError> {
-        replay::head_meta(&self.path_for_or_legacy(id))
-    }
-
-    /// ATIF path if present, legacy otherwise (open's resolution, shared
-    /// with `head` so both agree on which file a session id names).
-    fn path_for_or_legacy(&self, id: &str) -> PathBuf {
-        if self.path_for(id).exists() {
-            self.path_for(id)
-        } else {
-            self.legacy_path_for(id)
-        }
+        replay::head_meta(&self.path_for(id))
     }
 
     /// Copies all records except the head; writes a fresh head carrying
@@ -283,7 +195,7 @@ impl Store {
     /// handle, so a torn tail on the source is NOT truncated as a side
     /// effect (a fork repairs nothing in the transcript it forks from).
     pub fn fork(&self, id: &str, mut fork_head: SessionHead) -> Result<SessionFile, StoreError> {
-        let path = self.path_for_or_legacy(id);
+        let path = self.path_for(id);
         if !path.exists() {
             return Err(StoreError::NotFound(id.to_string()));
         }
@@ -310,7 +222,7 @@ impl Store {
     }
 
     pub fn remove(&self, id: &str) -> Result<(), StoreError> {
-        let path = self.path_for_or_legacy(id);
+        let path = self.path_for(id);
         if !path.exists() {
             return Err(StoreError::NotFound(id.to_string()));
         }

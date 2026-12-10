@@ -259,14 +259,24 @@ fn e2e_spawn_wait_returns_the_child_final_text_and_marks_the_transcript() {
     let sessions_root = home_path.join(".local/state/buran/sessions");
     std::fs::create_dir_all(&sessions_root).unwrap();
     std::fs::write(
-        sessions_root.join("01940000-0000-7000-8000-000000000042.jsonl"),
+        sessions_root.join("01940000-0000-7000-8000-000000000042.atif-e.jsonl"),
         format!(
-            "{}\n",
+            "{}\n{}\n",
             serde_json::json!({
-                "type": "metadata", "model": "stub-model", "provider": "p",
-                "started_at": "2026-11-18T00:00:00Z", "ended_at": null,
-                "cwd": dir.path()
-            })
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}
+            }),
+            serde_json::json!({
+                "type": "event", "event": {
+                    "event_id": "head", "timestamp": "2026-11-18T00:00:00Z",
+                    "trajectory": {
+                        "status": "running",
+                        "agent": {"name": "buran",
+                            "model": {"name": "stub-model", "provider": "p"}},
+                        "environments": [{"cwd": dir.path().to_string_lossy()}]
+                    }
+                }
+            }),
         ),
     )
     .unwrap();

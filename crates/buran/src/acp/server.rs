@@ -246,7 +246,7 @@ fn build_agent(
                 let created_file = match state_new_session.store.create(crate::store::SessionHead {
                     model: provider_new_session.model.clone(),
                     provider: provider_new_session.name.clone(),
-                    started_at: crate::store::rfc3339_now(),
+                    started_at: crate::store::timestamp_now(),
                     cwd: req.cwd.clone(),
                     forked_from: None,
                     // A child spawned via `buran subagents` runs

@@ -444,3 +444,67 @@ done
         client.shutdown();
     }
 }
+
+/// Fake agent that answers a prompt with a chunk, then idles: the prompt
+/// request never resolves until `session/cancel` arrives. Exercises the
+/// TUI's cancel path end-to-end: the notification must reach the agent,
+/// and the turn must resolve with `Cancelled`.
+fn fake_agent_with_cancel() -> String {
+    r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"fake-session-1"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-session-1","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"streaming..."}}}}\n'
+      # Idle until session/cancel arrives; then answer the prompt.
+      while IFS= read -r line2; do
+        case "$line2" in
+          *'"method":"session/cancel"'*)
+            printf '{"jsonrpc":"2.0","id":"%s","result":{"stopReason":"cancelled"}}\n' "$id"
+            ;;
+        esac
+      done
+      ;;
+  esac
+done
+"#
+    .to_string()
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_delivers_the_notification_and_the_turn_resolves_cancelled() {
+    let client = AcpClient::spawn(
+        &format!("bash -c {}", shell_quote(&fake_agent_with_cancel())),
+        None,
+        None,
+    )
+    .await
+    .expect("spawn");
+
+    let mut turn = client.prompt_detached("long running".into());
+    // The fake confirms the turn started with a chunk; cancel after it.
+    let event = tokio::time::timeout(TIMEOUT, client.next_event())
+        .await
+        .expect("chunk event timed out")
+        .expect("connection closed");
+    assert!(
+        matches!(event, ClientEvent::Text(_)),
+        "first chunk: {event:?}"
+    );
+
+    client.cancel();
+
+    let stop = tokio::time::timeout(TIMEOUT, turn.stop_reason())
+        .await
+        .expect("turn did not resolve after cancel")
+        .expect("turn failed");
+    assert_eq!(stop, StopReason::Cancelled);
+
+    client.shutdown();
+}
