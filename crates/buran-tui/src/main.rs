@@ -16,7 +16,7 @@ use anyhow::Context;
 use clap::Parser;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{Event, KeyEvent, read};
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, read};
 use ratatui::crossterm::{execute, terminal};
 
 use acp_client::{AcpClient, ClientEvent, TurnHandle};
@@ -75,6 +75,8 @@ enum Step {
     Quit,
     /// The user submitted a line; a turn starts.
     Submit(String),
+    /// The user asked to cancel the in-flight turn.
+    Cancel,
     /// The user asked for the session picker.
     OpenPicker,
     /// The user picked a session; switch with rollback.
@@ -107,9 +109,9 @@ async fn run_app(
 
         let step = tokio::select! {
             // Keyboard: quit, edit the input, submit a line, answer the
-            // modal.
+            // modal, cancel the turn.
             event = key_rx.recv() => match event {
-                Some(Event::Key(key)) => on_key(&mut app, key),
+                Some(Event::Key(key)) => on_key(&mut app, &client, key),
                 // Channel closed (reader died) or non-key event: keep
                 // going; non-key events just trigger the redraw above.
                 Some(_) => Step::Continue,
@@ -180,6 +182,13 @@ async fn run_app(
                 app.streaming = true;
                 turn = Some(client.prompt_detached(line));
             }
+            Step::Cancel => {
+                client.cancel();
+                // The actual stop arrives as the prompt's Cancelled reason
+                // on the turn arm; the note only tells the user the
+                // request went out.
+                app.append_assistant("\n[cancel requested]");
+            }
             Step::OpenPicker => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
                 let catalog = sessions::catalog(&sessions::store_root(), &cwd);
@@ -240,10 +249,15 @@ async fn switch_with_rollback(
     }
 }
 
-/// Applies one key press to the app state. Submissions pass through as
-/// `Step::Submit` so the loop can start the turn; everything else
-/// mutates `app` in place.
-fn on_key(app: &mut App, key: KeyEvent) -> Step {
+/// Applies one key press. Esc during a live turn cancels it (the
+/// permission modal and the picker keep their own Esc semantics — they
+/// are consumed inside `App::on_key` / checked before this arm via
+/// `can_cancel`). Submissions pass through as `Step::Submit` so the loop
+/// can start the turn; everything else mutates `app` in place.
+fn on_key(app: &mut App, _client: &AcpClient, key: KeyEvent) -> Step {
+    if key.code == KeyCode::Esc && app.can_cancel() {
+        return Step::Cancel;
+    }
     match app.on_key(key) {
         ui::Action::Submit(line) => Step::Submit(line),
         ui::Action::Quit => Step::Quit,

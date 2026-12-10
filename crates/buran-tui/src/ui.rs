@@ -113,6 +113,16 @@ impl App {
             .cloned()
             .collect()
     }
+
+    /// Whether turn cancellation is available: a turn is streaming AND
+    /// nothing else owns Esc (the permission modal answers the question,
+    /// the picker and the slash menu close themselves on Esc).
+    pub fn can_cancel(&self) -> bool {
+        self.streaming
+            && self.question.is_none()
+            && self.picker.is_none()
+            && self.menu_selected.is_none()
+    }
 }
 
 impl App {
@@ -556,7 +566,7 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
         )
     } else if app.streaming {
         Span::styled(
-            " streaming… (Ctrl-R waits for the turn to end) ",
+            " streaming… (Esc: cancel the turn; Ctrl-R waits) ",
             Style::default().bg(Color::Blue).fg(Color::White),
         )
     } else {
@@ -842,5 +852,24 @@ mod tests {
         let logical = vec![Line::from("first"), Line::from(""), Line::from("third")];
         let rows = wrap_lines(logical, 10);
         assert_eq!(rows.len(), 3, "an empty logical line is one visual row");
+    }
+
+    #[test]
+    fn cancel_available_only_while_streaming_without_modal() {
+        let mut app = App::default();
+        assert!(!app.can_cancel());
+        app.streaming = true;
+        assert!(app.can_cancel());
+        // The permission question owns Esc; cancel must not fire through it.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.question = Some(PermissionQuestion::new("tool".into(), Vec::new(), tx));
+        assert!(!app.can_cancel());
+        // The picker and the slash menu also consume Esc.
+        app.question = None;
+        app.picker = Some(Picker::default());
+        assert!(!app.can_cancel());
+        app.picker = None;
+        app.menu_selected = Some(0);
+        assert!(!app.can_cancel());
     }
 }
