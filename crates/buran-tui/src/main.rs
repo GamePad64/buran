@@ -9,6 +9,7 @@
 //! work lives in `acp_client`; all drawing in `ui`.
 
 mod acp_client;
+mod diff;
 mod sessions;
 mod ui;
 
@@ -148,11 +149,15 @@ async fn run_app(
                 // Tool-call transparency (ADR 0012 sibling): under
                 // allow_all no modal asks — the transcript shows calls.
                 Some(ClientEvent::ToolCallStarted { title }) => {
-                    app.push_tool_call(&title, None);
+                    app.push_tool_call(&title, None, None);
                     Step::Continue
                 }
-                Some(ClientEvent::ToolCallFinished { call_id, status }) => {
-                    app.push_tool_call(&call_id, Some(status));
+                Some(ClientEvent::ToolCallFinished {
+                    call_id,
+                    status,
+                    diff,
+                }) => {
+                    app.push_tool_call(&call_id, Some(status), diff);
                     Step::Continue
                 }
                 // Agent connection closed: exit cleanly.

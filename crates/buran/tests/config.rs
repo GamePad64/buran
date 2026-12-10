@@ -493,3 +493,32 @@ files = ["AGENTS.md", "CLAUDE.md"]
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
     assert_eq!(cfg.agentsmd.files, vec!["AGENTS.md", "CLAUDE.md"]);
 }
+
+#[test]
+fn diff_watch_enabled_by_default_and_configurable() {
+    // Default: on.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("buran.config.toml"),
+        "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n",
+    )
+    .unwrap();
+    let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
+    assert!(cfg.diff.enabled, "diff watch must default to enabled");
+
+    // Configured: off.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("buran.config.toml"),
+        r#"
+[provider]
+base_url = "http://x/v1"
+model = "m"
+[diff]
+enabled = false
+"#,
+    )
+    .unwrap();
+    let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
+    assert!(!cfg.diff.enabled);
+}

@@ -21,9 +21,12 @@ pub enum Entry {
     Permission { title: String, outcome: String },
     /// A tool call the agent made (transparency for allow_all: no modal
     /// asks, so the transcript is the only place the calls are visible).
+    /// `diff` renders Claude-Code-style under the call line when the
+    /// call changed a file (agent's `ToolCallContent::Diff`).
     ToolCall {
         title: String,
         status: Option<String>,
+        diff: Option<crate::diff::DiffView>,
     },
 }
 
@@ -137,13 +140,20 @@ impl App {
     }
 
     /// Adds/updates a tool-call entry: a fresh entry on start, status
-    /// appended to the LAST matching entry on completion.
-    pub fn push_tool_call(&mut self, title: &str, status: Option<String>) {
+    /// appended to the LAST matching entry on completion. `diff` attaches
+    /// to that same entry (file-changing calls render the diff beneath).
+    pub fn push_tool_call(
+        &mut self,
+        title: &str,
+        status: Option<String>,
+        diff: Option<crate::diff::DiffView>,
+    ) {
         match status {
             None => {
                 self.entries.push(Entry::ToolCall {
                     title: title.to_string(),
                     status: None,
+                    diff: None,
                 });
             }
             Some(status) => {
@@ -153,11 +163,13 @@ impl App {
                     if let Entry::ToolCall {
                         title: t,
                         status: s,
+                        diff: d,
                     } = entry
                         && t == title
                         && s.is_none()
                     {
                         *s = Some(status);
+                        *d = diff;
                         self.scroll = None;
                         return;
                     }
@@ -166,6 +178,7 @@ impl App {
                 self.entries.push(Entry::ToolCall {
                     title: title.to_string(),
                     status: Some(status),
+                    diff,
                 });
             }
         }
@@ -527,7 +540,11 @@ fn transcript_lines(app: &App) -> Vec<Line<'static>> {
                     lines.push(Line::from(Span::raw(line.to_string())));
                 }
             }
-            Entry::ToolCall { title, status } => {
+            Entry::ToolCall {
+                title,
+                status,
+                diff,
+            } => {
                 let suffix = match status {
                     Some(s) => format!(" [{s}]"),
                     None => " [running]".to_string(),
@@ -536,6 +553,22 @@ fn transcript_lines(app: &App) -> Vec<Line<'static>> {
                     format!("tool > {title}{suffix}"),
                     Style::default().fg(Color::DarkGray),
                 )));
+                if let Some(view) = diff {
+                    for (tag, text) in &view.lines {
+                        let style = match tag {
+                            Some(true) => Style::default().fg(Color::Green),
+                            Some(false) => Style::default().fg(Color::Red),
+                            None => Style::default().fg(Color::DarkGray),
+                        };
+                        lines.push(Line::from(Span::styled(text.clone(), style)));
+                    }
+                    if view.hidden > 0 {
+                        lines.push(Line::from(Span::styled(
+                            format!("  … {} more changed lines", view.hidden),
+                            Style::default().fg(Color::DarkGray),
+                        )));
+                    }
+                }
             }
             Entry::Permission { title, outcome } => {
                 let color = match outcome.as_str() {

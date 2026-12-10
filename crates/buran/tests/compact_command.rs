@@ -40,6 +40,7 @@ fn test_config(sessions_dir: Option<std::path::PathBuf>) -> Config {
         subagents: Default::default(),
         subagent_parent: None,
         agentsmd: Default::default(),
+        diff: Default::default(),
         hooks: Default::default(),
     }
 }

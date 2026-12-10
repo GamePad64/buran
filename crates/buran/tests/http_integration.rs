@@ -64,6 +64,7 @@ fn test_config() -> buran::config::Config {
         subagents: Default::default(),
         subagent_parent: None,
         agentsmd: Default::default(),
+        diff: Default::default(),
         hooks: Default::default(),
     }
 }
