@@ -3,7 +3,7 @@
 //! event loop in `main.rs` owns terminal setup/teardown and the client.
 
 use ratatui::Frame;
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -239,6 +239,32 @@ impl App {
     fn take_input(&mut self) -> String {
         self.cursor = 0;
         std::mem::take(&mut self.input)
+    }
+
+    /// Maps a mouse wheel event to transcript scrolling. The wheel uses
+    /// the same manual-scroll mechanism as PageUp/PageDown: scrolling up
+    /// detaches from the tail, scrolling down re-attaches at the bottom.
+    /// A 3-line step matches the typical terminal wheel notch feel; the
+    /// modal and picker keep the keyboard captive but scrolling stays
+    /// available — the transcript is still visible under them.
+    pub fn on_mouse(&mut self, event: MouseEvent) -> Action {
+        match event.kind {
+            MouseEventKind::ScrollUp => {
+                self.scroll = Some(self.scroll.unwrap_or(0).saturating_add(3));
+                Action::None
+            }
+            MouseEventKind::ScrollDown => match self.scroll {
+                Some(0) | None => {
+                    self.scroll = None;
+                    Action::None
+                }
+                Some(n) => {
+                    self.scroll = Some(n.saturating_sub(3));
+                    Action::None
+                }
+            },
+            _ => Action::None,
+        }
     }
 
     /// Maps a key press to an action. While the permission modal is up it

@@ -17,7 +17,9 @@ use anyhow::Context;
 use clap::Parser;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, read};
+use ratatui::crossterm::event::{
+    DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEvent, read,
+};
 use ratatui::crossterm::{execute, terminal};
 
 use acp_client::{AcpClient, ClientEvent, TurnHandle};
@@ -113,6 +115,10 @@ async fn run_app(
             // modal, cancel the turn.
             event = key_rx.recv() => match event {
                 Some(Event::Key(key)) => on_key(&mut app, &client, key),
+                Some(Event::Mouse(mouse)) => {
+                    app.on_mouse(mouse);
+                    Step::Continue
+                }
                 // Channel closed (reader died) or non-key event: keep
                 // going; non-key events just trigger the redraw above.
                 Some(_) => Step::Continue,
@@ -289,7 +295,8 @@ fn spawn_key_reader(tx: tokio::sync::mpsc::Sender<Event>) {
 fn setup_terminal() -> anyhow::Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
     terminal::enable_raw_mode().context("enable raw mode")?;
     let mut stdout = std::io::stdout();
-    execute!(stdout, terminal::EnterAlternateScreen).context("enter alternate screen")?;
+    execute!(stdout, terminal::EnterAlternateScreen, EnableMouseCapture)
+        .context("enter alternate screen")?;
     let backend = CrosstermBackend::new(stdout);
     Terminal::new(backend).context("create terminal")
 }
@@ -297,6 +304,10 @@ fn setup_terminal() -> anyhow::Result<Terminal<CrosstermBackend<std::io::Stdout>
 fn restore_terminal(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
 ) -> anyhow::Result<()> {
+    terminal.show_cursor().ok();
+    // Mouse capture must be disabled BEFORE leaving the alternate screen,
+    // or some terminals leave the reporting sequence active after exit.
+    execute!(terminal.backend_mut(), DisableMouseCapture).ok();
     terminal.show_cursor().ok();
     execute!(terminal.backend_mut(), terminal::LeaveAlternateScreen).ok();
     terminal::disable_raw_mode().ok();
