@@ -432,10 +432,14 @@ impl App {
 
 /// Renders one frame.
 pub fn draw(frame: &mut Frame, app: &mut App) {
-    // When the slash menu is open, reserve 3 lines for it (title + up to 2
-    // rows) between status and input; otherwise the three-row layout is
-    // unchanged.
-    let menu_height = if app.menu_selected.is_some() { 3 } else { 0 };
+    // When the slash menu is open, reserve one line per filtered row (the
+    // registry can hold many commands — a fixed 2-row band silently hid
+    // rows 3+). Otherwise the three-row layout is unchanged.
+    let menu_height = if app.menu_selected.is_some() {
+        app.menu_rows_filtered().len() as u16 + 1
+    } else {
+        0
+    };
     let [transcript, status, menu, input] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(1),
@@ -706,10 +710,10 @@ fn render_picker(frame: &mut Frame, picker: &Picker, area: Rect) {
     frame.render_widget(Paragraph::new(lines).block(block), box_area);
 }
 
-/// The slash-completion menu: up to two rows (name + description), the
-/// selected one highlighted. Drawn in the reserved band between status
-/// and input — an inline strip, not an overlay, so the transcript never
-/// hides behind it.
+/// The slash-completion menu: one row per filtered command (name +
+/// description), the selected one highlighted. Drawn in the reserved band
+/// between status and input — an inline strip, not an overlay, so the
+/// transcript never hides behind it.
 fn render_menu(frame: &mut Frame, app: &App, area: Rect) {
     let rows = app.menu_rows_filtered();
     let selected = app
@@ -717,7 +721,7 @@ fn render_menu(frame: &mut Frame, app: &App, area: Rect) {
         .unwrap_or(0)
         .min(rows.len().saturating_sub(1));
     let mut lines: Vec<Line> = Vec::new();
-    for (i, row) in rows.iter().take(2).enumerate() {
+    for (i, row) in rows.iter().enumerate() {
         let style = if i == selected {
             Style::default()
                 .fg(Color::Cyan)
