@@ -126,6 +126,59 @@ fn menu_renders_rows_with_marker() {
     assert!(screen.contains(" > "), "selected row marked: {screen}");
 }
 
+/// The menu must render EVERY filtered row: the agent's registry grew to
+/// four commands and a fixed two-row band silently hid `/skills` and
+/// `/mcp` (regression pinned here).
+#[test]
+fn menu_renders_all_rows_not_just_two() {
+    let mut app = App {
+        commands: vec![
+            CommandRow {
+                name: "compact".into(),
+                description: "Compact".into(),
+            },
+            CommandRow {
+                name: "tools".into(),
+                description: "List tools".into(),
+            },
+            CommandRow {
+                name: "skills".into(),
+                description: "List skills".into(),
+            },
+            CommandRow {
+                name: "mcp".into(),
+                description: "List MCP servers".into(),
+            },
+        ],
+        ..App::default()
+    };
+    app.on_key(key(KeyCode::Char('/')));
+    let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
+    terminal
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app))
+        .unwrap();
+    let backend = terminal.backend();
+    let screen: String = (0..14)
+        .map(|y| {
+            (0..80)
+                .map(|x| {
+                    backend
+                        .buffer()
+                        .cell((x, y))
+                        .map(|c| c.symbol())
+                        .unwrap_or(" ")
+                })
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    for name in ["compact", "tools", "skills", "mcp"] {
+        assert!(screen.contains(&format!("/{name}")), "{screen}");
+    }
+}
+
 #[test]
 fn left_right_edit_even_while_menu_is_open() {
     // Arrow Left/Right stay free for text editing when the completion
