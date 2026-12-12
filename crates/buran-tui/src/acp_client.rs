@@ -137,6 +137,9 @@ pub enum ClientEvent {
         status: String,
         diff: Option<crate::diff::DiffView>,
     },
+    /// A chunk of live tool output (an MCP progress message forwarded by
+    /// the agent as flat text content on a status-less ToolCallUpdate).
+    ToolCallOutput { text: String },
 }
 
 /// How long the permission handler waits for the UI answer before
@@ -343,8 +346,27 @@ impl AcpClient {
                                 let status = update
                                     .fields
                                     .status
-                                    .map(|s| format!("{s:?}").to_lowercase())
-                                    .unwrap_or_default();
+                                    .map(|s| format!("{s:?}").to_lowercase());
+                                // A status-less update carrying only text
+                                // is a progress delta, not a completion.
+                                if status.is_none() {
+                                    let text = update.fields.content.as_ref().and_then(|blocks| {
+                                        blocks.iter().find_map(|block| match block {
+                                            ToolCallContent::Content(c) => match &c.content {
+                                                ContentBlock::Text(t) => Some(t.text.clone()),
+                                                _ => None,
+                                            },
+                                            _ => None,
+                                        })
+                                    });
+                                    if let Some(text) = text {
+                                        let _ = event_tx_chunk
+                                            .send(ClientEvent::ToolCallOutput { text })
+                                            .await;
+                                    }
+                                    return Ok(());
+                                }
+                                let status = status.unwrap_or_default();
                                 // Diff watch: the agent reconstructed
                                 // before/after for file-changing calls.
                                 // Computed here, not in the render path.

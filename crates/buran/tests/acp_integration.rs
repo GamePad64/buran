@@ -434,6 +434,7 @@ done
         command: "bash".into(),
         args: vec!["-c".into(), script],
         env: BTreeMap::new(),
+        source: std::path::PathBuf::from("test"),
     }];
 
     let agent = buran::acp::agent_builder_with_config(config, move |_provider| {

@@ -26,6 +26,11 @@ pub enum Entry {
     ToolCall {
         title: String,
         status: Option<String>,
+        /// Output streamed while the call ran (MCP progress deltas).
+        /// The final result replaces this with the full text? No — kept
+        /// as-is: the finished update's full output is model-facing and
+        /// may repeat the streamed tail.
+        output: String,
         diff: Option<crate::diff::DiffView>,
     },
 }
@@ -154,6 +159,7 @@ impl App {
                     title: title.to_string(),
                     status: None,
                     diff: None,
+                    output: String::new(),
                 });
             }
             Some(status) => {
@@ -164,6 +170,7 @@ impl App {
                         title: t,
                         status: s,
                         diff: d,
+                        ..
                     } = entry
                         && t == title
                         && s.is_none()
@@ -179,10 +186,27 @@ impl App {
                     title: title.to_string(),
                     status: Some(status),
                     diff,
+                    output: String::new(),
                 });
             }
         }
         self.scroll = None;
+    }
+
+    /// Appends a streamed output delta to the last OPEN tool-call entry.
+    /// Deltas for calls with no open entry are dropped: the final
+    /// `ToolCallFinished` output still shows the full text, so a lost
+    /// live chunk only degrades the display.
+    pub fn append_tool_output(&mut self, delta: &str) {
+        for entry in self.entries.iter_mut().rev() {
+            if let Entry::ToolCall { output, status, .. } = entry
+                && status.is_none()
+            {
+                output.push_str(delta);
+                self.scroll = None;
+                return;
+            }
+        }
     }
 
     pub fn push_user(&mut self, line: &str) {
@@ -544,6 +568,7 @@ fn transcript_lines(app: &App) -> Vec<Line<'static>> {
                 title,
                 status,
                 diff,
+                output,
             } => {
                 let suffix = match status {
                     Some(s) => format!(" [{s}]"),
@@ -553,6 +578,21 @@ fn transcript_lines(app: &App) -> Vec<Line<'static>> {
                     format!("tool > {title}{suffix}"),
                     Style::default().fg(Color::DarkGray),
                 )));
+                // Streamed output: show the last few lines so a long shell
+                // command's tail stays visible without flooding the
+                // transcript; the diff (if any) renders below as before.
+                const OUTPUT_TAIL_LINES: usize = 6;
+                let tail: Vec<&str> = output.lines().collect();
+                let tail_len = tail.len();
+                for line in tail
+                    .into_iter()
+                    .skip(tail_len.saturating_sub(OUTPUT_TAIL_LINES))
+                {
+                    lines.push(Line::from(Span::styled(
+                        format!("  {line}"),
+                        Style::default().fg(Color::DarkGray),
+                    )));
+                }
                 if let Some(view) = diff {
                     for (tag, text) in &view.lines {
                         let style = match tag {

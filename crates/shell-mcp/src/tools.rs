@@ -125,11 +125,15 @@ impl ShellMcp {
     #[tool(
         description = "Run a shell command, wait up to the timeout, return captured output. \
                           Per-call max_output_bytes truncates the returned payload (buffers are \
-                          bounded by the server's global cap)."
+                          bounded by the server's global cap). \
+                          When the request carries a progressToken, incremental stdout/stderr \
+                          deltas are streamed via notifications/progress messages."
     )]
     async fn run_command(
         &self,
         Parameters(params): Parameters<RunCommandParams>,
+        peer: rmcp::Peer<rmcp::RoleServer>,
+        meta: rmcp::model::RequestMetaObject,
     ) -> Result<Json<RunResult>, McpError> {
         let limits = self.table.limits();
         let effective_timeout = clamp(
@@ -141,6 +145,7 @@ impl ShellMcp {
             limits.max_output_bytes,
         );
         let cwd = params.cwd.as_deref().map(PathBuf::from);
+        let progress_token = meta.get_progress_token();
 
         let started = tokio::time::Instant::now();
         let pid = self
@@ -149,17 +154,36 @@ impl ShellMcp {
             .await
             .map_err(tool_error)?;
 
-        // Collect output until exit or the effective timeout.
+        // Collect output until exit or the effective timeout. Each new
+        // delta is pushed to the client as a progress notification (when a
+        // progressToken was supplied), so callers see output as it lands.
         let mut stdout = String::new();
         let mut stderr = String::new();
         let mut buffer_truncated = false;
         let mut final_delta: Option<OutputDelta> = None;
+        let mut progress: f64 = 0.0;
         let wait = async {
             loop {
                 let delta = self.table.take_new_output(pid).await.map_err(tool_error)?;
                 stdout.push_str(&delta.stdout);
                 stderr.push_str(&delta.stderr);
                 buffer_truncated |= delta.truncated;
+                if (!delta.stdout.is_empty() || !delta.stderr.is_empty())
+                    && let Some(token) = &progress_token
+                {
+                    progress += 1.0;
+                    let mut message = delta.stdout.clone();
+                    message.push_str(&delta.stderr);
+                    let mut notification =
+                        rmcp::model::ProgressNotificationParam::new(token.clone(), progress);
+                    notification.message = Some(message);
+                    // Progress is best-effort: a failed push must not fail
+                    // the tool call (the final result still carries the
+                    // full output).
+                    if let Err(error) = peer.notify_progress(notification).await {
+                        tracing::warn!(%error, "progress notification failed");
+                    }
+                }
                 if !delta.running {
                     final_delta = Some(delta);
                     break;

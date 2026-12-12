@@ -32,6 +32,19 @@ pub trait ToolCaller: Send + Sync {
         qualified: &str,
         args: serde_json::Value,
     ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, McpError>> + Send + 'a>>;
+
+    /// Like [`Self::call`], but MCP progress messages (e.g. streamed shell
+    /// output) arrive on `on_delta` as they land. The default forwards to
+    /// [`Self::call`] — progressless callers lose nothing.
+    fn call_streaming<'a>(
+        &'a self,
+        qualified: &str,
+        args: serde_json::Value,
+        mut on_delta: Box<dyn FnMut(String) + Send + 'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, McpError>> + Send + 'a>> {
+        let _ = &mut on_delta;
+        self.call(qualified, args)
+    }
 }
 
 impl ToolCaller for crate::mcp::McpManager {
@@ -47,6 +60,28 @@ impl ToolCaller for crate::mcp::McpManager {
             crate::mcp::McpManager::call(self, &qualified, args).await
         })
     }
+
+    fn call_streaming<'a>(
+        &'a self,
+        qualified: &str,
+        args: serde_json::Value,
+        on_delta: Box<dyn FnMut(String) + Send + 'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, McpError>> + Send + 'a>> {
+        let qualified = qualified.to_string();
+        Box::pin(async move {
+            // The callback fires inline in the manager's select loop; it is
+            // sync, so it may only try_send (never await). Callers that need
+            // async sends buffer instead.
+            let on_delta = std::sync::Mutex::new(on_delta);
+            crate::mcp::McpManager::call_with_progress(self, &qualified, args, move |message| {
+                if let Ok(mut cb) = on_delta.lock() {
+                    cb(message);
+                }
+                Box::pin(async {})
+            })
+            .await
+        })
+    }
 }
 
 /// One turn's event stream, as consumed by the ACP server or a test.
@@ -57,6 +92,12 @@ pub enum TurnEvent {
         call_id: String,
         name: String,
         args_pretty: String,
+    },
+    /// Incremental tool output (MCP progress message) for the call
+    /// `call_id` — streamed to the client while the call runs.
+    ToolCallProgress {
+        call_id: String,
+        delta: String,
     },
     /// The loop wants to run `server.tool` (`call_id` correlates with the
     /// started tool call); whoever watches the events stream must answer on
@@ -551,8 +592,34 @@ impl AgentLoop {
                             .ok_or_else(|| McpError::UnknownTool {
                                 name: call.function.name.clone(),
                             });
+                        let call_id = call.id.clone();
                         let output = match qualified {
-                            Ok(qualified) => self.tools.call(&qualified, args).await,
+                            Ok(qualified) => {
+                                // Progress deltas stream to the client as
+                                // they land: the sync callback forwards each
+                                // one with `try_send` (capacity-bounded, so a
+                                // burst beyond the buffer drops live chunks —
+                                // the final result still carries the full
+                                // output, only the display degrades). No
+                                // concurrent drain needed: try_send never
+                                // awaits, and the events channel consumer (the
+                                // ACP pump / test watcher) is independent.
+                                let events_for_deltas = events.clone();
+                                self.tools
+                                    .call_streaming(
+                                        &qualified,
+                                        args,
+                                        Box::new(move |delta: String| {
+                                            let _ = events_for_deltas.try_send(
+                                                TurnEvent::ToolCallProgress {
+                                                    call_id: call_id.clone(),
+                                                    delta,
+                                                },
+                                            );
+                                        }),
+                                    )
+                                    .await
+                            }
                             Err(error) => Err(error),
                         };
                         // A failed tool call is model-visible content, not a

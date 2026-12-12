@@ -141,6 +141,7 @@ fn tool_call_diff_renders_minus_plus_and_footer() {
             title: "fs__write".into(),
             status: Some("completed".into()),
             diff: Some(view),
+            output: String::new(),
         }],
         80,
         40,
@@ -172,6 +173,7 @@ fn tool_call_new_file_diff_all_plus() {
             title: "fs__write".into(),
             status: Some("completed".into()),
             diff: Some(view),
+            output: String::new(),
         }],
         80,
         20,
@@ -181,4 +183,43 @@ fn tool_call_new_file_diff_all_plus() {
         !screen.lines().any(|l| l.contains("-fn")),
         "no removals in a new-file diff: {screen}"
     );
+}
+
+/// Streaming tool output: progress deltas append to the last running
+/// (open) ToolCall entry and are visible in the transcript while the call
+/// runs. The finished update still resolves the entry.
+#[test]
+fn tool_call_streams_output_into_the_open_entry() {
+    let mut app = App::default();
+    app.push_tool_call("shell__run_command", None, None);
+    app.append_tool_output("$ echo hi\nhi\n");
+    assert!(
+        app.entries.iter().any(|e| matches!(
+            e,
+            Entry::ToolCall { output, status: None, .. } if output.contains("hi")
+        )),
+        "delta must land in the open tool-call entry"
+    );
+
+    let entries = std::mem::take(&mut app.entries);
+    let screen = screen_with(entries, 80, 20);
+    assert!(screen.contains("hi"), "streamed output visible: {screen}");
+}
+
+/// Output goes to the OPEN entry: a resolved tool call must not receive
+/// further deltas (they would start a fresh open entry).
+#[test]
+fn tool_call_output_goes_to_the_last_open_entry() {
+    let mut app = App::default();
+    app.push_tool_call("first", Some("completed".into()), None);
+    app.push_tool_call("second", None, None);
+    app.append_tool_output("tail");
+    let ok = app.entries.iter().any(|e| {
+        matches!(
+            e,
+            Entry::ToolCall { title, output, status: None, .. }
+                if title == "second" && output.contains("tail")
+        )
+    });
+    assert!(ok, "delta must attach to the open entry");
 }
