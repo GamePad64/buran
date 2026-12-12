@@ -41,6 +41,33 @@ fn explicit_skills_dirs_disable_the_default() {
     );
 }
 
+#[test]
+fn tilde_and_env_vars_are_expanded_in_skills_dirs() {
+    let project = tempfile::tempdir().unwrap();
+    std::fs::write(
+        project.path().join("buran.config.toml"),
+        "skills_dirs = [\"~/.agents/skills\", \"$BURAN_TEST_SKILLS/nested\"]\n",
+    )
+    .unwrap();
+    let cfg = Config::load(Some(project.path()), |name| {
+        if name == "HOME" {
+            Some("/home/testuser".into())
+        } else {
+            None
+        }
+    })
+    .unwrap();
+    // $BURAN_TEST_SKILLS is unset in the test process: shellexpand's `full`
+    // leaves it as-is rather than failing.
+    assert_eq!(
+        cfg.skills_dirs,
+        vec![
+            std::path::PathBuf::from("/home/testuser/.agents/skills"),
+            std::path::PathBuf::from("$BURAN_TEST_SKILLS/nested"),
+        ]
+    );
+}
+
 // Keep imports honest if the first two tests drift away from the shared ones.
 #[allow(dead_code)]
 fn _type_witness(_c: (ApiKey, PermissionPolicy)) {}

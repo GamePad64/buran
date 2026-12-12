@@ -418,8 +418,9 @@ impl Config {
         let mut agentsmd_files: Option<Vec<String>> = None;
         let mut diff_enabled = DiffConfig::default().enabled;
         let mut seen_provider = false;
+        let home_str = home.as_deref();
 
-        if let Some(home) = home.as_deref() {
+        if let Some(home) = home_str {
             let global = Path::new(home).join(".config/buran/config.toml");
             if global.is_file() {
                 let file = read_config_file(&global)?;
@@ -429,7 +430,11 @@ impl Config {
                     s.source = global.clone();
                     s.into()
                 }));
-                skills_dirs.extend(file.skills_dirs.iter().map(PathBuf::from));
+                skills_dirs.extend(
+                    file.skills_dirs
+                        .iter()
+                        .map(|s| expand_skills_dir(s, home_str)),
+                );
                 if let Some(p) = file.permissions.and_then(|p| p.policy)
                     && let Some(policy) = PermissionPolicy::parse(&p)
                 {
@@ -491,7 +496,11 @@ impl Config {
                 merge_provider(&mut provider_toml, file.provider);
                 seen_provider = seen_provider
                     || (provider_toml.base_url.is_some() && provider_toml.model.is_some());
-                skills_dirs.extend(file.skills_dirs.iter().map(PathBuf::from));
+                skills_dirs.extend(
+                    file.skills_dirs
+                        .iter()
+                        .map(|s| expand_skills_dir(s, home_str)),
+                );
                 if let Some(p) = file.permissions.and_then(|p| p.policy)
                     && let Some(policy) = PermissionPolicy::parse(&p)
                 {
@@ -617,10 +626,8 @@ impl Config {
         // convention (same location other agents read). Explicit
         // `skills_dirs` entries in global/project config take precedence;
         // this only fills the gap when nothing was configured.
-        if skills_dirs.is_empty()
-            && let Some(home) = home.as_deref()
-        {
-            skills_dirs.push(Path::new(home).join(".agents/skills"));
+        if skills_dirs.is_empty() {
+            skills_dirs.push(expand_skills_dir("~/.agents/skills", home_str));
         }
 
         Ok(Self {
@@ -647,6 +654,28 @@ impl Config {
             },
         })
     }
+}
+
+/// Expands a configured skills directory: `$VAR`/`${VAR}` via shellexpand
+/// (real process env), then a leading `~` against the *loaded* HOME (the
+/// `home_reader`, not `dirs::home_dir` — the loader's HOME is injectable
+/// for tests). Unresolvable variables are left as-is: a wrong path just
+/// scans nothing, it never fails config loading.
+fn expand_skills_dir(raw: &str, home: Option<&str>) -> PathBuf {
+    let expanded = shellexpand::env(raw)
+        .map(|cow| cow.into_owned())
+        .unwrap_or_else(|_| raw.to_string());
+    if expanded == "~" {
+        return home
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("~"));
+    }
+    if let Some(rest) = expanded.strip_prefix("~/")
+        && let Some(home) = home
+    {
+        return Path::new(home).join(rest);
+    }
+    PathBuf::from(expanded)
 }
 
 fn merge_provider(base: &mut ProviderToml, over: ProviderToml) {
