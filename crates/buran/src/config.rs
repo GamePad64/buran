@@ -613,6 +613,16 @@ impl Config {
         }
         compaction.summarizer = compaction_summarizer;
 
+        // Default skill directory: `~/.agents/skills`, the cross-harness
+        // convention (same location other agents read). Explicit
+        // `skills_dirs` entries in global/project config take precedence;
+        // this only fills the gap when nothing was configured.
+        if skills_dirs.is_empty()
+            && let Some(home) = home.as_deref()
+        {
+            skills_dirs.push(Path::new(home).join(".agents/skills"));
+        }
+
         Ok(Self {
             provider,
             mcp_servers,
