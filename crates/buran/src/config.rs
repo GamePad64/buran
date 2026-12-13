@@ -228,6 +228,9 @@ pub struct Config {
     /// `[diff]` file-change diff watch (tool calls that modify files get
     /// a reconstructed before/after diff, shown to the ACP client).
     pub diff: DiffConfig,
+    /// `[tui]` terminal-client settings. The harness itself never reads
+    /// it; `buran-tui` resolves the theme from it at startup.
+    pub tui: TuiConfig,
     /// Parent session id when this server runs AS a subagent
     /// (`--subagent-of`); newSession writes it into the transcript head.
     /// Not a config-file key — a CLI-injected runtime field.
@@ -328,6 +331,21 @@ pub fn filter_for_subagent(mut config: Config) -> Config {
     config
 }
 
+/// `[tui]`: settings for the `buran-tui` client. The only knob so far is
+/// the ratcn theme preset name; an unset theme means the runtime default
+/// (`default_dark`). Unknown preset names are a startup error in the TUI,
+/// not a silent fallback — a typo should be loud.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct TuiConfig {
+    pub theme: Option<String>,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(default)]
+struct TuiToml {
+    theme: Option<String>,
+}
+
 /// Serialized `[provider]` / top-level shape of a config file.
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
@@ -341,6 +359,7 @@ struct ConfigFile {
     hooks: Option<HooksToml>,
     agentsmd: Option<AgentsMdToml>,
     diff: Option<DiffToml>,
+    tui: Option<TuiToml>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -417,6 +436,7 @@ impl Config {
         let mut hooks = HooksConfig::default();
         let mut agentsmd_files: Option<Vec<String>> = None;
         let mut diff_enabled = DiffConfig::default().enabled;
+        let mut tui_theme: Option<String> = None;
         let mut seen_provider = false;
 
         if let Some(home) = home.as_deref() {
@@ -460,6 +480,11 @@ impl Config {
                     && let Some(enabled) = d.enabled
                 {
                     diff_enabled = enabled;
+                }
+                if let Some(t) = &file.tui
+                    && t.theme.is_some()
+                {
+                    tui_theme = t.theme.clone();
                 }
                 if let Some(a) = &file.agentsmd
                     && a.files.is_some()
@@ -528,6 +553,11 @@ impl Config {
                     && let Some(enabled) = d.enabled
                 {
                     diff_enabled = enabled;
+                }
+                if let Some(t) = &file.tui
+                    && t.theme.is_some()
+                {
+                    tui_theme = t.theme.clone();
                 }
                 if let Some(a) = &file.agentsmd
                     && a.files.is_some()
@@ -627,6 +657,7 @@ impl Config {
             diff: DiffConfig {
                 enabled: diff_enabled,
             },
+            tui: TuiConfig { theme: tui_theme },
             agentsmd: AgentsMdConfig {
                 files: agentsmd_files.unwrap_or_else(|| {
                     buran_default_names()
@@ -819,5 +850,22 @@ mod mcp_json_tests {
         let (servers, skipped) = read_mcp_json_with_report(&path).unwrap();
         assert_eq!(servers.len(), 1);
         assert_eq!(skipped[0].name, "mdn");
+    }
+}
+
+#[cfg(test)]
+mod tui_tests {
+    use super::*;
+
+    #[test]
+    fn tui_theme_parses_from_config() {
+        let cfg: ConfigFile = toml::from_str("[tui]\ntheme = \"catppuccin\"").unwrap();
+        assert_eq!(cfg.tui.unwrap().theme.as_deref(), Some("catppuccin"));
+    }
+
+    #[test]
+    fn tui_theme_defaults_to_none() {
+        let cfg: ConfigFile = toml::from_str("").unwrap();
+        assert!(cfg.tui.is_none() || cfg.tui.unwrap().theme.is_none());
     }
 }

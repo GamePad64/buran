@@ -11,6 +11,7 @@
 mod acp_client;
 mod diff;
 mod sessions;
+mod theme;
 mod ui;
 
 use anyhow::Context;
@@ -21,7 +22,6 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, read};
 use ratatui::crossterm::{execute, terminal};
 
 use acp_client::{AcpClient, ClientEvent, TurnHandle};
-use ratcn::Theme;
 use ratcn::runtime::Ratcn;
 use ui::{App, Msg};
 
@@ -65,8 +65,19 @@ async fn main() -> anyhow::Result<()> {
         )
         .try_init();
 
+    // The theme comes from the shared config ([tui] theme, global file
+    // with project override). Resolved before the terminal is taken over
+    // so a bad theme name fails like any other startup error, on stderr.
+    let theme = {
+        let cwd = std::env::current_dir().ok();
+        let config = buran::config::Config::load(cwd.as_deref(), |name| std::env::var(name).ok())
+            .context("failed to load config")?;
+        theme::resolve_theme(config.tui.theme.as_deref())
+            .map_err(|e| anyhow::anyhow!("failed to resolve [tui] theme: {e}"))?
+    };
+
     let mut terminal = setup_terminal().context("failed to enter TUI mode")?;
-    let result = run_app(&mut terminal, &cli.agent, cli.resume, cli.fork).await;
+    let result = run_app(&mut terminal, &theme, &cli.agent, cli.resume, cli.fork).await;
     restore_terminal(&mut terminal)?;
 
     result
@@ -90,6 +101,7 @@ enum Step {
 
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    theme: &ratcn::Theme,
     agent_command: &str,
     resume: Option<String>,
     fork: Option<String>,
@@ -99,7 +111,6 @@ async fn run_app(
     // The ratcn component runtime and its theme live beside the app state;
     // the input line is a ratcn TextArea whose edits arrive as messages.
     let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
-    let theme = Theme::default_dark();
     let (key_tx, mut key_rx) = tokio::sync::mpsc::channel::<Event>(32);
     spawn_key_reader(key_tx);
 
@@ -111,7 +122,7 @@ async fn run_app(
         // state change from the previous loop iteration, hit the screen
         // before the next event.
         terminal
-            .draw(|frame| ui::draw(frame, &mut app, &mut ratcn, &theme))
+            .draw(|frame| ui::draw(frame, &mut app, &mut ratcn, theme))
             .context("draw failed")?;
 
         let step = tokio::select! {
