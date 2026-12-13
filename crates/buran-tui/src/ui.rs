@@ -972,16 +972,22 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     // Clamping to the real count keeps follow mode correct for any size.
     let row_count = lines.len().min(u16::MAX as usize);
     let max_offset = row_count.saturating_sub(area.height as usize);
-    // Thumb drag: while dragging, the pointer row maps onto the scroll range
-    // (top row of the pane = offset 0, bottom = max_offset). The drag row
-    // captured at press time is the thumb-relative grab point, so the thumb
-    // does not jump to the pointer; until that offset lives here, the
-    // pointer row itself drives the offset.
+    // Thumb drag: while dragging, the pointer row maps onto the scroll
+    // range and is stored as DISTANCE FROM THE BOTTOM (`App::scroll`'s
+    // convention, the same one PageUp/PageDown use): top of the pane is
+    // `max_offset`, the bottom is 0.
     if let (Some(row), Some(max)) = (app.thumb_drag_row, u16::try_from(max_offset).ok()) {
-        let frac = f64::from(row) / f64::from(area.height.saturating_sub(1).max(1));
-        app.scroll = Some((frac * f64::from(max)).round() as u16);
+        // Clamped: the pointer can leave the pane mid-drag (below the input
+        // line, or above the screen), and a frac outside [0, 1] would
+        // overflow the distance-from-bottom computation.
+        let frac =
+            (f64::from(row) / f64::from(area.height.saturating_sub(1).max(1))).clamp(0.0, 1.0);
+        app.scroll = Some(max - (frac * f64::from(max)).round() as u16);
     }
-    let offset = app.scroll.unwrap_or(max_offset as u16);
+    // `App::scroll` counts rows from the BOTTOM (PageUp adds to it); the
+    // Paragraph's scroll offset counts from the TOP. Convert here — the
+    // missing flip was why wheel-up scrolled the view the wrong way.
+    let offset = max_offset.saturating_sub(app.scroll.unwrap_or(0) as usize) as u16;
     let paragraph = Paragraph::new(lines).scroll((offset, 0));
     // The scrollbar occupies the last column; the paragraph above was
     // wrapped one cell narrower so text never runs under the thumb.
@@ -1615,20 +1621,20 @@ mod tests {
             area,
         );
         frame_with(&mut app);
-        assert_eq!(
-            app.scroll,
-            Some(0),
-            "dragging the thumb to the top row scrolls to the top"
+        assert!(
+            app.scroll.is_some_and(|n| n > 60),
+            "dragging the thumb to the top row scrolls to the TOP of the content (a large distance-from-bottom): {:?}",
+            app.scroll
         );
         app.on_mouse(
             mouse_event(MouseKind::Drag(MouseButton::Left), bar_x, 23),
             area,
         );
         frame_with(&mut app);
-        assert!(
-            app.scroll.is_some_and(|n| n > 60),
-            "dragging to the bottom scrolls near the end: {:?}",
-            app.scroll
+        assert_eq!(
+            app.scroll,
+            Some(0),
+            "dragging to the bottom row is distance-from-bottom 0"
         );
         app.on_mouse(
             mouse_event(MouseKind::Up(MouseButton::Left), bar_x, 23),
