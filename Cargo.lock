@@ -473,6 +473,8 @@ dependencies = [
  "buran-core",
  "clap",
  "crossterm",
+ "hclient",
+ "hclient-mock",
  "jiff 1.1.0",
  "ratatui",
  "ratcn",
