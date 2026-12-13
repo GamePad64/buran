@@ -456,6 +456,23 @@ impl AgentLoop {
         summary
     }
 
+    /// Continues the previous turn WITHOUT pushing a new user message:
+    /// the history already holds the context (an interrupted turn's tail,
+    /// or a clean end the user wants extended), and another round runs
+    /// over the existing window. Backs the `/continue` slash command —
+    /// inserting a literal "continue" into the transcript would spend
+    /// tokens restating context the window already carries.
+    pub async fn run_turn_continued(
+        &self,
+        session: &mut SessionState,
+        events: mpsc::Sender<TurnEvent>,
+        permissions: mpsc::Receiver<PermissionDecision>,
+        cancel: watch::Receiver<bool>,
+    ) -> Result<TurnSummary, super::LlmError> {
+        self.run_turn_inner(session, "", events, permissions, cancel)
+            .await
+    }
+
     async fn run_turn_inner(
         &self,
         session: &mut SessionState,
@@ -464,7 +481,9 @@ impl AgentLoop {
         mut permissions: mpsc::Receiver<PermissionDecision>,
         mut cancel: watch::Receiver<bool>,
     ) -> Result<TurnSummary, super::LlmError> {
-        session.history.push(ChatMessage::user(user_text));
+        if !user_text.is_empty() {
+            session.history.push(ChatMessage::user(user_text));
+        }
 
         let mut tool_calls_made: u32 = 0;
         // Last usage seen across the turn's rounds (hardening v1.5.1).
