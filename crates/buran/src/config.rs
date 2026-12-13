@@ -226,9 +226,9 @@ pub struct ResolvedModel {
     pub base_url: String,
     pub api_key: ApiKey,
     pub context_window: Option<usize>,
-    pub temperature: Option<f64>,
-    pub max_tokens: Option<u32>,
-    pub top_p: Option<f64>,
+    /// Model-card sampling parameters (ADR 0015); `None` fields leave the
+    /// endpoint defaults.
+    pub params: crate::llm::RequestParams,
 }
 
 /// Resolved `[roles]`: each set role points at a full model. `session`
@@ -903,9 +903,11 @@ fn resolve_role_ref(
         context_window: card
             .and_then(|c| c.context.as_deref())
             .and_then(parse_context),
-        temperature: card.and_then(|c| c.temperature),
-        max_tokens: card.and_then(|c| c.max_tokens),
-        top_p: card.and_then(|c| c.top_p),
+        params: crate::llm::RequestParams {
+            temperature: card.and_then(|c| c.temperature),
+            max_tokens: card.and_then(|c| c.max_tokens),
+            top_p: card.and_then(|c| c.top_p),
+        },
     })
 }
 

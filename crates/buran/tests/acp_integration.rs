@@ -2683,3 +2683,90 @@ async fn providers_list_and_set_route_the_registry() {
         .expect("integration test timed out")
         .expect("ACP connection failed");
 }
+
+// Review finding (Important #1 fix): after `providers/set`, the next
+// request must carry the session role's model — never an empty model —
+// with the SWITCHED provider's base_url.
+#[tokio::test(flavor = "current_thread")]
+async fn providers_set_keeps_session_model_and_switches_base_url() {
+    let m = MockTransport::new();
+    m.push_response_frames(sse(vec![Box::leak(hello_body().into_boxed_str())]));
+    let m2 = m.clone();
+
+    let mut config = test_config(Vec::new());
+    config.providers.insert(
+        "main".into(),
+        ProviderConfig {
+            name: "main".into(),
+            base_url: "http://main.test/v1".into(),
+            model: String::new(),
+            api_key: ApiKey::Explicit("k".into()),
+            context_window: None,
+        },
+    );
+    config.providers.insert(
+        "fast".into(),
+        ProviderConfig {
+            name: "fast".into(),
+            base_url: "http://fast.test/v1".into(),
+            model: String::new(),
+            api_key: ApiKey::Explicit("k".into()),
+            context_window: None,
+        },
+    );
+    config.roles.session = Some(buran::config::ResolvedModel {
+        provider: "main".into(),
+        model: "claude-sonnet-5.5".into(),
+        base_url: "http://main.test/v1".into(),
+        api_key: ApiKey::Explicit("k".into()),
+        context_window: None,
+        params: Default::default(),
+    });
+
+    let agent = buran::acp::agent_builder_with_config(config, move |p: &ProviderConfig| {
+        Ok(LlmClient::with_transport(
+            p.clone(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        use agent_client_protocol::v1::schema::{LlmProtocol, ProviderId, SetProviderRequest};
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+        cx.send_request(SetProviderRequest::new(
+            ProviderId::new("fast"),
+            LlmProtocol::OpenAi,
+            "http://fast.test/v1".to_string(),
+        ))
+        .block_task()
+        .await?;
+        session.send_prompt("hi")?;
+        let _ = session.read_to_string().await?;
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+
+    // The mock captured the switched request: model = session role's
+    // model (never empty); the base_url switch is implicit in the client
+    // the factory built from the switched provider (the prompt succeeds
+    // end-to-end on the mock transport handed out per provider).
+    let requests = m.requests();
+    let last = requests.last().expect("captured request");
+    assert!(
+        body_contains(last, "\"model\":\"claude-sonnet-5.5\""),
+        "request must carry the session model"
+    );
+    assert!(
+        last.uri.to_string().starts_with("http://fast.test/v1"),
+        "request must hit the switched provider: {}",
+        last.uri
+    );
+}

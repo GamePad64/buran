@@ -598,3 +598,57 @@ command_guard = "guardp/qwen3guard"
         "unset role = feature off"
     );
 }
+
+// Review Focus #1 (plan): a role referencing a misspelled provider must
+// fail AT STARTUP with the role key and the bad name in the error.
+#[test]
+fn role_unknown_provider_is_loud_startup_error() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("buran.config.toml"),
+        "[providers.p]\nbase_url = \"http://x/v1\"\n[roles]\nsession = \"misspeled/m\"\n",
+    )
+    .unwrap();
+    let err = Config::load(Some(dir.path()), |_| None).unwrap_err();
+    let msg = err.to_string();
+    assert!(msg.contains("roles.session"), "{msg}");
+    assert!(msg.contains("misspeled"), "{msg}");
+}
+
+// Review Focus #5 (plan): a project overriding ONE role must not erase
+// the other roles set globally.
+#[test]
+fn project_overrides_one_role_keeps_others() {
+    let home = tempfile::tempdir().unwrap();
+    let project = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join(".config/buran")).unwrap();
+    std::fs::write(
+        home.path().join(".config/buran/config.toml"),
+        "[providers.p]\nbase_url = \"http://global/v1\"\n[roles]\nsession = \"p/m\"\ntitle = \"p/m\"\nsummarizer = \"p/m\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.path().join("buran.config.toml"),
+        "[providers.p2]\nbase_url = \"http://project/v1\"\n[roles]\nsummarizer = \"p2/m\"\n",
+    )
+    .unwrap();
+    let cfg = Config::load(Some(project.path()), |name| {
+        if name == "HOME" {
+            Some(home.path().to_string_lossy().into_owned())
+        } else {
+            None
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        cfg.roles
+            .title
+            .as_ref()
+            .expect("global title kept")
+            .base_url,
+        "http://global/v1"
+    );
+    let s = cfg.roles.summarizer.as_ref().expect("project override");
+    assert_eq!(s.base_url, "http://project/v1");
+    assert_eq!(s.model, "m");
+}

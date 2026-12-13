@@ -161,9 +161,7 @@ mod tests {
             base_url: "http://cheap.test/v1".into(),
             api_key: crate::config::ApiKey::Explicit("k".into()),
             context_window: Some(32_768),
-            temperature: None,
-            max_tokens: None,
-            top_p: None,
+            params: crate::llm::RequestParams::default(),
         };
         let summarizer = BuiltinSummarizer::with_model(&resolved);
         assert_eq!(summarizer.llm.model_name(), "qwen3:0.6b");

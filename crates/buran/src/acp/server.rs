@@ -101,6 +101,10 @@ struct ServerState {
     /// turn's LLM client is built from this when set. An in-flight turn
     /// keeps the client it already built — the swap is next-turn only.
     provider_override: Arc<Mutex<Option<ProviderConfig>>>,
+    /// The session model's card parameters (ADR 0015), resolved at
+    /// startup; they ride on every request regardless of which provider
+    /// `providers/set` points at next turn.
+    provider_params: Arc<Mutex<Option<crate::llm::RequestParams>>>,
 }
 
 /// Builds the buran ACP agent from the real filesystem config and an
@@ -180,6 +184,7 @@ pub async fn agent_builder_with_config(
         api_key: m.api_key.clone(),
         context_window: m.context_window,
     });
+    let provider_params = config.roles.session.as_ref().map(|m| m.params);
     let state = Arc::new(ServerState {
         compaction_auto: config.compaction.auto,
         compaction_reserve: config.compaction.reserve,
@@ -190,6 +195,7 @@ pub async fn agent_builder_with_config(
         mcp: Arc::new(mcp),
         llm_factory: Arc::new(llm_factory),
         provider_override: Arc::new(Mutex::new(None)),
+        provider_params: Arc::new(Mutex::new(provider_params)),
         sessions: Arc::new(Mutex::new(HashMap::new())),
     });
 
@@ -535,16 +541,33 @@ fn build_agent(
                 // Runtime provider switch (ADR 0015): the id must exist in
                 // the registry. The switch affects the NEXT turn — an
                 // in-flight turn keeps the client it already built (the
-                // loop owns it for the turn's duration). The session model
-                // line of the provider is what newSession used to pin; the
-                // registry's session role picks the model.
+                // loop owns it for the turn's duration). A registry
+                // provider is a connection point only — it names no model —
+                // so the switch keeps the session role's model; switching
+                // to an endpoint that does not serve that model fails at
+                // the next request, loudly, instead of sending a
+                // silently-empty model name.
                 let name = req.provider_id.0.as_ref();
                 match state_providers_set.config.providers.get(name) {
                     Some(provider) => {
+                        let session_model = state_providers_set
+                            .config
+                            .roles
+                            .session
+                            .as_ref()
+                            .map(|m| m.model.clone())
+                            .unwrap_or_default();
+                        let switched = ProviderConfig {
+                            name: name.to_string(),
+                            base_url: provider.base_url.clone(),
+                            model: session_model,
+                            api_key: provider.api_key.clone(),
+                            context_window: provider.context_window,
+                        };
                         *state_providers_set
                             .provider_override
                             .lock()
-                            .expect("provider override lock") = Some(provider.clone());
+                            .expect("provider override lock") = Some(switched);
                         let _ = responder.respond(SetProviderResponse::new());
                     }
                     None => {
@@ -1308,6 +1331,11 @@ async fn run_prompt_turn_inner(
     let llm = (state.llm_factory)(provider)?;
     let catalog = state.mcp.catalog().await;
     let tools: Arc<McpManager> = state.mcp.clone();
+    let provider_params = state
+        .provider_params
+        .lock()
+        .expect("provider params lock")
+        .unwrap_or_default();
     let loop_ = AgentLoop::new(llm, tools, system_prompt)
         .with_catalog(&catalog)
         .with_skills(skills)
@@ -1319,6 +1347,8 @@ async fn run_prompt_turn_inner(
         // *defaults* to 4 — production turns always carry the guard;
         // tests opt into other thresholds explicitly via the builder.
         .with_same_tool_streak_guard(4)
+        // Model-card sampling parameters (ADR 0015) ride on every request.
+        .with_request_params(provider_params)
         // User event hooks (ADR 0012) from `[hooks]` in the config.
         .with_post_tool_use(state.config.hooks.post_tool_use.clone())
         .with_on_turn_end(state.config.hooks.on_turn_end.clone())

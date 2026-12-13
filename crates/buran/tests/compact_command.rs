@@ -398,9 +398,7 @@ async fn compaction_summarizer_section_routes_summary_to_the_alternate_provider(
         base_url: "http://cheap.test/v1".into(),
         api_key: ApiKey::FromEnv("CHEAP_KEY".into()),
         context_window: None,
-        temperature: None,
-        max_tokens: None,
-        top_p: None,
+        params: buran::llm::RequestParams::default(),
     });
 
     let agent =
