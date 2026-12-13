@@ -1252,9 +1252,14 @@ fn status_segments(app: &App, info: Option<&SessionInfo>) -> Vec<StatusSegment> 
 }
 
 /// Lays the segments onto one row: left ones from the left edge, right
-/// ones (in reverse) from the right edge. Truncates whatever overflows —
-/// the left (state) blocks win the space.
+/// ones from the right edge, measured in CELLS (chars), not bytes — a
+/// byte-based padding pushed the right blocks off the row's right edge
+/// and ratatui truncated them (the model/usage blocks vanished).
+/// Overflow truncates the middle: left (state) blocks and the right
+/// blocks stay pinned to their edges, whatever is between gives way.
 fn render_status(frame: &mut Frame, app: &App, info: Option<&SessionInfo>, area: Rect) {
+    let width = area.width as usize;
+    let cell_len = |s: &str| s.chars().count();
     let mut left: Vec<Span> = Vec::new();
     let mut right: Vec<Span> = Vec::new();
     for seg in status_segments(app, info) {
@@ -1265,11 +1270,33 @@ fn render_status(frame: &mut Frame, app: &App, info: Option<&SessionInfo>, area:
             left.push(span);
         }
     }
+    // Truncate the left run to the space left of the right run: whole
+    // spans drop first; the last fitting span is cut char-wise so a
+    // one-cell overflow does not blank the whole state block.
+    let right_cells: usize = right.iter().map(|s| cell_len(&s.content)).sum();
+    let mut budget = width.saturating_sub(right_cells);
+    left = left
+        .into_iter()
+        .filter_map(|span| {
+            if budget == 0 {
+                return None;
+            }
+            let len = cell_len(&span.content);
+            if len <= budget {
+                budget -= len;
+                Some(span)
+            } else {
+                let cut: String = span.content.chars().take(budget).collect();
+                budget = 0;
+                Some(Span::styled(cut, span.style))
+            }
+        })
+        .collect();
+    let used = width.saturating_sub(right_cells) - budget;
     let mut spans = left;
-    let right_width: usize = right.iter().map(|s| s.content.len()).sum();
-    if area.width as usize > right_width {
-        spans.push(Span::raw(" ".repeat(area.width as usize - right_width)));
-    }
+    spans.push(Span::raw(
+        " ".repeat(width.saturating_sub(used + right_cells)),
+    ));
     spans.extend(right);
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
