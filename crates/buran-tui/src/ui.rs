@@ -8,6 +8,8 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
+use ratcn::Button;
+use ratcn::Dialog;
 use ratcn::List;
 use ratcn::ListItem;
 use ratcn::TextArea;
@@ -35,6 +37,7 @@ fn runtime_editor_input(key: &KeyEvent) -> Option<ratcn::text_edit::EditorInput>
 }
 
 /// How the transcript is split into entries.
+#[derive(Debug)]
 pub enum Entry {
     /// One user input line, echoed verbatim.
     User(String),
@@ -324,30 +327,38 @@ impl App {
         self.scroll = None;
     }
 
+    /// Resolves the pending question (`None` = already answered), files the
+    /// transcript entry, and clears the modal. The one path both the key
+    /// intercepts and the Dialog's routed messages go through.
+    fn answer_question(&mut self, answer: Answer) {
+        let Some(mut question) = self.question.take() else {
+            return;
+        };
+        let outcome = match answer {
+            Answer::Allow => "allowed",
+            Answer::Reject => "rejected",
+            Answer::Cancel => "cancelled",
+        };
+        question.answer(answer);
+        self.push_permission(&question, outcome);
+    }
+
     /// Maps a key press to an action. Global keys are intercepted first
     /// (the permission modal, the picker, quit, submit, the slash menu);
     /// everything else routes through `ratcn`, which edits the input line
     /// (readline keys: Ctrl+W, Alt+Backspace, Ctrl+K, Home/End, arrows)
     /// and returns the new state as a message this method applies.
     pub fn on_key(&mut self, ratcn: &mut Ratcn<App, Msg>, key: KeyEvent) -> Action {
-        if let Some(question) = self.question.as_mut() {
-            let outcome = match key.code {
-                KeyCode::Char('y') | KeyCode::Char('Y') => {
-                    question.answer(Answer::Allow);
-                    "allowed"
-                }
-                KeyCode::Char('n') | KeyCode::Char('N') => {
-                    question.answer(Answer::Reject);
-                    "rejected"
-                }
-                KeyCode::Esc => {
-                    question.answer(Answer::Cancel);
-                    "cancelled"
-                }
-                _ => return Action::None,
+        if self.question.is_some() {
+            let answer = match key.code {
+                KeyCode::Char('y') | KeyCode::Char('Y') => Some(Answer::Allow),
+                KeyCode::Char('n') | KeyCode::Char('N') => Some(Answer::Reject),
+                KeyCode::Esc => Some(Answer::Cancel),
+                _ => None,
             };
-            let question = self.question.take().expect("checked Some above");
-            self.push_permission(&question, outcome);
+            if let Some(answer) = answer {
+                self.answer_question(answer);
+            }
             return Action::None;
         }
 
@@ -579,6 +590,7 @@ impl App {
     pub fn update(&mut self, msg: Msg) {
         match msg {
             Msg::InputChanged(state) => self.input_state = state,
+            Msg::PermissionAnswered(answer) => self.answer_question(answer),
             Msg::FocusMoved(focus) => self.focus = focus,
             Msg::PickerFocused(id, offset) => {
                 if let Some(picker) = self.picker.as_mut() {
@@ -647,6 +659,12 @@ pub enum Msg {
     /// Nothing to do (deliberately kept: the placeholder from Task 1).
     #[allow(dead_code)]
     Noop,
+    /// The permission Dialog dismissed itself (Esc through the Dialog when
+    /// the app intercept somehow missed it) or one of its action buttons
+    /// was pressed (Enter/Space/click on the focused ratcn `Button`).
+    /// Routed into [`App::answer_question`], which is idempotent against
+    /// an already-answered question.
+    PermissionAnswered(Answer),
 }
 
 /// Declares the input field on the bottom row, right of the prompt cells.
@@ -771,6 +789,7 @@ pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme
         declare_input_field(ctx);
         declare_menu(ctx);
         declare_picker(ctx);
+        declare_modal(ctx);
     });
 
     let [transcript, status, input] = Layout::vertical([
@@ -783,9 +802,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme
     render_transcript(frame, app, transcript);
     render_status(frame, app, status);
     render_input(frame, app, input);
-    if let Some(question) = &app.question {
-        render_modal(frame, question, area);
-    }
 }
 
 /// One picker row: `age  dir  title`.
@@ -1021,25 +1037,35 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
-fn render_modal(frame: &mut Frame, question: &PermissionQuestion, area: Rect) {
-    // 60% width, centered, at most 7 lines tall.
-    let width = (area.width * 3 / 5).max(30).min(area.width);
-    let height = 7.min(area.height);
-    let box_area = Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
+/// The permission modal as a ratcn [`Dialog`], declared as a modal layer so
+/// it paints above the transcript and dims what it covers (the previous
+/// plain-widget box did neither). The keys are answered in `on_key` BEFORE
+/// the surface sees them (spec precedence rule): y allow, n reject, Esc
+/// cancel. The Dialog is the visual and the complementary pointer/Tab path:
+/// Enter (or a click) on the focused action and the Dialog's own dismissal
+/// emit [`Msg::PermissionAnswered`], routed in `update` through the same
+/// `answer_question` the intercepts use.
+fn declare_modal(ctx: &mut DeclareCtx<'_, App, Msg>) {
+    let Some(question) = ctx.state().question.as_ref() else {
+        return;
     };
-    let block = Block::default()
-        .borders(Borders::ALL)
+    #[allow(clippy::redundant_clone)]
+    let title = question.title().to_string();
+    let dialog = Dialog::new()
         .title(" permission required ")
-        .border_style(Style::default().fg(Color::Yellow));
-    let body = format!(
-        "{}\n\n[y] allow   [n] reject   [Esc] cancel",
-        question.title()
-    );
-    frame.render_widget(Paragraph::new(body).block(block), box_area);
+        .description(format!(
+            "{title}\n\ny allow   n reject   (Enter on a button, or Esc)"
+        ))
+        .on_dismiss(|| Msg::PermissionAnswered(Answer::Cancel))
+        .action(
+            ChildId::Static("allow"),
+            Button::new("Allow").on_press(|| Msg::PermissionAnswered(Answer::Allow)),
+        )
+        .action(
+            ChildId::Static("reject"),
+            Button::new("Reject").on_press(|| Msg::PermissionAnswered(Answer::Reject)),
+        );
+    ctx.modal(ChildId::Static("modal"), dialog, ctx.area());
 }
 
 #[cfg(test)]
@@ -1252,6 +1278,85 @@ mod tests {
             ),
             Action::Quit
         ));
+    }
+
+    /// Review focus: the permission modal answers through both paths —
+    /// y (global intercept) records Allow on the question and files the
+    /// transcript entry; Esc answers a fresh question with Cancel; and the
+    /// rendered Dialog (ratcn) shows the themed title in the buffer.
+    #[test]
+    fn permission_keys_answer_through_modal() {
+        let mut app = App::default();
+        let mut ratcn = Ratcn::new();
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        app.question = Some(PermissionQuestion::new("tool".into(), Vec::new(), tx));
+        assert!(matches!(
+            send_key(&mut app, &mut ratcn, key(KeyCode::Char('y'))),
+            Action::None
+        ));
+        assert!(app.question.is_none(), "answered questions clear");
+        // The oneshot carries the resolved answer: an empty option list
+        // resolves any choice to Cancelled, but `answer()` was invoked
+        // with Allow — observable via the transcript entry.
+        let _ = rx.try_recv();
+        assert!(
+            app.entries.last().is_some_and(
+                |e| matches!(e, Entry::Permission { outcome, .. } if outcome == "allowed")
+            ),
+            "y filed an allowed entry: {:?}",
+            app.entries.last()
+        );
+
+        // Esc on a fresh question answers Cancel.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.question = Some(PermissionQuestion::new("tool".into(), Vec::new(), tx));
+        send_key(&mut app, &mut ratcn, key(KeyCode::Esc));
+        assert!(app.question.is_none());
+        assert!(
+            app.entries.last().is_some_and(
+                |e| matches!(e, Entry::Permission { outcome, .. } if outcome == "cancelled")
+            ),
+            "Esc filed a cancelled entry: {:?}",
+            app.entries.last()
+        );
+
+        // The complementary ratcn path: a message from the Dialog's buttons
+        // or dismissal routes through `update` the same way. (The keys are
+        // intercepted app-side before the surface sees them; the Dialog
+        // answers pointer presses.)
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.question = Some(PermissionQuestion::new("tool".into(), Vec::new(), tx));
+        app.update(Msg::PermissionAnswered(Answer::Cancel));
+        assert!(app.question.is_none());
+        assert!(app.entries.last().is_some_and(
+            |e| matches!(e, Entry::Permission { outcome, .. } if outcome == "cancelled")
+        ));
+
+        // The modal paints its title into the buffer.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        app.question = Some(PermissionQuestion::new("tool".into(), Vec::new(), tx));
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
+        let theme = Theme::default_dark();
+        terminal
+            .draw(|frame| draw(frame, &mut app, &mut ratcn, &theme))
+            .unwrap();
+        let screen: String = (0..24u16)
+            .map(|y| {
+                (0..60u16)
+                    .map(|x| {
+                        terminal
+                            .backend()
+                            .buffer()
+                            .cell((x, y))
+                            .map(|c| c.symbol())
+                            .unwrap_or(" ")
+                    })
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(screen.contains("permission required"), "{screen}");
     }
 
     #[test]
