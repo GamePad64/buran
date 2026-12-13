@@ -384,6 +384,16 @@ impl App {
                 }
                 Action::None
             }
+            // Alt+Enter inserts a newline (multi-line input); plain Enter
+            // below submits. Must sit above the submit arm.
+            (m, KeyCode::Enter) if m.contains(KeyModifiers::ALT) => {
+                self.insert_char('\n');
+                // A newline after '/' can't be a slash command query anymore.
+                if self.menu_selected.is_some() {
+                    self.menu_selected = None;
+                }
+                Action::None
+            }
             (_, KeyCode::Enter) => {
                 let line = self.take_input();
                 self.menu_selected = None;
@@ -875,6 +885,27 @@ mod tests {
         app.on_key(key(KeyCode::Left));
         match app.on_key(key(KeyCode::Enter)) {
             Action::Submit(line) => assert_eq!(line, "hi"),
+            _ => panic!("expected Submit"),
+        }
+        assert_eq!(app.input, "");
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn alt_enter_inserts_newline_plain_enter_submits() {
+        let mut app = App::default();
+        for ch in "one".chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+        app.on_key(key_with(KeyCode::Enter, KeyModifiers::ALT));
+        for ch in "two".chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+        assert_eq!(app.input, "one\ntwo");
+        assert_eq!(app.cursor, "one\ntwo".len());
+
+        match app.on_key(key(KeyCode::Enter)) {
+            Action::Submit(line) => assert_eq!(line, "one\ntwo"),
             _ => panic!("expected Submit"),
         }
         assert_eq!(app.input, "");
