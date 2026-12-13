@@ -253,6 +253,32 @@ fn input_row_renders_prompt_and_text() {
 }
 
 #[test]
+fn input_row_keeps_the_query_while_menu_is_open() {
+    // The field is undeclared while the menu is up (the menu's List holds
+    // focus); the app-side input row must still paint the typed query, or
+    // the line goes blank and flickers when a narrowed menu closes.
+    let mut app = app_with_registry();
+    let mut ratcn = Ratcn::new();
+    type_text(&mut app, &mut ratcn, "/co");
+    assert_eq!(app.menu_selected, Some(0));
+    let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
+    terminal
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
+        .unwrap();
+    let backend = terminal.backend();
+    let row: String = (0..20)
+        .map(|x| {
+            backend
+                .buffer()
+                .cell((x, 4))
+                .map(|c| c.symbol())
+                .unwrap_or(" ")
+        })
+        .collect::<String>();
+    assert!(row.starts_with("you: /co"), "{row:?}");
+}
+
+#[test]
 fn frozen_input_renders_while_modal_is_up() {
     // The permission modal owns the keyboard; the draft stays visible in
     // dim gray (the field is not declared that frame, the app paints it).

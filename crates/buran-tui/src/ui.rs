@@ -1001,18 +1001,21 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
 
 fn render_input(frame: &mut Frame, app: &App, area: Rect) {
     // The prompt, then the live text (the field ratcn painted on the same
-    // row) — or, while the permission modal owns the keyboard, the text
-    // frozen in dim gray: the field is not declared at all that frame, and
-    // the draft must not vanish under the user.
-    let blocked = app.question.is_some();
+    // row) — or, while the permission modal OR the slash menu owns the
+    // keyboard (the field is not declared at all those frames), the text
+    // frozen in bold: the draft must not vanish under the user, and it
+    // must not flicker when a narrowed menu closes and the field returns.
+    let blocked = app.question.is_some() || app.menu_selected.is_some();
     let style = if blocked {
-        Style::default().fg(Color::DarkGray)
+        Style::default()
+            .fg(Color::DarkGray)
+            .add_modifier(Modifier::BOLD)
     } else {
         Style::default().add_modifier(Modifier::BOLD)
     };
     let mut spans = vec![Span::styled("you: ", Style::default().fg(Color::Cyan))];
     if blocked {
-        // The modal owns the keyboard; no edit cursor is shown.
+        // The keyboard is elsewhere; no edit cursor is shown.
         spans.push(Span::styled(app.submitted_text(), style));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
