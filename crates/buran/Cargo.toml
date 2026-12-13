@@ -24,6 +24,7 @@ agent-client-protocol-http = { workspace = true }
 axum = { workspace = true }
 rmcp = { version = "3.9.0", default-features = false, features = ["client", "server", "macros", "transport-child-process", "transport-async-rw", "transport-io"] }
 uuid.workspace = true
+shellexpand = { version = "3.1.2", features = ["tilde"] }
 
 [dev-dependencies]
 hclient = { version = "0.1.0-alpha.20", features = ["test-util", "json"] }
