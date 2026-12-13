@@ -7,7 +7,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
 
 use crate::acp_client::{Answer, PermissionQuestion};
 
@@ -650,57 +650,73 @@ fn render_picker(frame: &mut Frame, picker: &Picker, area: Rect) {
         .title(" sessions — Ctrl-R, Enter opens, Esc closes ")
         .border_style(Style::default().fg(Color::Cyan));
 
-    // The picker draws its own inner lines so the footer (hidden count)
-    // sits below the list inside one bordered box.
-    let mut lines: Vec<Line> = Vec::new();
-    if picker.rows.is_empty() {
-        lines.push(Line::from(Span::styled(
-            "no sessions in this directory",
-            Style::default().fg(Color::DarkGray),
-        )));
-    }
-    // Fixed-height scrolling window over the rows: `offset` is the first
-    // visible row, recomputed from the selection each frame so the circular
-    // wraps in `move_selection` stay in view without extra scroll state.
-    let visible = list_height as usize;
-    let offset = if visible == 0 || picker.selected < visible {
-        0
+    // The picker renders a ratatui `List` so scrolling (the 12-row window
+    // over longer catalogs) and the selection highlight are the widget's
+    // job, not ours; the footer (hidden count) sits below the list inside
+    // the same bordered box.
+    let inner = block.inner(box_area);
+    let list_area = if picker.hidden > 0 {
+        Rect {
+            height: inner.height.saturating_sub(1),
+            ..inner
+        }
     } else {
-        picker.selected + 1 - visible
+        inner
     };
-    for (i, row) in picker.rows.iter().enumerate().skip(offset).take(visible) {
-        let marker = if i == picker.selected { " > " } else { "   " };
-        let age = crate::sessions::relative_age(row.started_at, jiff::Timestamp::now());
-        // cwd shortened to its last component: the picker is filtered to
-        // one directory anyway, and the full path eats the title.
-        let dir = row
-            .cwd
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| row.cwd.display().to_string());
-        let title = row.title.clone().unwrap_or_else(|| "(empty)".into());
-        let style = if i == picker.selected {
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
+    let items: Vec<ListItem> = picker
+        .rows
+        .iter()
+        .map(|row| {
+            let age = crate::sessions::relative_age(row.started_at, jiff::Timestamp::now());
+            // cwd shortened to its last component: the picker is filtered to
+            // one directory anyway, and the full path eats the title.
+            let dir = row
+                .cwd
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| row.cwd.display().to_string());
+            let title = row.title.clone().unwrap_or_else(|| "(empty)".into());
+            ListItem::new(format!("{age:>4}  {dir}  {title}"))
+        })
+        .collect();
+    let empty = items.is_empty();
+    let mut state = ListState::default();
+    if !picker.rows.is_empty() {
+        state.select(Some(picker.selected.min(picker.rows.len() - 1)));
+    }
+    let list = List::new(items)
+        .highlight_symbol(" > ")
+        .style(if empty {
+            Style::default().fg(Color::DarkGray)
         } else {
             Style::default()
-        };
-        lines.push(Line::from(Span::styled(
-            format!("{marker}{age:>4}  {dir}  {title}"),
-            style,
-        )));
+        })
+        .highlight_style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        );
+    frame.render_stateful_widget(list, list_area, &mut state);
+    if empty {
+        frame.render_widget(Paragraph::new("no sessions in this directory"), list_area);
     }
     if picker.hidden > 0 {
-        lines.push(Line::from(Span::styled(
-            format!(
-                "  {} more in other directories (resume there to see them)",
-                picker.hidden
-            ),
-            Style::default().fg(Color::DarkGray),
-        )));
+        let footer = Rect {
+            y: inner.y + inner.height.saturating_sub(1),
+            height: 1.min(inner.height),
+            ..inner
+        };
+        frame.render_widget(
+            Paragraph::new(Span::styled(
+                format!(
+                    "  {} more in other directories (resume there to see them)",
+                    picker.hidden
+                ),
+                Style::default().fg(Color::DarkGray),
+            )),
+            footer,
+        );
     }
-    frame.render_widget(Paragraph::new(lines).block(block), box_area);
 }
 
 /// The slash-completion menu: one row per filtered command (name +
@@ -709,26 +725,23 @@ fn render_picker(frame: &mut Frame, picker: &Picker, area: Rect) {
 /// transcript never hides behind it.
 fn render_menu(frame: &mut Frame, app: &App, area: Rect) {
     let rows = app.menu_rows_filtered();
-    let selected = app
-        .menu_selected
-        .unwrap_or(0)
-        .min(rows.len().saturating_sub(1));
-    let mut lines: Vec<Line> = Vec::new();
-    for (i, row) in rows.iter().enumerate() {
-        let style = if i == selected {
+    let items: Vec<ListItem> = rows
+        .iter()
+        .map(|row| ListItem::new(format!("/{}  {}", row.name, row.description)))
+        .collect();
+    let mut state = ListState::default();
+    if !rows.is_empty() {
+        state.select(Some(app.menu_selected.unwrap_or(0).min(rows.len() - 1)));
+    }
+    let list = List::new(items)
+        .highlight_symbol(" > ")
+        .style(Style::default().fg(Color::DarkGray))
+        .highlight_style(
             Style::default()
                 .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            Style::default().fg(Color::DarkGray)
-        };
-        let marker = if i == selected { " > " } else { "   " };
-        lines.push(Line::from(Span::styled(
-            format!("{marker}/{}  {}", row.name, row.description),
-            style,
-        )));
-    }
-    frame.render_widget(Paragraph::new(lines), area);
+                .add_modifier(Modifier::BOLD),
+        );
+    frame.render_stateful_widget(list, area, &mut state);
 }
 
 fn render_modal(frame: &mut Frame, question: &PermissionQuestion, area: Rect) {
