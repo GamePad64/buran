@@ -560,3 +560,41 @@ enabled = false
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
     assert!(!cfg.diff.enabled);
 }
+
+#[test]
+fn command_guard_role_resolves_or_is_none() {
+    // Set: the guard role resolves like any other.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("buran.config.toml"),
+        r#"
+[providers.guardp]
+base_url = "http://guard.local/v1"
+api_key_env = "GUARD_KEY"
+[models."guardp/qwen3guard"]
+context = "32k"
+[roles]
+session = "guardp/qwen3guard"
+command_guard = "guardp/qwen3guard"
+"#,
+    )
+    .unwrap();
+    let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
+    let g = cfg.roles.command_guard.as_ref().expect("guard resolved");
+    assert_eq!(g.model, "qwen3guard");
+    assert_eq!(g.base_url, "http://guard.local/v1");
+    assert_eq!(g.context_window, Some(32_768));
+
+    // Unset: feature-off, None, no error.
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("buran.config.toml"),
+        "[providers.p]\nbase_url = \"http://x/v1\"\n[roles]\nsession = \"p/m\"\n",
+    )
+    .unwrap();
+    let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
+    assert!(
+        cfg.roles.command_guard.is_none(),
+        "unset role = feature off"
+    );
+}

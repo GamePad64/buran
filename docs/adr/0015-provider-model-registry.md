@@ -1,6 +1,6 @@
 # ADR 0015: Provider/model registry with role-based selection
 
-- Status: draft
+- Status: accepted
 - Date: 2026-12-13
 - Deciders: buran owner (Alexander), via design discussion
 

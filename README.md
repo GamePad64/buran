@@ -32,15 +32,53 @@ buran-tui
 
 ## Configuration
 
-Global config at `~/.config/buran/config.toml`; project-level `buran.config.toml` layers on top (lists concatenate, `provider` merges field-wise). `BURAN_API_KEY` overrides any configured API key.
+Global config at `~/.config/buran/config.toml`; project-level `buran.config.toml` layers on top (lists concatenate; `[providers]`/`[models]` entries and `[roles]` fields are overridden per-key by the project file, ADR 0015). `BURAN_API_KEY` overrides any configured API key.
+
+### Providers, models, roles (ADR 0015)
+
+The LLM is configured as a small registry: **providers** are connection points, **models** are per-model parameter cards, **roles** pick which model serves which job. All endpoints are OpenAI-compatible.
+
+```toml
+# Connection points. A future `module` field will name a transport module.
+[providers.main]
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"     # or api_key = "sk-..."
+
+[providers.local]
+base_url = "http://localhost:11434/v1"
+api_key = "ollama"
+
+# Model cards (optional — a card only adds parameters).
+# Key is "<provider>/<model>"; unknown keys are a parse error.
+[models."main/anthropic/claude-sonnet-5.5"]
+context = "200k"                        # "128k"/"1m"/plain tokens
+temperature = 0.2
+max_tokens = 8192
+
+[models."local/qwen3:0.6b"]
+context = "32k"
+
+# Roles. `session` is required for `buran serve`; utility roles are
+# optional (unset = feature off, with the documented fallback).
+[roles]
+session       = "main/anthropic/claude-sonnet-5.5"
+title         = "local/qwen3:0.6b"      # session titles; falls back to first-message truncation
+summarizer    = "local/qwen3:0.6b"      # /compact summaries; falls back to the session model
+command_guard = "local/qwen3guard"      # reserved: config surface only in v1
+```
+
+Clients can switch the session provider at runtime over ACP `providers/set` (UNSTABLE extension in agent-client-protocol 5.3); `providers/list` exposes the registry.
+
+### Migrating to the registry (ADR 0015)
+
+The single-`[provider]` shape and the inline `[compaction.summarizer]` / `[subagents.provider]` tables were removed. A config that still contains them fails to parse with an error pointing here. Port by hand:
+
+- `[provider]` → `[providers.<name>]` (drop `name` and `model`; `context_window` becomes a `[models."<name>/<old-model>"]` card with `context`) plus `[roles] session = "<name>/<old-model>"`.
+- `[compaction.summarizer]` → add its endpoint as a provider if new, then `[roles] summarizer = "<provider>/<model>"`.
+- `[subagents.provider]` → `[subagents] model = "<provider>/<model>"`.
 
 ```toml
 # ~/.config/buran/config.toml
-[provider]
-base_url = "https://api.openai.com/v1"   # any OpenAI-compatible endpoint
-api_key = "sk-..."                        # or leave unset and export BURAN_API_KEY
-model = "gpt-4o-mini"
-context_window = 128000                   # optional: tokens; auto-compact threshold
 
 # Optional: permission policy for MCP tool calls (default "ask")
 [permissions]
