@@ -788,7 +788,8 @@ pub fn declare_input_field(ctx: &mut DeclareCtx<'_, App, Msg>) {
     let field = Rect {
         x: area.x + PROMPT_WIDTH,
         width: area.width.saturating_sub(PROMPT_WIDTH),
-        y: area.bottom().saturating_sub(2),
+        // Between the two border rows (top border, input, bottom border).
+        y: area.bottom().saturating_sub(3),
         height: 1,
     };
     // Also undeclared while the slash menu is open: the menu's List must
@@ -903,12 +904,12 @@ pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme
         declare_modal(ctx);
     });
 
-    // The bottom band is three rows: the top border (───), the input line
-    // (❯ + field), the status line. The Block frames the prompt without a
-    // custom glyph strip.
+    // The bottom band is four rows: top border (───), the input line
+    // (❯ + field), the bottom border (───), the status line.
     let [transcript, bottom] =
-        Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(area);
-    let [border_top, input, status] = Layout::vertical([
+        Layout::vertical([Constraint::Min(1), Constraint::Length(4)]).areas(area);
+    let [border_top, input, border_bottom, status] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
@@ -919,13 +920,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme
     let border = Block::default()
         .borders(Borders::TOP)
         .border_type(BorderType::Plain);
-    frame.render_widget(
-        &border,
-        Rect {
-            height: 1,
-            ..border_top
-        },
-    );
+    for row in [border_top, border_bottom] {
+        frame.render_widget(&border, Rect { height: 1, ..row });
+    }
     render_status(frame, app, app.session_info.as_ref(), status);
     render_input(frame, app, input);
 }
@@ -959,8 +956,9 @@ fn declare_menu(ctx: &mut DeclareCtx<'_, App, Msg>) {
     let area = ctx.area();
     let band = Rect {
         x: area.x,
-        // 3 rows of bottom chrome (border, input, status) stay visible.
-        y: area.bottom().saturating_sub(3 + rows.len() as u16),
+        // 4 rows of bottom chrome (border, input, border, status) stay
+        // visible.
+        y: area.bottom().saturating_sub(4 + rows.len() as u16),
         width: area.width,
         height: rows.len() as u16,
     };

@@ -273,8 +273,8 @@ fn scrollbar_thumb_reaches_track_bottom_at_follow_mode() {
         .map(|i| Entry::Assistant(format!("line {i}")))
         .collect();
     let screen = screen_with(entries, 60, 24);
-    // The transcript pane is the top 21 rows (3 bottom rows are chrome).
-    let track = (0..21u16)
+    // The transcript pane is the top 20 rows (4 bottom rows are chrome).
+    let track = (0..20u16)
         .map(|y| {
             screen
                 .lines()

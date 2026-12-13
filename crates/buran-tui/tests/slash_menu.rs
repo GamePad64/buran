@@ -239,12 +239,13 @@ fn input_row_renders_prompt_and_text() {
         .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .unwrap();
     let backend = terminal.backend();
-    // The input row is second from the bottom: the prompt, the field's text.
+    // The input row sits between the two border lines (three rows up from
+    // the bottom: status, border, input).
     let row: String = (0..20)
         .map(|x| {
             backend
                 .buffer()
-                .cell((x, 3))
+                .cell((x, 2))
                 .map(|c| c.symbol())
                 .unwrap_or(" ")
         })
@@ -270,7 +271,7 @@ fn input_row_keeps_the_query_while_menu_is_open() {
         .map(|x| {
             backend
                 .buffer()
-                .cell((x, 3))
+                .cell((x, 2))
                 .map(|c| c.symbol())
                 .unwrap_or(" ")
         })
@@ -299,7 +300,7 @@ fn frozen_input_renders_while_modal_is_up() {
         .map(|x| {
             backend
                 .buffer()
-                .cell((x, 22))
+                .cell((x, 21))
                 .map(|c| c.symbol())
                 .unwrap_or(" ")
         })
