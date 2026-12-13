@@ -220,6 +220,22 @@ impl App {
         self.cursor = start;
     }
 
+    /// Deletes the word before the cursor (readline `backward-kill-word`):
+    /// first any trailing whitespace, then the non-whitespace run. No-op at
+    /// the line start.
+    fn kill_prev_word(&mut self) {
+        let before = &self.input[..self.cursor];
+        let non_word_end = before.trim_end().len();
+        let start = before[..non_word_end]
+            .char_indices()
+            .rev()
+            .find(|(_, ch)| ch.is_whitespace())
+            .map(|(i, ch)| i + ch.len_utf8())
+            .unwrap_or(0);
+        self.input.replace_range(start..self.cursor, "");
+        self.cursor = start;
+    }
+
     /// Moves the cursor one char left; no-op at the line start.
     fn cursor_left(&mut self) {
         if let Some(prev) = self.input[..self.cursor].chars().next_back() {
@@ -379,6 +395,21 @@ impl App {
                 }
                 self.push_user(&line);
                 Action::Submit(line)
+            }
+            // Ctrl+Backspace / Alt+Backspace = backward-kill-word. Some
+            // terminals deliver the modifiers on Backspace, others translate
+            // Ctrl+Backspace to Char('\x08') (and Alt+Backspace to Esc +
+            // that byte), so both encodings are matched. Must sit above the
+            // plain-Backspace arm, which otherwise matches every Backspace.
+            (m, KeyCode::Backspace)
+                if m.contains(KeyModifiers::CONTROL) || m.contains(KeyModifiers::ALT) =>
+            {
+                self.kill_prev_word();
+                Action::None
+            }
+            (KeyModifiers::CONTROL, KeyCode::Char('\x08')) => {
+                self.kill_prev_word();
+                Action::None
             }
             (_, KeyCode::Backspace) => {
                 self.delete_before_cursor();
@@ -763,6 +794,10 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    fn key_with(code: KeyCode, modifiers: KeyModifiers) -> KeyEvent {
+        KeyEvent::new(code, modifiers)
+    }
+
     #[test]
     fn left_right_move_cursor_within_input() {
         let mut app = App::default();
@@ -836,6 +871,35 @@ mod tests {
             Action::Submit(line) => assert_eq!(line, "hi"),
             _ => panic!("expected Submit"),
         }
+        assert_eq!(app.input, "");
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn ctrl_alt_backspace_kill_prev_word() {
+        let mut app = App::default();
+        for ch in "one two  ".chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+        app.on_key(key_with(KeyCode::Backspace, KeyModifiers::CONTROL));
+        assert_eq!(app.input, "one ");
+        app.on_key(key_with(KeyCode::Backspace, KeyModifiers::ALT));
+        assert_eq!(app.input, "");
+        // Cursor did not move past the (now shorter) buffer.
+        assert_eq!(app.cursor, 0);
+
+        // Some terminals encode Ctrl+Backspace as Char('\x08').
+        for ch in "ab cd".chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+        app.on_key(key_with(KeyCode::Char('\x08'), KeyModifiers::CONTROL));
+        assert_eq!(app.input, "ab ");
+    }
+
+    #[test]
+    fn kill_prev_word_at_start_is_noop() {
+        let mut app = App::default();
+        app.on_key(key_with(KeyCode::Backspace, KeyModifiers::CONTROL));
         assert_eq!(app.input, "");
         assert_eq!(app.cursor, 0);
     }
