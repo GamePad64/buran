@@ -57,6 +57,20 @@ pub struct PermissionQuestion {
 }
 
 impl PermissionQuestion {
+    /// A question for rendering tests: the answer channel goes nowhere.
+    /// Doc-hidden so it never surfaces as real API (the only legitimate
+    /// producer is the client's own question handling).
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn for_render_test(title: &str) -> Self {
+        let (tx, _rx) = oneshot::channel();
+        Self {
+            title: title.to_string(),
+            options: Vec::new(),
+            answer: Some(tx),
+        }
+    }
+
     pub(crate) fn new(
         title: String,
         options: Vec<PermissionOption>,

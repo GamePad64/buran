@@ -9,6 +9,7 @@
 //! invisible even though the protocol delivered them).
 
 use ratatui::{Terminal, backend::TestBackend};
+use ratcn::{Theme, runtime::Ratcn};
 
 use buran_tui::ui::{App, Entry};
 
@@ -20,9 +21,10 @@ fn screen_with(entries: Vec<Entry>, width: u16, height: u16) -> String {
         app.entries.push(entry);
     }
 
+    let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app))
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .expect("draw");
 
     let backend = terminal.backend();
@@ -93,9 +95,10 @@ fn follow_mode_reaches_the_bottom_of_wrapped_content() {
     app.entries.push(Entry::Assistant(long_line.clone()));
     app.entries.push(Entry::Assistant("[EndTurn]".into()));
 
+    let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(40, 10)).expect("test backend");
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app))
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .expect("draw");
 
     let backend = terminal.backend();
@@ -222,4 +225,42 @@ fn tool_call_output_goes_to_the_last_open_entry() {
         )
     });
     assert!(ok, "delta must attach to the open entry");
+}
+
+/// Task 5.5: while streaming, the status row shows a spinner glyph, and two
+/// successive frames (the tick advanced) show DIFFERENT glyphs — the
+/// spinner is alive, not a frozen character.
+#[test]
+fn streaming_spinner_glyph_differs_between_frames() {
+    let frames: Vec<String> = [0usize, 1]
+        .iter()
+        .map(|&tick| {
+            let mut app = App {
+                streaming: true,
+                spin_frame: tick,
+                ..App::default()
+            };
+            let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
+            let (width, height) = (40u16, 10u16);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("backend");
+            terminal
+                .draw(|frame| {
+                    buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark())
+                })
+                .expect("draw");
+            // The status row is the second-to-last row (transcript, status,
+            // input from the bottom).
+            (0..width)
+                .map(|x| {
+                    terminal
+                        .backend()
+                        .buffer()
+                        .cell((x, height - 2))
+                        .map(|c| c.symbol().to_string())
+                        .unwrap_or_else(|| " ".to_string())
+                })
+                .collect()
+        })
+        .collect();
+    assert_ne!(frames[0], frames[1], "spinner animated: {frames:?}");
 }

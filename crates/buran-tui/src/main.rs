@@ -11,6 +11,7 @@
 mod acp_client;
 mod diff;
 mod sessions;
+mod theme;
 mod ui;
 
 use anyhow::Context;
@@ -19,9 +20,11 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, read};
 use ratatui::crossterm::{execute, terminal};
+use std::io::Write;
 
 use acp_client::{AcpClient, ClientEvent, TurnHandle};
-use ui::App;
+use ratcn::runtime::Ratcn;
+use ui::{App, Msg, progress_escape};
 
 #[derive(Parser)]
 #[command(
@@ -63,8 +66,19 @@ async fn main() -> anyhow::Result<()> {
         )
         .try_init();
 
+    // The theme comes from the shared config ([tui] theme, global file
+    // with project override). Resolved before the terminal is taken over
+    // so a bad theme name fails like any other startup error, on stderr.
+    let theme = {
+        let cwd = std::env::current_dir().ok();
+        let config = buran::config::Config::load(cwd.as_deref(), |name| std::env::var(name).ok())
+            .context("failed to load config")?;
+        theme::resolve_theme(config.tui.theme.as_deref())
+            .map_err(|e| anyhow::anyhow!("failed to resolve [tui] theme: {e}"))?
+    };
+
     let mut terminal = setup_terminal().context("failed to enter TUI mode")?;
-    let result = run_app(&mut terminal, &cli.agent, cli.resume, cli.fork).await;
+    let result = run_app(&mut terminal, &theme, &cli.agent, cli.resume, cli.fork).await;
     restore_terminal(&mut terminal)?;
 
     result
@@ -88,31 +102,55 @@ enum Step {
 
 async fn run_app(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    theme: &ratcn::Theme,
     agent_command: &str,
     resume: Option<String>,
     fork: Option<String>,
 ) -> anyhow::Result<()> {
     let client = AcpClient::spawn(agent_command, resume, fork).await?;
     let mut app = App::default();
+    // The ratcn component runtime and its theme live beside the app state;
+    // the input line is a ratcn TextArea whose edits arrive as messages.
+    let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
     let (key_tx, mut key_rx) = tokio::sync::mpsc::channel::<Event>(32);
     spawn_key_reader(key_tx);
 
     // The in-flight turn, if any.
     let mut turn: Option<TurnHandle> = None;
+    // Last frame's streaming state, for OSC 9;4 edge emission (the escape
+    // goes out only on a transition, not every redraw).
+    let mut last_streaming = app.streaming;
 
     loop {
         // Draw before blocking on anything: the first frame, and any
         // state change from the previous loop iteration, hit the screen
         // before the next event.
+        // Animate the spinner before drawing: while streaming, every loop
+        // iteration (any event or turn completion) yields the next glyph.
+        if app.streaming {
+            app.spin_frame = app.spin_frame.wrapping_add(1);
+        }
         terminal
-            .draw(|frame| ui::draw(frame, &mut app))
+            .draw(|frame| ui::draw(frame, &mut app, &mut ratcn, theme))
             .context("draw failed")?;
+
+        // OSC 9;4 edge emission, after the frame so the escape never
+        // interleaves with a partial ratatui diff. crossterm's execute!
+        // writes straight to stdout — safe here: the TUI owns the terminal,
+        // and the write lands between complete frames.
+        if app.streaming != last_streaming {
+            let session = client.current_session_id().map(|s| s.to_string());
+            let escape = progress_escape(app.streaming, session.as_deref());
+            let _ = std::io::stdout().write_all(escape.as_bytes());
+            let _ = std::io::stdout().flush();
+            last_streaming = app.streaming;
+        }
 
         let step = tokio::select! {
             // Keyboard: quit, edit the input, submit a line, answer the
             // modal, cancel the turn.
             event = key_rx.recv() => match event {
-                Some(Event::Key(key)) => on_key(&mut app, &client, key),
+                Some(Event::Key(key)) => on_key(&mut app, &mut ratcn, &client, key),
                 // Channel closed (reader died) or non-key event: keep
                 // going; non-key events just trigger the redraw above.
                 Some(_) => Step::Continue,
@@ -204,11 +242,18 @@ async fn run_app(
                 app.picker = Some(ui::Picker {
                     rows: catalog.rows,
                     hidden: catalog.hidden,
-                    selected: 0,
+                    ..ui::Picker::default()
                 });
             }
             Step::SwitchSession(id) => {
                 switch_with_rollback(terminal, &client, &mut app, &mut turn, &id).await;
+                // The terminal tab now names the session that just became
+                // active (OSC 0; a failed switch rolled back, so name what
+                // the client actually points at).
+                let session = client.current_session_id().map(|s| s.to_string());
+                let escape = progress_escape(app.streaming, session.as_deref());
+                let _ = std::io::stdout().write_all(escape.as_bytes());
+                let _ = std::io::stdout().flush();
             }
         }
     }
@@ -244,7 +289,7 @@ async fn switch_with_rollback(
         Ok(_) => {
             // Replay arrives through next_event in the main loop; nothing
             // else to do here. The draft input is gone by design.
-            app.input.clear();
+            app.clear_input();
         }
         Err(error) => {
             // Roll the view and the client back to the session that works.
@@ -263,11 +308,11 @@ async fn switch_with_rollback(
 /// are consumed inside `App::on_key` / checked before this arm via
 /// `can_cancel`). Submissions pass through as `Step::Submit` so the loop
 /// can start the turn; everything else mutates `app` in place.
-fn on_key(app: &mut App, _client: &AcpClient, key: KeyEvent) -> Step {
+fn on_key(app: &mut App, ratcn: &mut Ratcn<App, Msg>, _client: &AcpClient, key: KeyEvent) -> Step {
     if key.code == KeyCode::Esc && app.can_cancel() {
         return Step::Cancel;
     }
-    match app.on_key(key) {
+    match app.on_key(ratcn, key) {
         ui::Action::Submit(line) => Step::Submit(line),
         ui::Action::Quit => Step::Quit,
         ui::Action::OpenPicker => Step::OpenPicker,
