@@ -5,6 +5,5 @@
 
 pub mod acp_client;
 pub mod diff;
-pub mod input_line;
 pub mod sessions;
 pub mod ui;

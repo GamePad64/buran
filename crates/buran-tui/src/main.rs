@@ -10,7 +10,6 @@
 
 mod acp_client;
 mod diff;
-mod input_line;
 mod sessions;
 mod ui;
 
@@ -98,8 +97,7 @@ async fn run_app(
     let client = AcpClient::spawn(agent_command, resume, fork).await?;
     let mut app = App::default();
     // The ratcn component runtime and its theme live beside the app state;
-    // components are declared in later tasks, so nothing routes through
-    // them yet.
+    // the input line is a ratcn TextArea whose edits arrive as messages.
     let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
     let theme = Theme::default_dark();
     let (key_tx, mut key_rx) = tokio::sync::mpsc::channel::<Event>(32);
@@ -120,7 +118,7 @@ async fn run_app(
             // Keyboard: quit, edit the input, submit a line, answer the
             // modal, cancel the turn.
             event = key_rx.recv() => match event {
-                Some(Event::Key(key)) => on_key(&mut app, &client, key),
+                Some(Event::Key(key)) => on_key(&mut app, &mut ratcn, &client, key),
                 // Channel closed (reader died) or non-key event: keep
                 // going; non-key events just trigger the redraw above.
                 Some(_) => Step::Continue,
@@ -248,7 +246,7 @@ async fn switch_with_rollback(
         Ok(_) => {
             // Replay arrives through next_event in the main loop; nothing
             // else to do here. The draft input is gone by design.
-            app.line.clear();
+            app.clear_input();
         }
         Err(error) => {
             // Roll the view and the client back to the session that works.
@@ -267,11 +265,11 @@ async fn switch_with_rollback(
 /// are consumed inside `App::on_key` / checked before this arm via
 /// `can_cancel`). Submissions pass through as `Step::Submit` so the loop
 /// can start the turn; everything else mutates `app` in place.
-fn on_key(app: &mut App, _client: &AcpClient, key: KeyEvent) -> Step {
+fn on_key(app: &mut App, ratcn: &mut Ratcn<App, Msg>, _client: &AcpClient, key: KeyEvent) -> Step {
     if key.code == KeyCode::Esc && app.can_cancel() {
         return Step::Cancel;
     }
-    match app.on_key(key) {
+    match app.on_key(ratcn, key) {
         ui::Action::Submit(line) => Step::Submit(line),
         ui::Action::Quit => Step::Quit,
         ui::Action::OpenPicker => Step::OpenPicker,

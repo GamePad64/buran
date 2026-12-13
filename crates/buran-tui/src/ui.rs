@@ -8,10 +8,16 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratcn::TextArea;
+use ratcn::TextAreaState;
 use ratcn::Theme;
-use ratcn::runtime::Ratcn;
+use ratcn::runtime::{self, ChildId, DeclareCtx, EventResult, FocusState, Ratcn};
+use ratcn::text_edit::{CursorMove, WrapMode};
 
 use crate::acp_client::{Answer, PermissionQuestion};
+
+/// Width of the "you: " prompt, which sits left of the field ratcn paints.
+const PROMPT_WIDTH: u16 = 5;
 
 /// How the transcript is split into entries.
 pub enum Entry {
@@ -32,7 +38,10 @@ pub enum Entry {
     },
 }
 
-/// What a key press means to the app loop.
+/// What a key press means to the app loop. Since Task 2 the input line is
+/// a ratcn `TextArea`, so editing is the runtime's job and these cover only
+/// the app-level outcomes; `None` is spelled [`Msg::Noop`].
+#[derive(Debug)]
 pub enum Action {
     /// Append the typed line to the transcript and send it.
     Submit(String),
@@ -76,14 +85,19 @@ pub struct CommandRow {
     pub description: String,
 }
 
-/// Whole UI state: transcript, input buffer + cursor, pending permission
-/// question, scroll offset (`None` = stick to bottom), turn status, the
-/// picker overlay when open, and the command registry + menu state.
+/// Whole UI state: transcript, the multi-line input (a ratcn
+/// [`TextAreaState`]), pending permission question, scroll offset (`None`
+/// = stick to bottom), turn status, the picker overlay when open, and the
+/// command registry + menu state.
 #[derive(Default)]
 pub struct App {
     pub entries: Vec<Entry>,
-    /// The editable input line (buffer + cursor + edit operations).
-    pub line: crate::input_line::InputLine,
+    /// The editable input line, owned by ratcn's TextArea component: the
+    /// runtime edits it and reports each new state via [`Msg::InputChanged`].
+    pub input_state: TextAreaState,
+    /// The ratcn-held focus path. Empty/default = the runtime picks the
+    /// first focusable component, which is the input line.
+    pub focus: FocusState,
     /// `Some` while the agent awaits a permission answer.
     pub question: Option<PermissionQuestion>,
     /// Manual scroll offset from the bottom; `None` follows the tail.
@@ -105,7 +119,8 @@ impl App {
         if self.menu_selected.is_none() {
             return Vec::new();
         }
-        let Some(query) = self.line.input.strip_prefix('/') else {
+        let input = self.submitted_text();
+        let Some(query) = input.strip_prefix('/') else {
             return Vec::new();
         };
         self.commands
@@ -113,6 +128,33 @@ impl App {
             .filter(|c| c.name.starts_with(query))
             .cloned()
             .collect()
+    }
+
+    /// The text to submit: the input's lines, joined the way a turn reads
+    /// them (a multi-line input submits as one message with embedded
+    /// newlines).
+    pub fn submitted_text(&self) -> String {
+        self.input_state.value()
+    }
+
+    /// Whether a ratcn editor selection is active. The Ctrl+C handler
+    /// copies a selection instead of quitting.
+    fn has_selection(&self) -> bool {
+        self.input_state
+            .editor()
+            .selection_range()
+            .is_some_and(|(from, to)| from != to)
+    }
+
+    /// Replaces the input text (session switch drops the draft; a future
+    /// compaction or preset would fill it).
+    pub fn set_input(&mut self, text: &str) {
+        self.input_state = TextAreaState::new(text);
+    }
+
+    /// Clears the input.
+    pub fn clear_input(&mut self) {
+        self.input_state = TextAreaState::default();
     }
 
     /// Whether turn cancellation is available: a turn is streaming AND
@@ -196,9 +238,12 @@ impl App {
         self.scroll = None;
     }
 
-    /// Maps a key press to an action. While the permission modal is up it
-    /// captures y/n/Esc; otherwise input keys edit the buffer.
-    pub fn on_key(&mut self, key: KeyEvent) -> Action {
+    /// Maps a key press to an action. Global keys are intercepted first
+    /// (the permission modal, the picker, quit, submit, the slash menu);
+    /// everything else routes through `ratcn`, which edits the input line
+    /// (readline keys: Ctrl+W, Alt+Backspace, Ctrl+K, Home/End, arrows)
+    /// and returns the new state as a message this method applies.
+    pub fn on_key(&mut self, ratcn: &mut Ratcn<App, Msg>, key: KeyEvent) -> Action {
         if let Some(question) = self.question.as_mut() {
             let outcome = match key.code {
                 KeyCode::Char('y') | KeyCode::Char('Y') => {
@@ -249,150 +294,135 @@ impl App {
             };
         }
 
-        match (key.modifiers, key.code) {
-            (m, KeyCode::Char('c')) if m.contains(KeyModifiers::CONTROL) => Action::Quit,
-            (m, KeyCode::Char('q')) if m.contains(KeyModifiers::CONTROL) => Action::Quit,
-            // Picker opens only when idle: a switch mid-turn would race the
-            // in-flight prompt (and ACP prompt/stop semantics are not worth
-            // untangling for v1 of the picker). The status line says so.
-            (m, KeyCode::Char('r')) if m.contains(KeyModifiers::CONTROL) => {
-                if self.streaming {
-                    return Action::None;
-                }
+        // Ctrl+C: a selection in the input is a COPY request (ratcn's
+        // field routes Ctrl+C itself and copies, without ending the
+        // selection) — quit only when the clipboard stays empty.
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            if self.has_selection() {
+                self.apply_ratcn(ratcn, key);
+                return Action::None;
+            }
+            return Action::Quit;
+        }
+        if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return Action::Quit;
+        }
+        // Picker opens only when idle: a switch mid-turn would race the
+        // in-flight prompt (and ACP prompt/stop semantics are not worth
+        // untangling for v1 of the picker). The status line says so.
+        if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return if self.streaming {
+                Action::None
+            } else {
                 Action::OpenPicker
-            }
-            // Slash menu: '/' opens it (empty query = all commands), Tab
-            // completes the selected row into the input, Esc closes. The
-            // menu only ever shows rows matching the current `/query`, so
-            // Enter falls through to submit — a narrowed menu submits the
-            // completed command line as-is.
-            (_, KeyCode::Char('/'))
-                if self.menu_selected.is_none()
-                    && self.line.input.is_empty()
-                    && !self.commands.is_empty() =>
-            {
-                self.line.insert_char('/');
-                self.menu_selected = Some(0);
-                Action::None
-            }
-            (_, KeyCode::Char(ch)) if self.menu_selected.is_some() => {
-                self.line.insert_char(ch);
-                // Typing narrows the rows; keep the selection in range.
-                let rows = self.menu_rows_filtered().len();
-                if let Some(selected) = self.menu_selected.as_mut() {
-                    *selected = (*selected).min(rows.saturating_sub(1));
-                }
-                // A query that matches nothing closes the menu.
-                if rows == 0 {
-                    self.menu_selected = None;
-                }
-                Action::None
-            }
-            (_, KeyCode::Tab) if self.menu_selected.is_some() => {
-                let rows = self.menu_rows_filtered();
-                if let Some(selected) = self.menu_selected
-                    && let Some(row) = rows.get(selected)
-                {
-                    self.line.input = format!("/{}", row.name);
-                    self.line.cursor = self.line.input.len();
-                }
-                self.menu_selected = None;
-                Action::None
-            }
-            (_, KeyCode::Up) if self.menu_selected.is_some() => {
-                if let Some(selected) = self.menu_selected.as_mut() {
-                    *selected = selected.saturating_sub(1);
-                }
-                Action::None
-            }
-            (_, KeyCode::Down) if self.menu_selected.is_some() => {
-                let rows = self.menu_rows_filtered().len();
-                if let Some(selected) = self.menu_selected.as_mut() {
-                    *selected = (*selected + 1).min(rows.saturating_sub(1));
-                }
-                Action::None
-            }
-            (_, KeyCode::Esc) if self.menu_selected.is_some() => {
-                self.menu_selected = None;
-                Action::None
-            }
-            (_, KeyCode::Backspace) if self.menu_selected.is_some() => {
-                self.line.delete_before_cursor();
-                if !self.line.input.starts_with('/') {
-                    self.menu_selected = None;
-                }
-                Action::None
-            }
-            // Alt+Enter inserts a newline (multi-line input); plain Enter
-            // below submits. Must sit above the submit arm.
-            (m, KeyCode::Enter) if m.contains(KeyModifiers::ALT) => {
-                self.line.insert_char('\n');
-                // A newline after '/' can't be a slash command query anymore.
-                if self.menu_selected.is_some() {
-                    self.menu_selected = None;
-                }
-                Action::None
-            }
-            (_, KeyCode::Enter) => {
-                let line = self.line.take_input();
-                self.menu_selected = None;
-                if line == ":quit" {
-                    return Action::Quit;
-                }
-                if line.is_empty() {
+            };
+        }
+
+        // Slash menu: '/' opens it (empty query = all commands), Tab
+        // completes the selected row into the input, Esc closes. The
+        // menu only ever shows rows matching the current `/query`, so
+        // Enter falls through to submit — a narrowed menu submits the
+        // completed command line as-is.
+        if key.code == KeyCode::Char('/')
+            && self.menu_selected.is_none()
+            && self.submitted_text().is_empty()
+            && !self.commands.is_empty()
+        {
+            self.apply_ratcn(ratcn, key);
+            self.menu_selected = Some(0);
+            return Action::None;
+        }
+        if self.menu_selected.is_some() {
+            match key.code {
+                KeyCode::Char(_) => {
+                    self.apply_ratcn(ratcn, key);
+                    // Typing narrows the rows; keep the selection in range.
+                    let rows = self.menu_rows_filtered().len();
+                    if let Some(selected) = self.menu_selected.as_mut() {
+                        *selected = (*selected).min(rows.saturating_sub(1));
+                    }
+                    // A query that matches nothing closes the menu.
+                    if rows == 0 {
+                        self.menu_selected = None;
+                    }
                     return Action::None;
                 }
-                self.push_user(&line);
-                Action::Submit(line)
+                KeyCode::Tab => {
+                    let rows = self.menu_rows_filtered();
+                    if let Some(selected) = self.menu_selected
+                        && let Some(row) = rows.get(selected)
+                    {
+                        self.set_input(&format!("/{}", row.name));
+                    }
+                    self.menu_selected = None;
+                    return Action::None;
+                }
+                KeyCode::Up => {
+                    if let Some(selected) = self.menu_selected.as_mut() {
+                        *selected = selected.saturating_sub(1);
+                    }
+                    return Action::None;
+                }
+                KeyCode::Down => {
+                    let rows = self.menu_rows_filtered().len();
+                    if let Some(selected) = self.menu_selected.as_mut() {
+                        *selected = (*selected + 1).min(rows.saturating_sub(1));
+                    }
+                    return Action::None;
+                }
+                KeyCode::Esc => {
+                    self.menu_selected = None;
+                    return Action::None;
+                }
+                KeyCode::Backspace => {
+                    self.apply_ratcn(ratcn, key);
+                    if !self.submitted_text().starts_with('/') {
+                        self.menu_selected = None;
+                    }
+                    return Action::None;
+                }
+                // Alt+Enter inserts a newline (multi-line input); a newline
+                // after '/' can't be a slash command query anymore.
+                KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
+                    self.apply_ratcn(ratcn, key);
+                    self.menu_selected = None;
+                    return Action::None;
+                }
+                _ => {}
             }
-            // Ctrl+W = readline `unix-word-rubout`; same word deletion as
-            // Ctrl/Alt+Backspace below.
-            (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
-                self.line.kill_prev_word();
-                Action::None
+        }
+
+        // Plain Enter submits (with the slash menu closed: the menu only
+        // ever shows rows matching the `/query`, so the line is already
+        // the completed command).
+        if key.code == KeyCode::Enter && !key.modifiers.contains(KeyModifiers::ALT) {
+            let line = self.submitted_text();
+            self.clear_input();
+            self.menu_selected = None;
+            if line == ":quit" {
+                return Action::Quit;
             }
-            // Ctrl+Backspace / Alt+Backspace = backward-kill-word. Some
-            // terminals deliver the modifiers on Backspace, others translate
-            // Ctrl+Backspace to Char('\x08') (and Alt+Backspace to Esc +
-            // that byte), so both encodings are matched. Must sit above the
-            // plain-Backspace arm, which otherwise matches every Backspace.
-            (m, KeyCode::Backspace)
-                if m.contains(KeyModifiers::CONTROL) || m.contains(KeyModifiers::ALT) =>
-            {
-                self.line.kill_prev_word();
-                Action::None
+            if line.is_empty() {
+                return Action::None;
             }
-            (KeyModifiers::CONTROL, KeyCode::Char('\x08')) => {
-                self.line.kill_prev_word();
-                Action::None
-            }
-            (_, KeyCode::Backspace) => {
-                self.line.delete_before_cursor();
-                Action::None
-            }
-            // Arrow keys move the edit cursor within the input line; the
-            // slash menu navigates with Up/Down only, so Left/Right stay
-            // free for text editing even while the menu is open.
-            (_, KeyCode::Left) => {
-                self.line.cursor_left();
-                Action::None
-            }
-            (_, KeyCode::Right) => {
-                self.line.cursor_right();
-                Action::None
-            }
-            // Home/End jump to the line boundaries (readline parity:
-            // without them a multi-line typo fix means holding an arrow).
-            (_, KeyCode::Home) => {
-                self.line.cursor = 0;
-                Action::None
-            }
-            (_, KeyCode::End) => {
-                self.line.cursor = self.line.input.len();
-                Action::None
-            }
-            // PageUp/PageDown scroll the transcript away from the tail;
-            // newly appended content resets to follow mode.
+            self.push_user(&line);
+            return Action::Submit(line);
+        }
+
+        // Ctrl+Backspace = backward-kill-word. Alt+Backspace and Ctrl+W
+        // are editor bindings ratcn consumes; Ctrl+Backspace is not (the
+        // editor binds Backspace only without Ctrl), and some terminals
+        // translate it to Char('\x08') — both spellings are handled here.
+        if (key.code == KeyCode::Backspace && key.modifiers.contains(KeyModifiers::CONTROL))
+            || (key.code == KeyCode::Char('\x08') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            self.kill_prev_word();
+            return Action::None;
+        }
+
+        // Transcript scroll stays app-level: PageUp/PageDown also bound in
+        // the editor, but the transcript owns them in buran-tui.
+        match (key.modifiers, key.code) {
             (m, KeyCode::PageUp) if m.is_empty() => {
                 self.scroll = Some(self.scroll.unwrap_or(0).saturating_add(5));
                 Action::None
@@ -407,33 +437,103 @@ impl App {
                     Action::None
                 }
             },
-            (_, KeyCode::Char(ch)) => {
-                self.line.insert_char(ch);
+            _ => {
+                self.apply_ratcn(ratcn, key);
                 Action::None
             }
-            _ => Action::None,
         }
+    }
+
+    /// Routes one key through the ratcn runtime's retained surface and
+    /// applies the messages it emits (the new input state, focus moves).
+    fn apply_ratcn(&mut self, ratcn: &mut Ratcn<App, Msg>, key: KeyEvent) {
+        // A crossterm key converts into the runtime's own vocabulary via
+        // `ct::Event` (only the whole crossterm event has a TryFrom for
+        // `Event`); a release or an unrepresentable chord routes nowhere.
+        let event = runtime::Event::try_from(ratatui::crossterm::event::Event::Key(key));
+        let Ok(event) = event else {
+            return;
+        };
+        let result = ratcn.handle_event(event, self);
+        if let EventResult::Emit(msg) = result {
+            self.update(msg);
+        }
+    }
+
+    /// Applies one runtime message. The message type is deliberately
+    /// narrow (input + focus): the transcript, the picker, and the modal
+    /// stay app-owned.
+    pub fn update(&mut self, msg: Msg) {
+        match msg {
+            Msg::InputChanged(state) => self.input_state = state,
+            Msg::FocusMoved(focus) => self.focus = focus,
+            Msg::Noop => {}
+        }
+    }
+
+    /// readline `unix-word-rubout` on the ratcn editor, for the
+    /// Ctrl+Backspace spellings the editor does not bind.
+    fn kill_prev_word(&mut self) {
+        let mut editor = self.input_state.editor().clone();
+        editor.move_cursor(CursorMove::WordEnd);
+        editor.delete_word();
+        self.input_state = TextAreaState::from_editor(editor);
     }
 }
 
-/// Messages the ratcn component runtime can emit. Components are declared
-/// in later tasks; only the placeholder exists at this stage, so `Noop`
-/// has no producer yet (until then it is deliberately allowed dead).
+/// Messages the ratcn component runtime can emit. The input line is a
+/// ratcn `TextArea` (Task 2), so each edit arrives as a new
+/// [`TextAreaState`]; the picker, the modal, and the transcript stay
+/// app-owned and never produce messages.
 #[derive(Clone, Debug)]
-#[allow(dead_code)]
 pub enum Msg {
+    /// The input text, cursor, or selection changed; store the state.
+    InputChanged(TextAreaState),
+    /// Focus moved (Tab, mouse click, runtime auto-resolution). Produced
+    /// once a later task binds `Ratcn::focus`; deliberately allowed dead
+    /// until then.
+    #[allow(dead_code)]
+    FocusMoved(FocusState),
+    /// Nothing to do (deliberately kept: the placeholder from Task 1).
+    #[allow(dead_code)]
     Noop,
 }
 
-/// Renders one frame. The ratcn runtime declares the frame first (no
-/// components yet — they arrive in later tasks); transcript/status/input
-/// then paint as plain ratatui widgets as before, so visuals are
-/// unchanged at this stage.
+/// Declares the input field on the bottom row, right of the prompt cells.
+/// Public: the integration tests declare the same tree to route keys.
+/// Shared by `draw` and the tests' key-routing helper so both describe the
+/// same tree — routing needs the declared surface, editing keys are
+/// answered against it.
+pub fn declare_input_field(ctx: &mut DeclareCtx<'_, App, Msg>) {
+    let area = ctx.area();
+    let field = Rect {
+        x: area.x + PROMPT_WIDTH,
+        width: area.width.saturating_sub(PROMPT_WIDTH),
+        y: area.bottom().saturating_sub(1),
+        height: 1,
+    };
+    if ctx.state().question.is_none() {
+        ctx.component(
+            ChildId::Static("input"),
+            TextArea::new()
+                .value(|app: &App| &app.input_state, Msg::InputChanged)
+                .wrap_mode(WrapMode::None),
+            field,
+        );
+    }
+}
+
+/// Renders one frame. The ratcn runtime declares the frame first — the
+/// input line as a [`TextArea`] bound to [`App::input_state`] — then
+/// transcript/status/menu paint as plain ratatui widgets as before.
 pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme: &Theme) {
     let area = frame.area();
-    ratcn.render(frame, area, app, theme, |_ctx| {
-        // Components are declared in later tasks; nothing yet.
-    });
+    // The same three-row band as before: the runtime paints the field on
+    // the input row (minus the prompt cells), transcript/status/menu stay
+    // plain ratatui widgets painted after — with one exception: when the
+    // permission modal is up, the field is re-declared disabled so the
+    // frozen prompt in `render_input` paints over it unchallenged.
+    ratcn.render(frame, area, app, theme, declare_input_field);
 
     // When the slash menu is open, reserve one line per filtered row (the
     // registry can hold many commands — a fixed 2-row band silently hid
@@ -619,6 +719,10 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
 }
 
 fn render_input(frame: &mut Frame, app: &App, area: Rect) {
+    // The prompt, then the live text (the field ratcn painted on the same
+    // row) — or, while the permission modal owns the keyboard, the text
+    // frozen in dim gray: the field is not declared at all that frame, and
+    // the draft must not vanish under the user.
     let blocked = app.question.is_some();
     let style = if blocked {
         Style::default().fg(Color::DarkGray)
@@ -628,27 +732,7 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect) {
     let mut spans = vec![Span::styled("you: ", Style::default().fg(Color::Cyan))];
     if blocked {
         // The modal owns the keyboard; no edit cursor is shown.
-        spans.push(Span::styled(String::new(), style));
-    } else {
-        // The cursor is drawn at its true position: reversed highlight on
-        // the char under it, or a caret block past the end of the line.
-        let cursor = app.line.cursor.min(app.line.input.len());
-        spans.push(Span::styled(app.line.input[..cursor].to_string(), style));
-        match app.line.input[cursor..].chars().next() {
-            Some(ch) => {
-                spans.push(Span::styled(
-                    ch.to_string(),
-                    style.add_modifier(Modifier::REVERSED),
-                ));
-                spans.push(Span::styled(
-                    app.line.input[cursor + ch.len_utf8()..].to_string(),
-                    style,
-                ));
-            }
-            None => {
-                spans.push(Span::styled("▏", Style::default().fg(Color::Cyan)));
-            }
-        }
+        spans.push(Span::styled(app.submitted_text(), style));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
@@ -796,158 +880,204 @@ mod tests {
         KeyEvent::new(code, modifiers)
     }
 
-    #[test]
-    fn left_right_move_cursor_within_input() {
-        let mut app = App::default();
-        for ch in "abc".chars() {
-            app.on_key(key(KeyCode::Char(ch)));
+    /// Routes one key through the runtime path, the way `main.rs` does:
+    /// declare the tree into a scratch buffer (`render_into` — routing
+    /// needs a retained surface, and the tests have no terminal), then
+    /// `on_key` + `update`.
+    fn send_key(app: &mut App, ratcn: &mut Ratcn<App, Msg>, key: KeyEvent) -> Action {
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        let theme = Theme::default_dark();
+        ratcn.render_into(&mut buffer, area, app, &theme, declare_input_field);
+        app.on_key(ratcn, key)
+    }
+
+    /// Types `text` one char per key on the runtime path.
+    fn type_text(app: &mut App, ratcn: &mut Ratcn<App, Msg>, text: &str) {
+        for ch in text.chars() {
+            send_key(app, ratcn, key(KeyCode::Char(ch)));
         }
-        assert_eq!(app.line.input, "abc");
-        assert_eq!(app.line.cursor, 3);
-
-        app.on_key(key(KeyCode::Left));
-        app.on_key(key(KeyCode::Left));
-        assert_eq!(app.line.cursor, 1);
-
-        app.on_key(key(KeyCode::Char('X')));
-        assert_eq!(app.line.input, "aXbc");
-        assert_eq!(app.line.cursor, 2);
-
-        // Clamped at both ends: no panic, no wraparound.
-        app.on_key(key(KeyCode::Left));
-        app.on_key(key(KeyCode::Left));
-        app.on_key(key(KeyCode::Left));
-        assert_eq!(app.line.cursor, 0);
-        app.on_key(key(KeyCode::Right));
-        app.on_key(key(KeyCode::Right));
-        app.on_key(key(KeyCode::Right));
-        app.on_key(key(KeyCode::Right));
-        assert_eq!(app.line.cursor, app.line.input.len());
     }
 
     #[test]
-    fn backspace_deletes_before_cursor() {
+    fn typing_and_submit_on_the_runtime_path() {
         let mut app = App::default();
-        for ch in "ab".chars() {
-            app.on_key(key(KeyCode::Char(ch)));
-        }
-        app.on_key(key(KeyCode::Left));
-        app.on_key(key(KeyCode::Backspace));
-        assert_eq!(app.line.input, "b");
-        assert_eq!(app.line.cursor, 0);
-        // At the start of the line Backspace is a no-op.
-        app.on_key(key(KeyCode::Backspace));
-        assert_eq!(app.line.input, "b");
-        assert_eq!(app.line.cursor, 0);
-    }
-
-    #[test]
-    fn cursor_is_multibyte_safe() {
-        let mut app = App::default();
-        for ch in "абв".chars() {
-            app.on_key(key(KeyCode::Char(ch)));
-        }
-        assert_eq!(app.line.cursor, 6); // 3 chars × 2 bytes
-        app.on_key(key(KeyCode::Left));
-        assert_eq!(app.line.cursor, 4);
-        app.on_key(key(KeyCode::Backspace));
-        assert_eq!(app.line.input, "ав");
-        assert_eq!(app.line.cursor, 2);
-        app.on_key(key(KeyCode::Char('ы')));
-        assert_eq!(app.line.input, "аыв");
-        assert_eq!(app.line.cursor, 4);
-    }
-
-    #[test]
-    fn submit_resets_cursor_with_buffer() {
-        let mut app = App::default();
-        for ch in "hi".chars() {
-            app.on_key(key(KeyCode::Char(ch)));
-        }
-        app.on_key(key(KeyCode::Left));
-        match app.on_key(key(KeyCode::Enter)) {
+        let mut ratcn = Ratcn::new();
+        type_text(&mut app, &mut ratcn, "hi");
+        assert_eq!(app.submitted_text(), "hi");
+        send_key(&mut app, &mut ratcn, key(KeyCode::Left));
+        match send_key(&mut app, &mut ratcn, key(KeyCode::Enter)) {
             Action::Submit(line) => assert_eq!(line, "hi"),
-            _ => panic!("expected Submit"),
+            other => panic!("expected Submit, got {other:?}"),
         }
-        assert_eq!(app.line.input, "");
-        assert_eq!(app.line.cursor, 0);
+        assert_eq!(app.submitted_text(), "");
     }
 
     #[test]
-    fn alt_enter_inserts_newline_plain_enter_submits() {
+    fn textarea_alt_enter_inserts_newline() {
         let mut app = App::default();
-        for ch in "one".chars() {
-            app.on_key(key(KeyCode::Char(ch)));
-        }
-        app.on_key(key_with(KeyCode::Enter, KeyModifiers::ALT));
-        for ch in "two".chars() {
-            app.on_key(key(KeyCode::Char(ch)));
-        }
-        assert_eq!(app.line.input, "one\ntwo");
-        assert_eq!(app.line.cursor, "one\ntwo".len());
+        let mut ratcn = Ratcn::new();
+        type_text(&mut app, &mut ratcn, "one");
+        send_key(
+            &mut app,
+            &mut ratcn,
+            key_with(KeyCode::Enter, KeyModifiers::ALT),
+        );
+        type_text(&mut app, &mut ratcn, "two");
+        assert_eq!(app.submitted_text(), "one\ntwo");
 
-        match app.on_key(key(KeyCode::Enter)) {
+        match send_key(&mut app, &mut ratcn, key(KeyCode::Enter)) {
             Action::Submit(line) => assert_eq!(line, "one\ntwo"),
-            _ => panic!("expected Submit"),
+            other => panic!("expected Submit, got {other:?}"),
         }
-        assert_eq!(app.line.input, "");
-        assert_eq!(app.line.cursor, 0);
+        assert_eq!(app.submitted_text(), "");
     }
 
     #[test]
-    fn ctrl_w_kills_prev_word() {
+    fn textarea_ctrl_w_kills_prev_word() {
         let mut app = App::default();
-        for ch in "one two  ".chars() {
-            app.on_key(key(KeyCode::Char(ch)));
-        }
-        app.on_key(key_with(KeyCode::Char('w'), KeyModifiers::CONTROL));
-        assert_eq!(app.line.input, "one ");
-        app.on_key(key_with(KeyCode::Char('w'), KeyModifiers::CONTROL));
-        assert_eq!(app.line.input, "");
-        assert_eq!(app.line.cursor, 0);
+        let mut ratcn = Ratcn::new();
+        type_text(&mut app, &mut ratcn, "one two  ");
+        send_key(
+            &mut app,
+            &mut ratcn,
+            key_with(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.submitted_text(), "one ");
+        send_key(
+            &mut app,
+            &mut ratcn,
+            key_with(KeyCode::Char('w'), KeyModifiers::CONTROL),
+        );
+        assert_eq!(app.submitted_text(), "");
     }
 
     #[test]
-    fn ctrl_alt_backspace_kill_prev_word() {
+    fn alt_backspace_kills_prev_word() {
         let mut app = App::default();
-        for ch in "one two  ".chars() {
-            app.on_key(key(KeyCode::Char(ch)));
-        }
-        app.on_key(key_with(KeyCode::Backspace, KeyModifiers::CONTROL));
-        assert_eq!(app.line.input, "one ");
-        app.on_key(key_with(KeyCode::Backspace, KeyModifiers::ALT));
-        assert_eq!(app.line.input, "");
-        // Cursor did not move past the (now shorter) buffer.
-        assert_eq!(app.line.cursor, 0);
-
-        // Some terminals encode Ctrl+Backspace as Char('\x08').
-        for ch in "ab cd".chars() {
-            app.on_key(key(KeyCode::Char(ch)));
-        }
-        app.on_key(key_with(KeyCode::Char('\x08'), KeyModifiers::CONTROL));
-        assert_eq!(app.line.input, "ab ");
+        let mut ratcn = Ratcn::new();
+        type_text(&mut app, &mut ratcn, "one two  ");
+        send_key(
+            &mut app,
+            &mut ratcn,
+            key_with(KeyCode::Backspace, KeyModifiers::ALT),
+        );
+        assert_eq!(app.submitted_text(), "one ");
     }
 
     #[test]
-    fn kill_prev_word_at_start_is_noop() {
+    fn ctrl_backspace_kills_prev_word() {
         let mut app = App::default();
-        app.on_key(key_with(KeyCode::Backspace, KeyModifiers::CONTROL));
-        assert_eq!(app.line.input, "");
-        assert_eq!(app.line.cursor, 0);
+        let mut ratcn = Ratcn::new();
+        type_text(&mut app, &mut ratcn, "one two");
+        send_key(
+            &mut app,
+            &mut ratcn,
+            key_with(KeyCode::Backspace, KeyModifiers::CONTROL),
+        );
+        // Ctrl+Backspace is not an editor binding: the app's own arm kills
+        // the word through the editor directly.
+        assert_eq!(app.submitted_text(), "one ");
     }
 
     #[test]
-    fn home_end_jump_to_boundaries() {
+    fn home_end_and_arrows_move_cursor() {
         let mut app = App::default();
-        for ch in "xyz".chars() {
-            app.on_key(key(KeyCode::Char(ch)));
-        }
-        app.on_key(key(KeyCode::Home));
-        assert_eq!(app.line.cursor, 0);
-        app.on_key(key(KeyCode::Char('a')));
-        assert_eq!(app.line.input, "axyz");
-        app.on_key(key(KeyCode::End));
-        assert_eq!(app.line.cursor, app.line.input.len());
+        let mut ratcn = Ratcn::new();
+        type_text(&mut app, &mut ratcn, "xyz");
+        send_key(&mut app, &mut ratcn, key(KeyCode::Home));
+        let (row, col) = app.input_state.cursor();
+        assert_eq!(col, 0, "Home jumps to the line start");
+        send_key(&mut app, &mut ratcn, key(KeyCode::Char('a')));
+        assert_eq!(app.submitted_text(), "axyz");
+        send_key(&mut app, &mut ratcn, key(KeyCode::End));
+        let (_, col) = app.input_state.cursor();
+        assert_eq!(col, 4, "End jumps past the inserted char");
+        assert_eq!(row, 0);
+    }
+
+    #[test]
+    fn left_right_edit_multibyte_text() {
+        let mut app = App::default();
+        let mut ratcn = Ratcn::new();
+        type_text(&mut app, &mut ratcn, "абв");
+        send_key(&mut app, &mut ratcn, key(KeyCode::Left));
+        send_key(&mut app, &mut ratcn, key(KeyCode::Backspace));
+        assert_eq!(app.submitted_text(), "ав");
+        send_key(&mut app, &mut ratcn, key(KeyCode::Char('ы')));
+        assert_eq!(app.submitted_text(), "аыв");
+    }
+
+    #[test]
+    fn empty_enter_submits_nothing() {
+        let mut app = App::default();
+        let mut ratcn = Ratcn::new();
+        assert!(matches!(
+            send_key(&mut app, &mut ratcn, key(KeyCode::Enter)),
+            Action::None
+        ));
+    }
+
+    #[test]
+    fn colon_quit_submits_quit() {
+        let mut app = App::default();
+        let mut ratcn = Ratcn::new();
+        type_text(&mut app, &mut ratcn, ":quit");
+        assert!(matches!(
+            send_key(&mut app, &mut ratcn, key(KeyCode::Enter)),
+            Action::Quit
+        ));
+    }
+
+    /// Review focus: Ctrl+C copies a selection (ratcn's field routes the
+    /// chord itself) and must NOT quit; without a selection it quits.
+    #[test]
+    fn ctrl_c_quits_only_without_clipboard() {
+        let mut app = App::default();
+        let mut ratcn = Ratcn::new();
+        type_text(&mut app, &mut ratcn, "hello");
+        // Select everything: Home, then Shift+End.
+        send_key(&mut app, &mut ratcn, key(KeyCode::Home));
+        send_key(
+            &mut app,
+            &mut ratcn,
+            key_with(KeyCode::End, KeyModifiers::SHIFT),
+        );
+        assert!(
+            app.input_state
+                .editor()
+                .selection_range()
+                .is_some_and(|(from, to)| from != to),
+            "Shift+End selected the text"
+        );
+        assert!(
+            matches!(
+                send_key(
+                    &mut app,
+                    &mut ratcn,
+                    key_with(KeyCode::Char('c'), KeyModifiers::CONTROL)
+                ),
+                Action::None
+            ),
+            "a selection turns Ctrl+C into copy, not quit"
+        );
+        assert_eq!(app.submitted_text(), "hello", "copy must not delete");
+        assert!(
+            ratcn.take_clipboard().is_some(),
+            "the copy landed in the runtime clipboard"
+        );
+
+        // No selection: quit.
+        let mut app = App::default();
+        let mut ratcn = Ratcn::new();
+        assert!(matches!(
+            send_key(
+                &mut app,
+                &mut ratcn,
+                key_with(KeyCode::Char('c'), KeyModifiers::CONTROL)
+            ),
+            Action::Quit
+        ));
     }
 
     #[test]
