@@ -153,6 +153,63 @@ fn picker_scrolls_window_to_keep_selection_visible() {
 }
 
 #[test]
+fn picker_keyboard_navigation_scrolls_the_window() {
+    // The real flow: Up/Down are intercepted app-side (on_key -> move_focus,
+    // which resets the app-owned offset to 0) and the picker List declares
+    // no `.scroll(...)` binding — ratcn owns the window internally and
+    // scrolls the cursor back into view at declare time. This pins that
+    // behavior: 14 Downs through on_key must land the cursor on the last
+    // row of a 15-row catalog and scroll the first rows out of the window.
+    use buran_tui::ui::{Action, Msg};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = App {
+        picker: Some(Picker {
+            rows: (0..15)
+                .map(|i| row(&format!("s{i}"), Some(&format!("t{i}")), "/proj"))
+                .collect(),
+            ..Picker::default()
+        }),
+        ..App::default()
+    };
+    let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
+    let down = KeyEvent::new(KeyCode::Down, KeyModifiers::NONE);
+    for _ in 0..14 {
+        assert!(matches!(app.on_key(&mut ratcn, down), Action::None));
+    }
+    assert_eq!(
+        app.picker.as_ref().unwrap().focused_id().as_deref(),
+        Some("s14")
+    );
+    let screen = render_to_string(&mut app, 90, 30);
+    assert!(
+        screen.contains("t14"),
+        "focused row visible after navigation: {screen}"
+    );
+    assert!(
+        !screen.contains(" t0  "),
+        "first rows scrolled out of the 12-row window: {screen}"
+    );
+
+    // And back up: one Up from the bottom keeps the cursor in view without
+    // jumping the window back to the top.
+    let up = KeyEvent::new(KeyCode::Up, KeyModifiers::NONE);
+    assert!(matches!(app.on_key(&mut ratcn, up), Action::None));
+    assert_eq!(
+        app.picker.as_ref().unwrap().focused_id().as_deref(),
+        Some("s13")
+    );
+    let screen = render_to_string(&mut app, 90, 30);
+    assert!(
+        screen.contains("t13"),
+        "cursor visible moving back up: {screen}"
+    );
+    assert!(
+        !screen.contains(" t0  "),
+        "window did not snap back to the top: {screen}"
+    );
+}
+
+#[test]
 fn empty_picker_says_so() {
     let mut app = App {
         picker: Some(Picker::default()),
