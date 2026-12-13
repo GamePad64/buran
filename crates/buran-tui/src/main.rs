@@ -206,7 +206,7 @@ async fn run_app(
                 app.picker = Some(ui::Picker {
                     rows: catalog.rows,
                     hidden: catalog.hidden,
-                    selected: 0,
+                    ..ui::Picker::default()
                 });
             }
             Step::SwitchSession(id) => {

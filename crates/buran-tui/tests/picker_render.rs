@@ -1,6 +1,9 @@
 //! Picker rendering on ratatui's TestBackend (same offscreen pattern as
 //! `transcript_render.rs`): rows carry title/age/dir, selection marker,
-//! hidden-count footer, empty-state line. Pure view — no client.
+//! hidden-count footer, empty-state line, and the 12-row scroll window.
+//! The picker is a ratcn modal layer with a `List` — the cursor is keyed
+//! by session id (`Picker::focused`), and wrap is app-level (ratcn's
+//! linear navigation stays at the edges). Pure view — no client.
 
 use buran_tui::sessions::SessionRow;
 use buran_tui::ui::{App, Picker};
@@ -52,7 +55,7 @@ fn picker_lists_rows_with_marker_and_hidden_count() {
                 row("a", None, "/proj"),
             ],
             hidden: 2,
-            selected: 0,
+            ..Picker::default()
         }),
         ..App::default()
     };
@@ -67,7 +70,10 @@ fn picker_lists_rows_with_marker_and_hidden_count() {
 }
 
 #[test]
-fn picker_marks_the_selected_row() {
+fn picker_marks_the_focused_row() {
+    // Cursor parked on "a" (second row); exactly one cursor marker and it
+    // sits on that row. The cursor shows because the modal layer takes
+    // focus, so the List paints focused.
     let mut app = App {
         picker: Some(Picker {
             rows: vec![
@@ -75,25 +81,22 @@ fn picker_marks_the_selected_row() {
                 row("a", Some("second"), "/proj"),
             ],
             hidden: 0,
-            selected: 1,
+            focused: Some("a".into()),
+            ..Picker::default()
         }),
         ..App::default()
     };
     let screen = render_to_string(&mut app, 90, 16);
-    let marked_first = screen.contains(">   ")
-        && screen
-            .lines()
-            .any(|l| l.contains("> ") && l.contains("first"));
+    let marker_lines: Vec<_> = screen.lines().filter(|l| l.contains(" > ")).collect();
     assert!(
         screen.matches(" > ").count() == 1,
-        "exactly one selection marker: {screen}"
+        "exactly one cursor marker: {screen}"
     );
-    let marker_line = screen.lines().find(|l| l.contains(" > ")).unwrap();
+    let marker_line = marker_lines.first().expect("marker exists");
     assert!(
         marker_line.contains("second"),
-        "marker sits on selected row: {screen}"
+        "marker sits on focused row: {screen}"
     );
-    let _ = marked_first;
 }
 
 #[test]
@@ -104,26 +107,37 @@ fn picker_selection_wraps_circularly() {
             row("b", Some("second"), "/proj"),
             row("c", Some("third"), "/proj"),
         ],
-        hidden: 0,
-        selected: 0,
+        ..Picker::default()
     };
-    picker.move_selection(-1);
-    assert_eq!(picker.selected, 2, "Up on the first row wraps to the last");
-    picker.move_selection(1);
-    assert_eq!(picker.selected, 0, "Down wraps back to the first");
+    // No cursor yet: reads as the first row, so Up wraps to the last.
+    picker.move_focus(-1, 0);
+    assert_eq!(
+        picker.focused_id().as_deref(),
+        Some("c"),
+        "Up on the first row wraps to the last"
+    );
+    picker.move_focus(1, 0);
+    assert_eq!(
+        picker.focused_id().as_deref(),
+        Some("a"),
+        "Down wraps back to the first"
+    );
 }
 
 #[test]
 fn picker_scrolls_window_to_keep_selection_visible() {
-    // 15 rows render into a 12-row list; selecting the last row must bring
-    // it into the window (the first rows scroll out).
+    // 15 rows render into a 12-row window; parking the cursor on the last
+    // row must scroll the window so the cursor is visible (the first rows
+    // scroll out). The scroll offset is the second half of the
+    // PickerFocused message, so set both like the List would.
     let mut app = App {
         picker: Some(Picker {
             rows: (0..15)
                 .map(|i| row(&format!("s{i}"), Some(&format!("t{i}")), "/proj"))
                 .collect(),
-            hidden: 0,
-            selected: 14,
+            focused: Some("s14".into()),
+            scroll_offset: 3, // 15 - 12: the last full page
+            ..Picker::default()
         }),
         ..App::default()
     };
@@ -141,13 +155,38 @@ fn picker_scrolls_window_to_keep_selection_visible() {
 #[test]
 fn empty_picker_says_so() {
     let mut app = App {
-        picker: Some(Picker {
-            rows: Vec::new(),
-            hidden: 0,
-            selected: 0,
-        }),
+        picker: Some(Picker::default()),
         ..App::default()
     };
     let screen = render_to_string(&mut app, 90, 16);
     assert!(screen.contains("no sessions in this directory"), "{screen}");
+}
+
+#[test]
+fn picker_blocked_while_streaming() {
+    // Ctrl-R with a turn in flight must NOT open the picker: a switch
+    // mid-turn would race the in-flight prompt. The guard sits in
+    // `on_key`, before the surface sees the key.
+    use buran_tui::ui::{Action, Msg};
+    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    let mut app = App {
+        streaming: true,
+        ..App::default()
+    };
+    let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
+    let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    ratcn.render_into(
+        &mut buffer,
+        area,
+        &app,
+        &Theme::default_dark(),
+        buran_tui::ui::declare_input_field,
+    );
+    let action = app.on_key(
+        &mut ratcn,
+        KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL),
+    );
+    assert!(matches!(action, Action::None));
+    assert!(app.picker.is_none(), "no picker while streaming");
 }

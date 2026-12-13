@@ -7,17 +7,32 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratatui::widgets::{Block, Borders, Paragraph};
+use ratcn::List;
+use ratcn::ListItem;
 use ratcn::TextArea;
 use ratcn::TextAreaState;
 use ratcn::Theme;
-use ratcn::runtime::{self, ChildId, DeclareCtx, EventResult, FocusState, Ratcn};
+use ratcn::runtime::{
+    self, ChildId, DeclareCtx, EventResult, FocusState, PopupOptions, Ratcn, ScopeOptions,
+};
 use ratcn::text_edit::{CursorMove, WrapMode};
 
 use crate::acp_client::{Answer, PermissionQuestion};
 
 /// Width of the "you: " prompt, which sits left of the field ratcn paints.
 const PROMPT_WIDTH: u16 = 5;
+
+/// Converts a crossterm key into the ratcn editor's input vocabulary (the
+/// same conversion the runtime's field applies). Used when the menu is open
+/// and edits are applied against the editor directly.
+fn runtime_editor_input(key: &KeyEvent) -> Option<ratcn::text_edit::EditorInput> {
+    let event = ratatui::crossterm::event::Event::Key(*key);
+    match runtime::Event::try_from(event) {
+        Ok(runtime::Event::Key(k)) => ratcn::text_edit::editor_input(&k),
+        _ => None,
+    }
+}
 
 /// How the transcript is split into entries.
 pub enum Entry {
@@ -62,18 +77,46 @@ pub enum Action {
 pub struct Picker {
     pub rows: Vec<crate::sessions::SessionRow>,
     pub hidden: usize,
-    pub selected: usize,
+    /// The id of the row the picker cursor is on (`None` = not moved yet;
+    /// the render reads the first row). Value-keyed so filtering the rows
+    /// cannot leave the cursor pointing at the wrong row. Managed together
+    /// with the scroll offset: the List reports both in one message, and
+    /// they must move atomically.
+    pub focused: Option<String>,
+    /// The top row of the 12-row window, as reported by the List with each
+    /// focus move. App-owned so the window follows the cursor across frames.
+    pub scroll_offset: usize,
 }
 
 impl Picker {
-    /// Moves the selection, wrapping circularly like the slash menu: Up on
-    /// the first row jumps to the last and back.
-    pub fn move_selection(&mut self, delta: i32) {
+    /// The id of the row the picker's cursor sits on, or the first row when
+    /// the cursor has not moved yet (the picker opens cursor-less; the first
+    /// arrow key moves onto the first row).
+    pub fn focused_id(&self) -> Option<String> {
+        let ids: Vec<&str> = self.rows.iter().map(|r| r.id.as_str()).collect();
+        if self.focused.as_deref().is_some_and(|id| ids.contains(&id)) {
+            self.focused.clone()
+        } else {
+            ids.first().map(|id| (*id).to_string())
+        }
+    }
+
+    /// Moves the cursor, wrapping circularly like the slash menu: Up on the
+    /// first row jumps to the last and back. The ratcn List clamps at the
+    /// edges (linear-nav stays put, no wrap), so the wrap is ours.
+    pub fn move_focus(&mut self, delta: i32, offset: usize) {
         let len = self.rows.len();
         if len == 0 {
             return;
         }
-        self.selected = (self.selected as i32 + delta).rem_euclid(len as i32) as usize;
+        let current = self
+            .rows
+            .iter()
+            .position(|r| Some(&r.id) == self.focused.as_ref())
+            .unwrap_or(0);
+        let target = (current as i32 + delta).rem_euclid(len as i32) as usize;
+        self.focused = Some(self.rows[target].id.clone());
+        self.scroll_offset = offset;
     }
 }
 
@@ -109,6 +152,12 @@ pub struct App {
     pub commands: Vec<CommandRow>,
     /// Menu selection while open; `None` = closed.
     pub menu_selected: Option<usize>,
+    /// The menu cursor, keyed by command name (the List's value). `None` =
+    /// cursor not moved yet; the render reads the first filtered row.
+    pub menu_focus: Option<String>,
+    /// The menu's window offset, kept alongside the cursor: the List reports
+    /// both in one message and they must move atomically.
+    pub menu_scroll_offset: usize,
 }
 
 impl App {
@@ -128,6 +177,43 @@ impl App {
             .filter(|c| c.name.starts_with(query))
             .cloned()
             .collect()
+    }
+
+    /// The name of the command the menu cursor sits on, or the first
+    /// filtered row when the cursor has not moved (or was filtered out).
+    /// This is the Tab-completion target.
+    pub fn menu_focused_name(&self) -> Option<String> {
+        let rows = self.menu_rows_filtered();
+        if rows.is_empty() {
+            return None;
+        }
+        let focused = self
+            .menu_focus
+            .as_ref()
+            .and_then(|name| rows.iter().find(|row| &row.name == name));
+        match focused {
+            Some(row) => Some(row.name.clone()),
+            None => rows.first().map(|row| row.name.clone()),
+        }
+    }
+
+    /// Moves the menu cursor to the previous/next filtered row (index
+    /// space — the wrap tests predate the value-keyed List and the menu is
+    /// small); keeps the name-keyed cursor in sync for the render.
+    pub fn move_menu(&mut self, delta: i32) {
+        let rows = self.menu_rows_filtered();
+        if rows.is_empty() {
+            return;
+        }
+        let current = self
+            .menu_focus
+            .as_ref()
+            .and_then(|name| rows.iter().position(|row| &row.name == name))
+            .unwrap_or(0);
+        let target = (current as i32 + delta)
+            .clamp(0, rows.len() as i32 - 1)
+            .max(0) as usize;
+        self.menu_focus = Some(rows[target].name.clone());
     }
 
     /// The text to submit: the input's lines, joined the way a turn reads
@@ -268,21 +354,30 @@ impl App {
         // The picker captures the keyboard while open: navigation and
         // confirm/cancel are its keys; everything else is dropped so a
         // stray character cannot leak into the input buffer of a session
-        // the user is about to leave.
+        // the user is about to leave. The modal takes over the surface
+        // when open, so routing through `ratcn` would never reach the
+        // input line anyway — but the picker also needs circular wrap,
+        // which ratcn's linear navigation does not do, so Up/Down are
+        // intercepted before any surface routing.
         if let Some(picker) = self.picker.as_mut() {
             return match key.code {
                 KeyCode::Up => {
-                    picker.move_selection(-1);
+                    picker.move_focus(-1, 0);
                     Action::None
                 }
                 KeyCode::Down => {
-                    picker.move_selection(1);
+                    picker.move_focus(1, 0);
                     Action::None
                 }
                 KeyCode::Enter => {
                     let picker = self.picker.take().expect("checked Some above");
-                    match picker.rows.into_iter().nth(picker.selected) {
-                        Some(row) => Action::SwitchSession(row.id),
+                    match picker
+                        .rows
+                        .iter()
+                        .find(|row| Some(&row.id) == picker.focused.as_ref())
+                        .or_else(|| picker.rows.first())
+                    {
+                        Some(row) => Action::SwitchSession(row.id.clone()),
                         None => Action::None,
                     }
                 }
@@ -335,60 +430,77 @@ impl App {
         if self.menu_selected.is_some() {
             match key.code {
                 KeyCode::Char(_) => {
-                    self.apply_ratcn(ratcn, key);
-                    // Typing narrows the rows; keep the selection in range.
-                    let rows = self.menu_rows_filtered().len();
-                    if let Some(selected) = self.menu_selected.as_mut() {
-                        *selected = (*selected).min(rows.saturating_sub(1));
-                    }
-                    // A query that matches nothing closes the menu.
-                    if rows == 0 {
+                    // The input field is undeclared while the menu is open
+                    // (the menu's List holds focus), so the char is typed
+                    // against the editor directly.
+                    let mut editor = self.input_state.editor().clone();
+                    editor.insert_char(key.code.as_char().expect("Char arm"));
+                    self.input_state = TextAreaState::from_editor(editor);
+                    // Typing narrows the rows; the name-keyed cursor that
+                    // no longer matches anything falls back to the first
+                    // row on read (menu_focused_name), so nothing to
+                    // renumber here. A query that matches nothing closes
+                    // the menu.
+                    if self.menu_rows_filtered().is_empty() {
                         self.menu_selected = None;
+                        self.menu_focus = None;
                     }
                     return Action::None;
                 }
                 KeyCode::Tab => {
-                    let rows = self.menu_rows_filtered();
-                    if let Some(selected) = self.menu_selected
-                        && let Some(row) = rows.get(selected)
-                    {
-                        self.set_input(&format!("/{}", row.name));
+                    if let Some(name) = self.menu_focused_name() {
+                        self.set_input(&format!("/{name}"));
                     }
                     self.menu_selected = None;
+                    self.menu_focus = None;
                     return Action::None;
                 }
                 KeyCode::Up => {
-                    if let Some(selected) = self.menu_selected.as_mut() {
-                        *selected = selected.saturating_sub(1);
-                    }
+                    self.move_menu(-1);
                     return Action::None;
                 }
                 KeyCode::Down => {
-                    let rows = self.menu_rows_filtered().len();
-                    if let Some(selected) = self.menu_selected.as_mut() {
-                        *selected = (*selected + 1).min(rows.saturating_sub(1));
-                    }
+                    self.move_menu(1);
                     return Action::None;
                 }
                 KeyCode::Esc => {
                     self.menu_selected = None;
+                    self.menu_focus = None;
                     return Action::None;
                 }
                 KeyCode::Backspace => {
-                    self.apply_ratcn(ratcn, key);
+                    // App-side too (see the Char arm): the field is
+                    // undeclared while the menu is up.
+                    let mut editor = self.input_state.editor().clone();
+                    editor.delete_char();
+                    self.input_state = TextAreaState::from_editor(editor);
                     if !self.submitted_text().starts_with('/') {
                         self.menu_selected = None;
+                        self.menu_focus = None;
                     }
                     return Action::None;
                 }
                 // Alt+Enter inserts a newline (multi-line input); a newline
                 // after '/' can't be a slash command query anymore.
                 KeyCode::Enter if key.modifiers.contains(KeyModifiers::ALT) => {
-                    self.apply_ratcn(ratcn, key);
+                    let mut editor = self.input_state.editor().clone();
+                    editor.insert_char('\n');
+                    self.input_state = TextAreaState::from_editor(editor);
                     self.menu_selected = None;
+                    self.menu_focus = None;
                     return Action::None;
                 }
-                _ => {}
+                // Any other editor binding (Left/Right, Home/End, Ctrl+W…)
+                // keeps editing the line: applied against the editor
+                // directly, since the field is undeclared while the menu
+                // holds focus.
+                _ => {
+                    if let Some(input) = runtime_editor_input(&key) {
+                        let mut editor = self.input_state.editor().clone();
+                        editor.input(input);
+                        self.input_state = TextAreaState::from_editor(editor);
+                    }
+                }
             }
         }
 
@@ -399,6 +511,7 @@ impl App {
             let line = self.submitted_text();
             self.clear_input();
             self.menu_selected = None;
+            self.menu_focus = None;
             if line == ":quit" {
                 return Action::Quit;
             }
@@ -467,6 +580,25 @@ impl App {
         match msg {
             Msg::InputChanged(state) => self.input_state = state,
             Msg::FocusMoved(focus) => self.focus = focus,
+            Msg::PickerFocused(id, offset) => {
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.focused = Some(id);
+                    picker.scroll_offset = offset;
+                }
+            }
+            // Enter is intercepted in `on_key` before the surface sees it
+            // (the result must be an Action for the event loop); a runtime
+            // commit that slips through — a click — just parks the cursor.
+            Msg::PickerSelected(_) => {}
+            Msg::PickerScroll(offset) => {
+                if let Some(picker) = self.picker.as_mut() {
+                    picker.scroll_offset = offset;
+                }
+            }
+            Msg::MenuFocused(name, offset) => {
+                self.menu_focus = Some(name);
+                self.menu_scroll_offset = offset;
+            }
             Msg::Noop => {}
         }
     }
@@ -489,6 +621,24 @@ impl App {
 pub enum Msg {
     /// The input text, cursor, or selection changed; store the state.
     InputChanged(TextAreaState),
+    /// The picker's cursor moved to the row `id`, the window starting at
+    /// `offset`. The app owns both, so the List reports them together and
+    /// they are stored atomically.
+    #[allow(dead_code)]
+    PickerFocused(String, usize),
+    /// The picker committed a row (Enter/Space/click through the runtime).
+    /// Deliberately ignored in [`App::update`]: the app intercepts Enter
+    /// while the picker is open and answers [`Action::SwitchSession`]
+    /// directly, because the action has to travel back through the event
+    /// loop, which messages cannot do.
+    PickerSelected(#[allow(dead_code)] String),
+    /// The picker's window moved to start at `offset`.
+    #[allow(dead_code)]
+    PickerScroll(usize),
+    /// The slash menu's cursor moved to the command `name` (value-keyed:
+    /// filtering renumbers rows, the name does not), window at `offset`.
+    #[allow(dead_code)]
+    MenuFocused(String, usize),
     /// Focus moved (Tab, mouse click, runtime auto-resolution). Produced
     /// once a later task binds `Ratcn::focus`; deliberately allowed dead
     /// until then.
@@ -512,7 +662,10 @@ pub fn declare_input_field(ctx: &mut DeclareCtx<'_, App, Msg>) {
         y: area.bottom().saturating_sub(1),
         height: 1,
     };
-    if ctx.state().question.is_none() {
+    // Also undeclared while the slash menu is open: the menu's List must
+    // take default focus (its cursor marker paints only when focused), and
+    // its keys are handled app-side in `on_key` against the editor directly.
+    if ctx.state().question.is_none() && ctx.state().menu_selected.is_none() {
         ctx.component(
             ChildId::Static("input"),
             TextArea::new()
@@ -523,46 +676,174 @@ pub fn declare_input_field(ctx: &mut DeclareCtx<'_, App, Msg>) {
     }
 }
 
+/// The picker's List, declared as a modal layer: components paint during
+/// `render`, before `draw` paints the transcript, so an overlay that
+/// covered the transcript has to be a ratcn layer — a plain component
+/// would be painted over by the transcript paragraph. The modal also
+/// dims what it covers and routes keys to its subtree (no menu keys
+/// reach the input line while it is open). Cursor and window are
+/// value-keyed: the id from [`Picker::focused_id`] and the stored offset.
+fn declare_picker(ctx: &mut DeclareCtx<'_, App, Msg>) {
+    let Some(picker) = ctx.state().picker.as_ref() else {
+        return;
+    };
+    // 3/4 width, up to 12 rows + footer + 2 border lines, centered.
+    let area = ctx.area();
+    let width = (area.width * 3 / 4).max(40).min(area.width);
+    let list_height = picker.rows.len().min(12) as u16;
+    let height = (list_height + 3).min(area.height);
+    let box_area = Rect {
+        x: area.x + (area.width - width) / 2,
+        y: area.y + (area.height - height) / 2,
+        width,
+        height,
+    };
+    let inner = Block::default().borders(Borders::ALL).inner(box_area);
+    let list_area = if picker.hidden > 0 {
+        Rect {
+            height: inner.height.saturating_sub(1),
+            ..inner
+        }
+    } else {
+        inner
+    };
+    let footer_area = Rect {
+        y: inner.y + inner.height.saturating_sub(1),
+        height: 1.min(inner.height),
+        ..inner
+    };
+    ctx.modal_scope(
+        ChildId::Static("picker"),
+        box_area,
+        ScopeOptions::default(),
+        |ctx| {
+            let rows = &ctx.state().picker.as_ref().expect("checked above").rows;
+            let items: Vec<ListItem<String>> = rows
+                .iter()
+                .map(|row| ListItem::new(row.id.clone(), picker_row_label(row)))
+                .collect();
+            let empty = items.is_empty();
+            ctx.component(
+                ChildId::Static("list"),
+                List::new(items)
+                    .item_focus(
+                        |app: &App| app.picker.as_ref().and_then(Picker::focused_id),
+                        Msg::PickerFocused,
+                    )
+                    .selection(
+                        |app: &App| app.picker.as_ref().and_then(Picker::focused_id),
+                        Msg::PickerSelected,
+                    )
+                    .focus_symbol(" > "),
+                list_area,
+            );
+            if empty {
+                ctx.paint_widget(
+                    Paragraph::new("no sessions in this directory")
+                        .style(Style::default().fg(Color::DarkGray)),
+                    list_area,
+                );
+            }
+            let hidden = ctx.state().picker.as_ref().map_or(0, |p| p.hidden);
+            if hidden > 0 {
+                ctx.paint_widget(
+                    Paragraph::new(Span::styled(
+                        format!("  {hidden} more in other directories (resume there to see them)"),
+                        Style::default().fg(Color::DarkGray),
+                    )),
+                    footer_area,
+                );
+            }
+        },
+    );
+}
+
 /// Renders one frame. The ratcn runtime declares the frame first — the
-/// input line as a [`TextArea`] bound to [`App::input_state`] — then
-/// transcript/status/menu paint as plain ratatui widgets as before.
+/// input line as a [`TextArea`], the picker as a modal layer with its
+/// [`List`], the slash menu as a popup layer with its own [`List`] — then
+/// transcript/status paint as plain ratatui widgets (they sit beneath the
+/// ratcn layers, which is exactly why the overlays are layers).
 pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme: &Theme) {
     let area = frame.area();
-    // The same three-row band as before: the runtime paints the field on
-    // the input row (minus the prompt cells), transcript/status/menu stay
-    // plain ratatui widgets painted after — with one exception: when the
-    // permission modal is up, the field is re-declared disabled so the
-    // frozen prompt in `render_input` paints over it unchallenged.
-    ratcn.render(frame, area, app, theme, declare_input_field);
+    // With the permission modal up, the field is not declared, so the
+    // frozen prompt in `render_input` paints over the unchallenged row.
+    ratcn.render(frame, area, app, theme, |ctx| {
+        declare_input_field(ctx);
+        declare_menu(ctx);
+        declare_picker(ctx);
+    });
 
-    // When the slash menu is open, reserve one line per filtered row (the
-    // registry can hold many commands — a fixed 2-row band silently hid
-    // rows 3+). Otherwise the three-row layout is unchanged.
-    let menu_height = if app.menu_selected.is_some() {
-        app.menu_rows_filtered().len() as u16 + 1
-    } else {
-        0
-    };
-    let [transcript, status, menu, input] = Layout::vertical([
+    let [transcript, status, input] = Layout::vertical([
         Constraint::Min(1),
         Constraint::Length(1),
-        Constraint::Length(menu_height),
         Constraint::Length(1),
     ])
     .areas(area);
 
     render_transcript(frame, app, transcript);
     render_status(frame, app, status);
-    if menu_height > 0 {
-        render_menu(frame, app, menu);
-    }
     render_input(frame, app, input);
-    if let Some(picker) = &app.picker {
-        render_picker(frame, picker, area);
-    }
     if let Some(question) = &app.question {
         render_modal(frame, question, area);
     }
+}
+
+/// One picker row: `age  dir  title`.
+fn picker_row_label(row: &crate::sessions::SessionRow) -> String {
+    let age = crate::sessions::relative_age(row.started_at, jiff::Timestamp::now());
+    // cwd shortened to its last component: the picker is filtered to
+    // one directory anyway, and the full path eats the title.
+    let dir = row
+        .cwd
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| row.cwd.display().to_string());
+    let title = row.title.clone().unwrap_or_else(|| "(empty)".into());
+    format!("{age:>4}  {dir}  {title}")
+}
+
+/// The slash menu's List, declared as a popup layer so it paints above the
+/// transcript while the reserved band in `draw` stays empty — the menu can
+/// then grow beyond the band without hiding rows. Cursor keyed by command
+/// name; the List reports the window offset with each move.
+fn declare_menu(ctx: &mut DeclareCtx<'_, App, Msg>) {
+    if ctx.state().menu_selected.is_none() {
+        return;
+    }
+    let rows = ctx.state().menu_rows_filtered();
+    if rows.is_empty() {
+        return;
+    }
+    let area = ctx.area();
+    let band = Rect {
+        x: area.x,
+        y: area.bottom().saturating_sub(2 + rows.len() as u16),
+        width: area.width,
+        height: rows.len() as u16,
+    };
+    ctx.popup(
+        ChildId::Static("menu"),
+        band,
+        PopupOptions::default(),
+        |ctx| {
+            let items: Vec<ListItem<String>> = rows
+                .iter()
+                .map(|row| {
+                    ListItem::new(
+                        row.name.clone(),
+                        format!("/{}  {}", row.name, row.description),
+                    )
+                })
+                .collect();
+            ctx.component(
+                ChildId::Static("list"),
+                List::new(items)
+                    .item_focus(|app: &App| app.menu_focused_name(), Msg::MenuFocused)
+                    .focus_symbol(" > "),
+                ctx.area(),
+            );
+        },
+    );
 }
 
 fn render_transcript(frame: &mut Frame, app: &App, area: Rect) {
@@ -735,116 +1016,6 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled(app.submitted_text(), style));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-fn render_picker(frame: &mut Frame, picker: &Picker, area: Rect) {
-    // 3/4 width, up to 12 rows + footer + 2 border lines, centered.
-    let width = (area.width * 3 / 4).max(40).min(area.width);
-    let list_height = picker.rows.len().min(12) as u16;
-    let height = (list_height + 3).min(area.height);
-    let box_area = Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    };
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .title(" sessions — Ctrl-R, Enter opens, Esc closes ")
-        .border_style(Style::default().fg(Color::Cyan));
-
-    // The picker renders a ratatui `List` so scrolling (the 12-row window
-    // over longer catalogs) and the selection highlight are the widget's
-    // job, not ours; the footer (hidden count) sits below the list inside
-    // the same bordered box.
-    let inner = block.inner(box_area);
-    let list_area = if picker.hidden > 0 {
-        Rect {
-            height: inner.height.saturating_sub(1),
-            ..inner
-        }
-    } else {
-        inner
-    };
-    let items: Vec<ListItem> = picker
-        .rows
-        .iter()
-        .map(|row| {
-            let age = crate::sessions::relative_age(row.started_at, jiff::Timestamp::now());
-            // cwd shortened to its last component: the picker is filtered to
-            // one directory anyway, and the full path eats the title.
-            let dir = row
-                .cwd
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| row.cwd.display().to_string());
-            let title = row.title.clone().unwrap_or_else(|| "(empty)".into());
-            ListItem::new(format!("{age:>4}  {dir}  {title}"))
-        })
-        .collect();
-    let empty = items.is_empty();
-    let mut state = ListState::default();
-    if !picker.rows.is_empty() {
-        state.select(Some(picker.selected.min(picker.rows.len() - 1)));
-    }
-    let list = List::new(items)
-        .highlight_symbol(" > ")
-        .style(if empty {
-            Style::default().fg(Color::DarkGray)
-        } else {
-            Style::default()
-        })
-        .highlight_style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        );
-    frame.render_stateful_widget(list, list_area, &mut state);
-    if empty {
-        frame.render_widget(Paragraph::new("no sessions in this directory"), list_area);
-    }
-    if picker.hidden > 0 {
-        let footer = Rect {
-            y: inner.y + inner.height.saturating_sub(1),
-            height: 1.min(inner.height),
-            ..inner
-        };
-        frame.render_widget(
-            Paragraph::new(Span::styled(
-                format!(
-                    "  {} more in other directories (resume there to see them)",
-                    picker.hidden
-                ),
-                Style::default().fg(Color::DarkGray),
-            )),
-            footer,
-        );
-    }
-}
-
-/// The slash-completion menu: one row per filtered command (name +
-/// description), the selected one highlighted. Drawn in the reserved band
-/// between status and input — an inline strip, not an overlay, so the
-/// transcript never hides behind it.
-fn render_menu(frame: &mut Frame, app: &App, area: Rect) {
-    let rows = app.menu_rows_filtered();
-    let items: Vec<ListItem> = rows
-        .iter()
-        .map(|row| ListItem::new(format!("/{}  {}", row.name, row.description)))
-        .collect();
-    let mut state = ListState::default();
-    if !rows.is_empty() {
-        state.select(Some(app.menu_selected.unwrap_or(0).min(rows.len() - 1)));
-    }
-    let list = List::new(items)
-        .highlight_symbol(" > ")
-        .style(Style::default().fg(Color::DarkGray))
-        .highlight_style(
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        );
-    frame.render_stateful_widget(list, area, &mut state);
 }
 
 fn render_modal(frame: &mut Frame, question: &PermissionQuestion, area: Rect) {
