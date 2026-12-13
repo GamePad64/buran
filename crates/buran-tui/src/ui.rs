@@ -7,7 +7,9 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{
+    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
 use ratcn::Button;
 use ratcn::Dialog;
 use ratcn::List;
@@ -16,7 +18,8 @@ use ratcn::TextArea;
 use ratcn::TextAreaState;
 use ratcn::Theme;
 use ratcn::runtime::{
-    self, ChildId, DeclareCtx, EventResult, FocusState, PopupOptions, Ratcn, ScopeOptions,
+    self, ChildId, DeclareCtx, EventResult, FocusState, MouseButton, MouseEvent, MouseKind,
+    PopupOptions, Ratcn, ScopeOptions, ScrollDirection,
 };
 use ratcn::text_edit::{CursorMove, WrapMode};
 
@@ -195,6 +198,10 @@ pub struct App {
     /// continuously during a turn, so each redraw animates the glyph, and
     /// the loop redraws on every event.
     pub spin_frame: usize,
+    /// Scrollbar thumb drag in progress: the row the press landed on, kept
+    /// so the thumb follows the pointer without jumping to it. `None` =
+    /// not dragging.
+    pub thumb_drag_row: Option<u16>,
 }
 
 impl App {
@@ -621,6 +628,39 @@ impl App {
         }
     }
 
+    /// Routes one mouse event: wheel scroll on the transcript, and drag on
+    /// the scrollbar thumb. Pure-mouse vocabulary ([`MouseKind`]) arrives
+    /// already converted from crossterm by the caller. Any mouse event
+    /// during a scroll also un-does follow mode (`scroll = Some`), the same
+    /// way PageUp does.
+    pub fn on_mouse(&mut self, mouse: MouseEvent, transcript: Rect) {
+        match mouse.kind {
+            MouseKind::Scroll(ScrollDirection::Up) => {
+                self.scroll = Some(self.scroll.unwrap_or(0).saturating_add(1));
+            }
+            MouseKind::Scroll(ScrollDirection::Down) => match self.scroll {
+                // `None` is follow mode: scrolling down one notch must not
+                // pin the offset — compute the real distance to the bottom
+                // is the render's job, so a notch in follow mode stays
+                // follow mode unless content overflows. Reaching the bottom
+                // (offset 0) returns to follow.
+                None => {}
+                Some(0) => self.scroll = None,
+                Some(n) => self.scroll = Some(n - 1),
+            },
+            MouseKind::Down(MouseButton::Left) if mouse.column == transcript.right() - 1 => {
+                self.thumb_drag_row = Some(mouse.row);
+            }
+            MouseKind::Drag(MouseButton::Left) if self.thumb_drag_row.is_some() => {
+                self.thumb_drag_row = Some(mouse.row);
+            }
+            MouseKind::Up(MouseButton::Left) | MouseKind::DragEnd(MouseButton::Left) => {
+                self.thumb_drag_row = None;
+            }
+            _ => {}
+        }
+    }
+
     /// Routes one key through the ratcn runtime's retained surface and
     /// applies the messages it emits (the new input state, focus moves).
     fn apply_ratcn(&mut self, ratcn: &mut Ratcn<App, Msg>, key: KeyEvent) {
@@ -915,7 +955,7 @@ fn declare_menu(ctx: &mut DeclareCtx<'_, App, Msg>) {
     );
 }
 
-fn render_transcript(frame: &mut Frame, app: &App, area: Rect) {
+fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     let logical = transcript_lines(app);
     // Hard-wrap BEFORE rendering: the scroll offset counts VISUAL rows, and
     // the widget's own word-wrap would produce more rows than we count —
@@ -924,16 +964,42 @@ fn render_transcript(frame: &mut Frame, app: &App, area: Rect) {
     // invisible. Pre-wrapping here makes the row count exact, so offset
     // `visual_count - height` always lands on the real end. The Paragraph
     // therefore renders without `Wrap` — content is already wrapped.
-    let lines = wrap_lines(logical, area.width);
+    let lines = wrap_lines(logical, area.width.saturating_sub(1));
     // Follow mode (no manual scroll): offset = visual_rows - height, so the
     // last row sits at the pane bottom. NOT `u16::MAX` — ratatui 0.30 walks
     // `next_line()` per offset row and early-returns once past the content,
     // so an oversized offset renders an EMPTY pane (an earlier regression).
     // Clamping to the real count keeps follow mode correct for any size.
-    let row_count = lines.len().min(u16::MAX as usize) as u16;
-    let offset = app.scroll.unwrap_or(row_count.saturating_sub(area.height));
+    let row_count = lines.len().min(u16::MAX as usize);
+    let max_offset = row_count.saturating_sub(area.height as usize);
+    // Thumb drag: while dragging, the pointer row maps onto the scroll range
+    // (top row of the pane = offset 0, bottom = max_offset). The drag row
+    // captured at press time is the thumb-relative grab point, so the thumb
+    // does not jump to the pointer; until that offset lives here, the
+    // pointer row itself drives the offset.
+    if let (Some(row), Some(max)) = (app.thumb_drag_row, u16::try_from(max_offset).ok()) {
+        let frac = f64::from(row) / f64::from(area.height.saturating_sub(1).max(1));
+        app.scroll = Some((frac * f64::from(max)).round() as u16);
+    }
+    let offset = app.scroll.unwrap_or(max_offset as u16);
     let paragraph = Paragraph::new(lines).scroll((offset, 0));
+    // The scrollbar occupies the last column; the paragraph above was
+    // wrapped one cell narrower so text never runs under the thumb.
+    let bar_area = Rect {
+        x: area.right().saturating_sub(1),
+        width: 1,
+        ..area
+    };
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None);
+    let mut state = ScrollbarState::new(row_count)
+        .position(offset as usize)
+        .viewport_content_length(area.height as usize);
     frame.render_widget(paragraph, area);
+    // The scrollbar paints AFTER the paragraph: it occupies the last
+    // column, which the paragraph's area still covers.
+    frame.render_stateful_widget(scrollbar, bar_area, &mut state);
 }
 
 /// Hard-wraps logical lines into visual rows of at most `width` cells
@@ -1455,6 +1521,160 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(screen.contains("permission required"), "{screen}");
+    }
+
+    fn mouse_event(kind: MouseKind, column: u16, row: u16) -> MouseEvent {
+        MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: ratcn::runtime::Modifiers::default(),
+        }
+    }
+
+    /// Wheel scroll enters manual mode and moves the offset; scrolling back
+    /// to the bottom returns to follow mode.
+    #[test]
+    fn wheel_scroll_moves_offset() {
+        let mut app = App::default();
+        let area = Rect::new(0, 0, 80, 24);
+        app.on_mouse(
+            mouse_event(MouseKind::Scroll(ScrollDirection::Up), 10, 10),
+            area,
+        );
+        assert_eq!(app.scroll, Some(1));
+        app.on_mouse(
+            mouse_event(MouseKind::Scroll(ScrollDirection::Up), 10, 10),
+            area,
+        );
+        assert_eq!(app.scroll, Some(2));
+        app.on_mouse(
+            mouse_event(MouseKind::Scroll(ScrollDirection::Down), 10, 10),
+            area,
+        );
+        app.on_mouse(
+            mouse_event(MouseKind::Scroll(ScrollDirection::Down), 10, 10),
+            area,
+        );
+        assert_eq!(app.scroll, Some(0));
+        app.on_mouse(
+            mouse_event(MouseKind::Scroll(ScrollDirection::Down), 10, 10),
+            area,
+        );
+        assert_eq!(app.scroll, None, "offset 0 + down returns to follow mode");
+    }
+
+    /// Scroll down in follow mode (None) stays follow mode: the render
+    /// clamps the offset to the bottom anyway.
+    #[test]
+    fn scroll_down_in_follow_mode_stays_follow() {
+        let mut app = App::default();
+        let area = Rect::new(0, 0, 80, 24);
+        app.on_mouse(
+            mouse_event(MouseKind::Scroll(ScrollDirection::Down), 10, 10),
+            area,
+        );
+        assert_eq!(app.scroll, None);
+    }
+
+    /// Drag on the scrollbar column maps the pointer row onto the scroll
+    /// range (the mapping applies at render, where the row count lives);
+    /// release ends the drag.
+    #[test]
+    fn thumb_drag_maps_row_to_offset() {
+        let mut app = App::default();
+        let mut ratcn = Ratcn::new();
+        let theme = Theme::default_dark();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut frame_with = |app: &mut App| {
+            terminal
+                .draw(|frame| draw(frame, app, &mut ratcn, &theme))
+                .unwrap();
+        };
+        let area = Rect::new(0, 0, 80, 24);
+        let bar_x = area.right() - 1;
+        // A taller transcript so max_offset > 0: 100 rows of content.
+        for i in 0..100 {
+            app.entries.push(Entry::Assistant(format!("line {i}")));
+        }
+        let mid = area.height / 2;
+        app.on_mouse(
+            mouse_event(MouseKind::Down(MouseButton::Left), bar_x, mid),
+            area,
+        );
+        assert!(app.thumb_drag_row.is_some(), "press on the bar starts drag");
+        frame_with(&mut app);
+        assert!(
+            app.scroll.is_some(),
+            "drag press moved the offset off follow"
+        );
+
+        app.on_mouse(
+            mouse_event(MouseKind::Drag(MouseButton::Left), bar_x, 0),
+            area,
+        );
+        frame_with(&mut app);
+        assert_eq!(
+            app.scroll,
+            Some(0),
+            "dragging the thumb to the top row scrolls to the top"
+        );
+        app.on_mouse(
+            mouse_event(MouseKind::Drag(MouseButton::Left), bar_x, 23),
+            area,
+        );
+        frame_with(&mut app);
+        assert!(
+            app.scroll.is_some_and(|n| n > 60),
+            "dragging to the bottom scrolls near the end: {:?}",
+            app.scroll
+        );
+        app.on_mouse(
+            mouse_event(MouseKind::Up(MouseButton::Left), bar_x, 23),
+            area,
+        );
+        assert_eq!(app.thumb_drag_row, None, "release ends the drag");
+    }
+
+    /// Wheel scroll outside the bar and mouse moves do nothing.
+    #[test]
+    fn mouse_move_is_ignored() {
+        let mut app = App::default();
+        let area = Rect::new(0, 0, 80, 24);
+        app.on_mouse(mouse_event(MouseKind::Moved, 10, 10), area);
+        assert_eq!(app.scroll, None);
+        assert_eq!(app.thumb_drag_row, None);
+    }
+
+    /// The scrollbar paints on the transcript's last column; the thumb sits
+    /// between top and bottom when the offset is mid-content.
+    #[test]
+    fn scrollbar_paints_on_right_edge() {
+        let mut app = App::default();
+        for i in 0..100 {
+            app.entries.push(Entry::Assistant(format!("line {i}")));
+        }
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
+        let theme = Theme::default_dark();
+        let mut ratcn = Ratcn::new();
+        app.scroll = Some(40);
+        terminal
+            .draw(|frame| draw(frame, &mut app, &mut ratcn, &theme))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // Thumb glyphs are '█' variants (ratatui uses '█' by default); the
+        // last column must carry some scrollbar glyph and not be blank.
+        let non_blank = (0..24u16)
+            .filter(|y| {
+                buffer
+                    .cell((59, *y))
+                    .map(|c| c.symbol() != " ")
+                    .unwrap_or(false)
+            })
+            .count();
+        assert!(non_blank > 0, "scrollbar column 59 paints glyphs");
     }
 
     #[test]

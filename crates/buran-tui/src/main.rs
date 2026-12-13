@@ -18,8 +18,9 @@ use anyhow::Context;
 use clap::Parser;
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, read};
+use ratatui::crossterm::event::{self, Event, KeyCode, KeyEvent, read};
 use ratatui::crossterm::{execute, terminal};
+use ratatui::layout::Rect;
 use std::io::Write;
 
 use acp_client::{AcpClient, ClientEvent, TurnHandle};
@@ -151,8 +152,25 @@ async fn run_app(
             // modal, cancel the turn.
             event = key_rx.recv() => match event {
                 Some(Event::Key(key)) => on_key(&mut app, &mut ratcn, &client, key),
-                // Channel closed (reader died) or non-key event: keep
-                // going; non-key events just trigger the redraw above.
+                // Mouse: wheel scroll and scrollbar drag on the transcript.
+                // The transcript band is recomputed here the same way `draw`
+                // lays it out; a one-row drift between the two is harmless
+                // for wheel/drag hit-testing.
+                Some(Event::Mouse(mouse)) => {
+                    // Convert to the runtime vocabulary (crossterm mouse
+                    // events are all representable, hence the infallible
+                    // `From`).
+                    let mouse = ratcn::runtime::MouseEvent::from(mouse);
+                    let area = Rect::from(terminal.size().unwrap_or_default());
+                    let transcript = Rect {
+                        height: area.height.saturating_sub(2),
+                        ..area
+                    };
+                    app.on_mouse(mouse, transcript);
+                    Step::Continue
+                }
+                // Channel closed (reader died) or other events: keep
+                // going; they just trigger the redraw above.
                 Some(_) => Step::Continue,
                 None => Step::Quit,
             },
@@ -338,7 +356,12 @@ fn spawn_key_reader(tx: tokio::sync::mpsc::Sender<Event>) {
 fn setup_terminal() -> anyhow::Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
     terminal::enable_raw_mode().context("enable raw mode")?;
     let mut stdout = std::io::stdout();
-    execute!(stdout, terminal::EnterAlternateScreen).context("enter alternate screen")?;
+    execute!(
+        stdout,
+        terminal::EnterAlternateScreen,
+        event::EnableMouseCapture
+    )
+    .context("enter alternate screen")?;
     let backend = CrosstermBackend::new(stdout);
     Terminal::new(backend).context("create terminal")
 }
@@ -347,7 +370,12 @@ fn restore_terminal(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
 ) -> anyhow::Result<()> {
     terminal.show_cursor().ok();
-    execute!(terminal.backend_mut(), terminal::LeaveAlternateScreen).ok();
+    execute!(
+        terminal.backend_mut(),
+        event::DisableMouseCapture,
+        terminal::LeaveAlternateScreen
+    )
+    .ok();
     terminal::disable_raw_mode().ok();
     Ok(())
 }
