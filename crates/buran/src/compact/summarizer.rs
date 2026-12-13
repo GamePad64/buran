@@ -42,6 +42,24 @@ impl BuiltinSummarizer {
     pub fn new(llm: LlmClient) -> Self {
         Self { llm }
     }
+
+    /// Builds a summarizer on the `[roles] summarizer` model (ADR 0015):
+    /// the Aider use case — summaries from a cheaper model than the
+    /// session's. `new(llm)` stays for the session-model fallback.
+    /// Panics only on an invalid base_url — a load-time-validated config
+    /// value, so construction is infallible by contract.
+    pub fn with_model(model: &crate::config::ResolvedModel) -> Self {
+        Self {
+            llm: LlmClient::new(&crate::config::ProviderConfig {
+                name: format!("summarizer/{}", model.provider),
+                base_url: model.base_url.clone(),
+                model: model.model.clone(),
+                api_key: model.api_key.clone(),
+                context_window: model.context_window,
+            })
+            .expect("valid ResolvedModel base_url"),
+        }
+    }
 }
 
 impl Summarizer for BuiltinSummarizer {
@@ -133,5 +151,21 @@ mod tests {
             "contentless turn renders nothing: {text}"
         );
         assert!(text.contains("tool result: the file body"), "{text}");
+    }
+
+    #[test]
+    fn with_model_uses_the_role_model_not_the_session_model() {
+        let resolved = crate::config::ResolvedModel {
+            provider: "cheap".into(),
+            model: "qwen3:0.6b".into(),
+            base_url: "http://cheap.test/v1".into(),
+            api_key: crate::config::ApiKey::Explicit("k".into()),
+            context_window: Some(32_768),
+            temperature: None,
+            max_tokens: None,
+            top_p: None,
+        };
+        let summarizer = BuiltinSummarizer::with_model(&resolved);
+        assert_eq!(summarizer.llm.model_name(), "qwen3:0.6b");
     }
 }
