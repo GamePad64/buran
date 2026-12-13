@@ -854,6 +854,12 @@ async fn run_prompt_turn(
             )));
         }
         handle.turn_in_flight = true;
+        // Reset the cancel flag from a previous turn: `session/cancel`
+        // sets it to `true` and nothing else clears it, so a fresh prompt
+        // would otherwise observe the stale `true` and resolve instantly
+        // as cancelled (sticky cancel). Safe because a new prompt only
+        // starts when no turn is in flight.
+        handle.cancel_tx.send_modify(|flag| *flag = false);
         let starting_history_len = handle.session.history.len();
         let cancel_rx = handle.cancel_tx.subscribe();
         (
