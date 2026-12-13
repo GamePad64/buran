@@ -293,3 +293,86 @@ fn scrollbar_thumb_reaches_track_bottom_at_follow_mode() {
         "the thumb must not sit at the top when following the tail; track: {track:?}"
     );
 }
+
+/// Overlays are opaque: cells inside the picker box never carry transcript
+/// text beneath them, and the slash menu's band hides the rows under it.
+#[test]
+fn overlays_are_opaque() {
+    use buran_tui::ui::Picker;
+
+    let filler = || {
+        (0..50)
+            .map(|i| Entry::Assistant(format!("filler {i}")))
+            .collect::<Vec<Entry>>()
+    };
+
+    // Picker open, centered: no "filler" text inside the box's inner area.
+    let mut app = App::default();
+    for e in filler() {
+        app.entries.push(e);
+    }
+    app.picker = Some(Picker {
+        rows: vec![],
+        hidden: 0,
+        ..Picker::default()
+    });
+    let screen = screen_with_owned(&mut app, 60, 24);
+    let lines: Vec<&str> = screen.lines().collect();
+    // Empty picker: box = 3/4 of 60 wide (x 7..51), height 3, centered on
+    // 24 rows (y 10..13). Only the box interior must be filler-free — text
+    // left of the box and the scrollbar column (59) are legitimately base.
+    for y in 10..13u16 {
+        let inner: String = lines[y as usize].chars().skip(8).take(43).collect();
+        assert!(
+            !inner.contains("filler"),
+            "picker box must be opaque; row {y}: {inner:?}"
+        );
+    }
+
+    // Slash menu open: the band (full width, y 16..20 above the bottom
+    // chrome) must hide the transcript rows under it.
+    let mut app = App::default();
+    for e in filler() {
+        app.entries.push(e);
+    }
+    app.commands = vec![buran_tui::ui::CommandRow {
+        name: "dump".into(),
+        description: "d".into(),
+    }];
+    app.menu_selected = Some(0);
+    app.set_input("/");
+    let screen = screen_with_owned(&mut app, 60, 24);
+    let lines: Vec<&str> = screen.lines().collect();
+    // One filtered row: the band is a single line just above the bottom
+    // chrome (y 19).
+    for y in 19..20u16 {
+        let row = lines[y as usize];
+        assert!(
+            !row.contains("filler"),
+            "menu band must be opaque; row {y}: {row}"
+        );
+    }
+}
+
+fn screen_with_owned(app: &mut App, width: u16, height: u16) -> String {
+    let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
+    let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
+    terminal
+        .draw(|frame| buran_tui::ui::draw(frame, app, &mut ratcn, &Theme::default_dark()))
+        .expect("draw");
+    (0..height)
+        .map(|y| {
+            (0..width)
+                .map(|x| {
+                    terminal
+                        .backend()
+                        .buffer()
+                        .cell((x, y))
+                        .map(|c| c.symbol())
+                        .unwrap_or(" ")
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}

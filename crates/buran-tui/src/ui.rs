@@ -8,7 +8,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 use ratcn::Button;
 use ratcn::Dialog;
@@ -813,7 +813,7 @@ pub fn declare_input_field(ctx: &mut DeclareCtx<'_, App, Msg>) {
 /// dims what it covers and routes keys to its subtree (no menu keys
 /// reach the input line while it is open). Cursor and window are
 /// value-keyed: the id from [`Picker::focused_id`] and the stored offset.
-fn declare_picker(ctx: &mut DeclareCtx<'_, App, Msg>) {
+fn declare_picker(ctx: &mut DeclareCtx<'_, App, Msg>, theme: &Theme) {
     let Some(picker) = ctx.state().picker.as_ref() else {
         return;
     };
@@ -847,6 +847,14 @@ fn declare_picker(ctx: &mut DeclareCtx<'_, App, Msg>) {
         box_area,
         ScopeOptions::default(),
         |ctx| {
+            // Opaque base: Clear wipes the glyphs beneath the box, then the
+            // theme's surface fills it — the dimmed transcript never shows
+            // through the picker.
+            ctx.paint_widget(Clear, box_area);
+            ctx.paint_widget(
+                Block::default().style(Style::default().bg(theme.surface)),
+                box_area,
+            );
             let rows = &ctx.state().picker.as_ref().expect("checked above").rows;
             let items: Vec<ListItem<String>> = rows
                 .iter()
@@ -895,15 +903,6 @@ fn declare_picker(ctx: &mut DeclareCtx<'_, App, Msg>) {
 /// ratcn layers, which is exactly why the overlays are layers).
 pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme: &Theme) {
     let area = frame.area();
-    // With the permission modal up, the field is not declared, so the
-    // frozen prompt in `render_input` paints over the unchallenged row.
-    ratcn.render(frame, area, app, theme, |ctx| {
-        declare_input_field(ctx);
-        declare_menu(ctx);
-        declare_picker(ctx);
-        declare_modal(ctx);
-    });
-
     // The bottom band is four rows: top border (───), the input line
     // (❯ + field), the bottom border (───), the status line.
     let [transcript, bottom] =
@@ -916,6 +915,9 @@ pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme
     ])
     .areas(bottom);
 
+    // Base widgets paint FIRST: Ratcn::render writes straight into the
+    // frame buffer, so anything painted after it would overwrite the
+    // overlays' pixels instead of sitting beneath them.
     render_transcript(frame, app, transcript);
     let border = Block::default()
         .borders(Borders::TOP)
@@ -924,7 +926,18 @@ pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme
         frame.render_widget(&border, Rect { height: 1, ..row });
     }
     render_status(frame, app, app.session_info.as_ref(), status);
+    // With the permission modal up, the field is not declared, so the
+    // frozen prompt in `render_input` paints over the unchallenged row.
     render_input(frame, app, input);
+
+    // Overlays last: the input field, then the modal/popup layers, which
+    // dim what they cover and paint opaquely above the base widgets.
+    ratcn.render(frame, area, app, theme, |ctx| {
+        declare_input_field(ctx);
+        declare_menu(ctx, theme);
+        declare_picker(ctx, theme);
+        declare_modal(ctx);
+    });
 }
 
 /// One picker row: `age  dir  title`.
@@ -945,7 +958,7 @@ fn picker_row_label(row: &crate::sessions::SessionRow) -> String {
 /// transcript while the reserved band in `draw` stays empty — the menu can
 /// then grow beyond the band without hiding rows. Cursor keyed by command
 /// name; the List reports the window offset with each move.
-fn declare_menu(ctx: &mut DeclareCtx<'_, App, Msg>) {
+fn declare_menu(ctx: &mut DeclareCtx<'_, App, Msg>, theme: &Theme) {
     if ctx.state().menu_selected.is_none() {
         return;
     }
@@ -967,6 +980,12 @@ fn declare_menu(ctx: &mut DeclareCtx<'_, App, Msg>) {
         band,
         PopupOptions::default(),
         |ctx| {
+            // Opaque base so the transcript does not show through the rows.
+            ctx.paint_widget(Clear, ctx.area());
+            ctx.paint_widget(
+                Block::default().style(Style::default().bg(theme.field)),
+                ctx.area(),
+            );
             let items: Vec<ListItem<String>> = rows
                 .iter()
                 .map(|row| {
