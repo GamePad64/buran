@@ -239,17 +239,17 @@ fn input_row_renders_prompt_and_text() {
         .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .unwrap();
     let backend = terminal.backend();
-    // The input row is the last one: the prompt, then the field's text.
+    // The input row is second from the bottom: the prompt, the field's text.
     let row: String = (0..20)
         .map(|x| {
             backend
                 .buffer()
-                .cell((x, 4))
+                .cell((x, 3))
                 .map(|c| c.symbol())
                 .unwrap_or(" ")
         })
         .collect::<String>();
-    assert!(row.starts_with("you: ab"), "{row:?}");
+    assert!(row.starts_with("❯ ab"), "{row:?}");
 }
 
 #[test]
@@ -270,12 +270,12 @@ fn input_row_keeps_the_query_while_menu_is_open() {
         .map(|x| {
             backend
                 .buffer()
-                .cell((x, 4))
+                .cell((x, 3))
                 .map(|c| c.symbol())
                 .unwrap_or(" ")
         })
         .collect::<String>();
-    assert!(row.starts_with("you: /co"), "{row:?}");
+    assert!(row.starts_with("❯ /co"), "{row:?}");
 }
 
 #[test]
@@ -289,7 +289,7 @@ fn frozen_input_renders_while_modal_is_up() {
         "tool",
     ));
     // Tall enough that the centered modal (7 rows) leaves the input row
-    // (the last one) uncovered.
+    // (second from the bottom) uncovered.
     let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
     terminal
         .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
@@ -299,10 +299,10 @@ fn frozen_input_renders_while_modal_is_up() {
         .map(|x| {
             backend
                 .buffer()
-                .cell((x, 23))
+                .cell((x, 22))
                 .map(|c| c.symbol())
                 .unwrap_or(" ")
         })
         .collect::<String>();
-    assert!(row.starts_with("you: draft"), "{row:?}");
+    assert!(row.starts_with("❯ draft"), "{row:?}");
 }

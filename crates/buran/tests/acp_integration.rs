@@ -256,6 +256,76 @@ async fn prompt_response_carries_end_turn() {
         .expect("ACP connection failed");
 }
 
+/// A turn whose final SSE chunk carries `usage` must surface the ACP
+/// `UsageUpdate` notification (context used / window size) after the
+/// turn — the data the clients' status bars render.
+#[tokio::test(flavor = "current_thread")]
+async fn turn_with_usage_emits_usage_update() {
+    let body = format!(
+        "data: {}\n\n{}",
+        r#"{"choices":[{"delta":{"content":"ok"}}],"usage":{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050}}"#,
+        stop_and_done()
+    );
+    let m = MockTransport::new();
+    m.push_response_frames(sse(vec![Box::leak(body.into_boxed_str())]));
+    let m2 = m.clone();
+
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+        session.send_prompt("hi")?;
+        // Drain until the PromptResponse (the UsageUpdate follows the
+        // chunks; it may land before or after the response, so both are
+        // consumed and the update captured on sight).
+        let mut usage = None;
+        loop {
+            match session.read_update().await? {
+                SessionMessage::PromptResponse(_) => break,
+                message => {
+                    if let Some(notification) = as_notification(message)
+                        && let agent_client_protocol::v1::schema::SessionUpdate::UsageUpdate(u) =
+                            notification.update
+                    {
+                        usage = Some(u);
+                    }
+                }
+            }
+        }
+        // The update may arrive after the response too; keep reading.
+        while usage.is_none() {
+            let message = session.read_update().await?;
+            if let Some(notification) = as_notification(message)
+                && let agent_client_protocol::v1::schema::SessionUpdate::UsageUpdate(u) =
+                    notification.update
+            {
+                usage = Some(u);
+            }
+        }
+        let usage = usage.expect("usage update must arrive");
+        assert_eq!(usage.used, 1000);
+        assert_eq!(
+            usage.size, 128_000,
+            "window defaults to the 128k hard default"
+        );
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
 /// The system prompt must reach the LLM request: AGENTS.md instructions
 /// from the session cwd become the system message of the outgoing chat
 /// request.

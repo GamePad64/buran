@@ -248,14 +248,13 @@ fn streaming_spinner_glyph_differs_between_frames() {
                     buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark())
                 })
                 .expect("draw");
-            // The status row is the second-to-last row (transcript, status,
-            // input from the bottom).
+            // The status row is the last row (above it: border, input).
             (0..width)
                 .map(|x| {
                     terminal
                         .backend()
                         .buffer()
-                        .cell((x, height - 2))
+                        .cell((x, height - 1))
                         .map(|c| c.symbol().to_string())
                         .unwrap_or_else(|| " ".to_string())
                 })
@@ -274,7 +273,8 @@ fn scrollbar_thumb_reaches_track_bottom_at_follow_mode() {
         .map(|i| Entry::Assistant(format!("line {i}")))
         .collect();
     let screen = screen_with(entries, 60, 24);
-    let track = (0..22u16)
+    // The transcript pane is the top 21 rows (3 bottom rows are chrome).
+    let track = (0..21u16)
         .map(|y| {
             screen
                 .lines()

@@ -110,6 +110,22 @@ async fn run_app(
 ) -> anyhow::Result<()> {
     let client = AcpClient::spawn(agent_command, resume, fork).await?;
     let mut app = App::default();
+    // Status bar's right blocks: cwd is known locally; the provider/model
+    // label comes from the same config the spawned agent loaded (the
+    // context-usage block fills from the agent's UsageUpdates, not here).
+    {
+        let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+        let model =
+            buran::config::Config::load(Some(cwd.as_path()), |name| std::env::var(name).ok())
+                .ok()
+                .and_then(|config| config.provider)
+                .map(|provider| format!("{}/{}", provider.name, provider.model));
+        app.session_info = Some(ui::SessionInfo {
+            cwd,
+            model,
+            ..Default::default()
+        });
+    }
     // The ratcn component runtime and its theme live beside the app state;
     // the input line is a ratcn TextArea whose edits arrive as messages.
     let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
@@ -210,6 +226,14 @@ async fn run_app(
                 }
                 Some(ClientEvent::ToolCallOutput { text }) => {
                     app.append_tool_output(&text);
+                    Step::Continue
+                }
+                // End-of-turn context usage: updates the status bar's
+                // rightmost block.
+                Some(ClientEvent::Usage { used, size }) => {
+                    let info = app.session_info.get_or_insert_with(Default::default);
+                    info.context_used = Some(used);
+                    info.context_size = size;
                     Step::Continue
                 }
                 Some(ClientEvent::ToolCallFinished {

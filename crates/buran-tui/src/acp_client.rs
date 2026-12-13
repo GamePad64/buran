@@ -154,6 +154,9 @@ pub enum ClientEvent {
     /// A chunk of live tool output (an MCP progress message forwarded by
     /// the agent as flat text content on a status-less ToolCallUpdate).
     ToolCallOutput { text: String },
+    /// Context window usage after a completed turn (the agent's
+    /// `UsageUpdate`): tokens in context and window size.
+    Usage { used: u64, size: u64 },
 }
 
 /// How long the permission handler waits for the UI answer before
@@ -399,6 +402,14 @@ impl AcpClient {
                                         call_id: update.tool_call_id.0.to_string(),
                                         status,
                                         diff,
+                                    })
+                                    .await;
+                            }
+                            SessionUpdate::UsageUpdate(update) => {
+                                let _ = event_tx_chunk
+                                    .send(ClientEvent::Usage {
+                                        used: update.used,
+                                        size: update.size,
                                     })
                                     .await;
                             }

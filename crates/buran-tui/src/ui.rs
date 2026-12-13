@@ -8,7 +8,7 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{
-    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+    Block, BorderType, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
 use ratcn::Button;
 use ratcn::Dialog;
@@ -25,8 +25,8 @@ use ratcn::text_edit::{CursorMove, WrapMode};
 
 use crate::acp_client::{Answer, PermissionQuestion};
 
-/// Width of the "you: " prompt, which sits left of the field ratcn paints.
-const PROMPT_WIDTH: u16 = 5;
+/// Width of the "❯ " prompt, which sits left of the field ratcn paints.
+const PROMPT_WIDTH: u16 = 2;
 
 /// Braille spinner frames shown in the status line while a turn streams.
 /// A local const table instead of a spinner crate: `ratatui-spinner` on
@@ -202,6 +202,24 @@ pub struct App {
     /// so the thumb follows the pointer without jumping to it. `None` =
     /// not dragging.
     pub thumb_drag_row: Option<u16>,
+    /// What the status bar's right blocks show (cwd, model, context
+    /// usage). Filled by the event loop from config + `UsageUpdate`s;
+    /// `None` = show state blocks only.
+    pub session_info: Option<SessionInfo>,
+}
+
+/// Status-bar data independent of the turn state, updated by protocol
+/// events rather than keys.
+#[derive(Debug, Clone, Default)]
+pub struct SessionInfo {
+    /// The session working directory (displayed shortened).
+    pub cwd: std::path::PathBuf,
+    /// Provider/model label, e.g. `openai/gpt-5`.
+    pub model: Option<String>,
+    /// Tokens currently in context (`UsageUpdate.used`).
+    pub context_used: Option<u64>,
+    /// Total window (`UsageUpdate.size`).
+    pub context_size: u64,
 }
 
 impl App {
@@ -770,7 +788,7 @@ pub fn declare_input_field(ctx: &mut DeclareCtx<'_, App, Msg>) {
     let field = Rect {
         x: area.x + PROMPT_WIDTH,
         width: area.width.saturating_sub(PROMPT_WIDTH),
-        y: area.bottom().saturating_sub(1),
+        y: area.bottom().saturating_sub(2),
         height: 1,
     };
     // Also undeclared while the slash menu is open: the menu's List must
@@ -885,15 +903,30 @@ pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme
         declare_modal(ctx);
     });
 
-    let [transcript, status, input] = Layout::vertical([
-        Constraint::Min(1),
+    // The bottom band is three rows: the top border (───), the input line
+    // (❯ + field), the status line. The Block frames the prompt without a
+    // custom glyph strip.
+    let [transcript, bottom] =
+        Layout::vertical([Constraint::Min(1), Constraint::Length(3)]).areas(area);
+    let [border_top, input, status] = Layout::vertical([
+        Constraint::Length(1),
         Constraint::Length(1),
         Constraint::Length(1),
     ])
-    .areas(area);
+    .areas(bottom);
 
     render_transcript(frame, app, transcript);
-    render_status(frame, app, status);
+    let border = Block::default()
+        .borders(Borders::TOP)
+        .border_type(BorderType::Plain);
+    frame.render_widget(
+        &border,
+        Rect {
+            height: 1,
+            ..border_top
+        },
+    );
+    render_status(frame, app, app.session_info.as_ref(), status);
     render_input(frame, app, input);
 }
 
@@ -926,7 +959,8 @@ fn declare_menu(ctx: &mut DeclareCtx<'_, App, Msg>) {
     let area = ctx.area();
     let band = Rect {
         x: area.x,
-        y: area.bottom().saturating_sub(2 + rows.len() as u16),
+        // 3 rows of bottom chrome (border, input, status) stay visible.
+        y: area.bottom().saturating_sub(3 + rows.len() as u16),
         width: area.width,
         height: rows.len() as u16,
     };
@@ -1140,33 +1174,106 @@ fn transcript_lines(app: &App) -> Vec<Line<'static>> {
     lines
 }
 
-fn render_status(frame: &mut Frame, app: &App, area: Rect) {
-    let state = if app.question.is_some() {
-        Span::styled(
-            " permission? ",
-            Style::default().bg(Color::Yellow).fg(Color::Black),
-        )
+/// One status-bar segment: a left-anchored or right-anchored chunk of
+/// text. New blocks append to [`status_segments`] without touching the
+/// renderer.
+struct StatusSegment {
+    text: String,
+    style: Style,
+    /// `true` = right-aligned (trailing segments pack from the right
+    /// edge, left ones from the left edge, priority to the left ones).
+    right: bool,
+}
+
+/// Builds the status bar from independent blocks — the extension point
+/// the user asked for: add a segment here, the renderer places it.
+fn status_segments(app: &App, info: Option<&SessionInfo>) -> Vec<StatusSegment> {
+    let dim = Style::default().fg(Color::DarkGray);
+    let mut segments: Vec<StatusSegment> = Vec::new();
+
+    // Left blocks: the turn state (spinner / permission hint).
+    if app.question.is_some() {
+        segments.push(StatusSegment {
+            text: " permission? ".into(),
+            style: Style::default().bg(Color::Yellow).fg(Color::Black),
+            right: false,
+        });
     } else if app.streaming {
-        let glyph = Span::styled(
-            format!(
+        segments.push(StatusSegment {
+            text: format!(
                 " {} ",
                 SPINNER_FRAMES[app.spin_frame % SPINNER_FRAMES.len()]
             ),
-            Style::default().bg(Color::Blue).fg(Color::White),
-        );
-        let text = Span::styled(
-            " streaming… (Esc: cancel the turn; Ctrl-R waits) ",
-            Style::default().bg(Color::Blue).fg(Color::White),
-        );
-        frame.render_widget(Line::from(vec![glyph, text]), area);
-        return;
+            style: Style::default().bg(Color::Blue).fg(Color::White),
+            right: false,
+        });
+        segments.push(StatusSegment {
+            text: " streaming… (Esc: cancel the turn; Ctrl-R waits) ".into(),
+            style: dim,
+            right: false,
+        });
     } else {
-        Span::styled(
-            " ready (Ctrl-R: sessions) ",
-            Style::default().fg(Color::DarkGray),
-        )
-    };
-    frame.render_widget(Line::from(vec![state]), area);
+        segments.push(StatusSegment {
+            text: " ready (Ctrl-R: sessions) ".into(),
+            style: dim,
+            right: false,
+        });
+    }
+
+    // Right blocks: cwd, provider/model, context usage.
+    if let Some(info) = info {
+        segments.push(StatusSegment {
+            text: format!("{} ", info.cwd.display()),
+            style: dim,
+            right: true,
+        });
+        if let Some(model) = &info.model {
+            segments.push(StatusSegment {
+                text: format!("{model} "),
+                style: dim,
+                right: true,
+            });
+        }
+        if let Some(used) = info.context_used {
+            let pct = if info.context_size > 0 {
+                (
+                    used as f64 / info.context_size as f64 * 100.0,
+                    info.context_size,
+                )
+            } else {
+                (0.0, 0)
+            };
+            segments.push(StatusSegment {
+                text: format!("{:.1}%/{}k", pct.0, pct.1 / 1000),
+                style: dim,
+                right: true,
+            });
+        }
+    }
+    segments
+}
+
+/// Lays the segments onto one row: left ones from the left edge, right
+/// ones (in reverse) from the right edge. Truncates whatever overflows —
+/// the left (state) blocks win the space.
+fn render_status(frame: &mut Frame, app: &App, info: Option<&SessionInfo>, area: Rect) {
+    let mut left: Vec<Span> = Vec::new();
+    let mut right: Vec<Span> = Vec::new();
+    for seg in status_segments(app, info) {
+        let span = Span::styled(seg.text, seg.style);
+        if seg.right {
+            right.push(span);
+        } else {
+            left.push(span);
+        }
+    }
+    let mut spans = left;
+    let right_width: usize = right.iter().map(|s| s.content.len()).sum();
+    if area.width as usize > right_width {
+        spans.push(Span::raw(" ".repeat(area.width as usize - right_width)));
+    }
+    spans.extend(right);
+    frame.render_widget(Paragraph::new(Line::from(spans)), area);
 }
 
 fn render_input(frame: &mut Frame, app: &App, area: Rect) {
@@ -1183,7 +1290,7 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         Style::default().add_modifier(Modifier::BOLD)
     };
-    let mut spans = vec![Span::styled("you: ", Style::default().fg(Color::Cyan))];
+    let mut spans = vec![Span::styled("❯ ", Style::default().fg(Color::Cyan))];
     if blocked {
         // The keyboard is elsewhere; no edit cursor is shown.
         spans.push(Span::styled(app.submitted_text(), style));

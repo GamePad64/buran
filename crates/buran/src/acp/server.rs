@@ -19,7 +19,7 @@ use agent_client_protocol::{
         PromptRequest, PromptResponse, SessionId, SessionMode, SessionModeId, SessionModeState,
         SessionNotification, SessionUpdate, SetSessionModeRequest, SetSessionModeResponse,
         StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus,
-        ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+        ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
     },
 };
 use tokio::sync::{mpsc, watch};
@@ -918,6 +918,25 @@ async fn run_prompt_turn(
         cancel_rx,
     };
     let result = run_prompt_turn_inner(state, provider, req, conn, turn).await;
+    // Context-usage update (ACP `UsageUpdate`) after every completed
+    // turn: clients that render it (buran-tui's status bar) get the
+    // tokens-in-context / window-size pair. The window is the provider's
+    // configured one (the same 128k default the auto-compaction check
+    // uses); usage may be absent (some endpoints skip it) — then no
+    // update goes out and the client keeps its last value. A send failure
+    // degrades like every other notification: the turn result stands.
+    if let Ok((_, Some(summary))) = result.as_ref()
+        && let Some(usage) = &summary.usage
+    {
+        let window = state
+            .provider_window
+            .map_or(0, |w| w as u64)
+            .max(usage.total_tokens);
+        let _ = conn.send_notification(SessionNotification::new(
+            req.session_id.clone(),
+            SessionUpdate::UsageUpdate(UsageUpdate::new(usage.prompt_tokens, window)),
+        ));
+    }
     {
         let mut sessions = state.sessions.lock().expect("sessions lock");
         if let Some(handle) = sessions.get_mut(&req.session_id) {
