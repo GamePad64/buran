@@ -148,6 +148,8 @@ fn body_contains(req: &hclient::mock::RecordedRequest, needle: &str) -> bool {
 fn test_config(skills_dirs: Vec<std::path::PathBuf>) -> buran::config::Config {
     buran::config::Config {
         provider: Some(provider()),
+        providers: Default::default(),
+        roles: Default::default(),
         mcp_servers: Vec::new(),
         skills_dirs,
         permission: buran::config::PermissionPolicy::Ask,

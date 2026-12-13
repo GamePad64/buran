@@ -111,7 +111,7 @@ fn spawn_returns_an_agent_id_for_a_lifecycle_child() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"unused\"\napi_key = \"x\"\n",
+        "[providers.p]\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"x\"\n[roles]\nsession = \"p/unused\"\n",
     )
     .unwrap();
 
@@ -161,7 +161,7 @@ fn wait_unknown_id_errors_and_wait_timeout_reports_status() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"unused\"\napi_key = \"x\"\n",
+        "[providers.p]\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"x\"\n[roles]\nsession = \"p/unused\"\n",
     )
     .unwrap();
     let resp = proc.request(
@@ -247,7 +247,7 @@ fn e2e_spawn_wait_returns_the_child_final_text_and_marks_the_transcript() {
     std::fs::write(
         home.path().join(".config/buran/config.toml"),
         format!(
-            "[subagents]\nenabled = true\n\n[provider]\nbase_url = \"http://{addr}/v1\"\nmodel = \"stub-model\"\napi_key = \"x\"\n"
+            "[subagents]\nenabled = true\n\n[providers.p]\nbase_url = \"http://{addr}/v1\"\napi_key = \"x\"\n[roles]\nsession = \"p/stub-model\"\n"
         ),
     )
     .unwrap();
@@ -342,7 +342,7 @@ fn spawn_enforces_max_children() {
     std::fs::create_dir_all(home.path().join(".config/buran")).unwrap();
     std::fs::write(
         home.path().join(".config/buran/config.toml"),
-        "[subagents]\nenabled = true\nmax_children = 2\n\n[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"unused\"\napi_key = \"x\"\n",
+        "[subagents]\nenabled = true\nmax_children = 2\n\n[providers.p]\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"x\"\n[roles]\nsession = \"p/unused\"\n",
     )
     .unwrap();
 
@@ -388,7 +388,7 @@ fn cap_frees_slots_when_children_finish_and_crash_reports_promptly() {
     std::fs::create_dir_all(home.path().join(".config/buran")).unwrap();
     std::fs::write(
         home.path().join(".config/buran/config.toml"),
-        "[subagents]\nenabled = true\nmax_children = 1\n\n[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"unused\"\napi_key = \"x\"\n",
+        "[subagents]\nenabled = true\nmax_children = 1\n\n[providers.p]\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"x\"\n[roles]\nsession = \"p/unused\"\n",
     )
     .unwrap();
     let home_path = home.path().to_path_buf();

@@ -160,17 +160,13 @@ pub async fn agent_builder_with_config(
         .as_ref()
         .and_then(|p| p.context_window)
         .or(Some(128_000));
-    let summarizer_provider = config
-        .compaction
-        .summarizer
-        .as_ref()
-        .map(|s| ProviderConfig {
-            name: "compaction-summarizer".into(),
-            base_url: s.base_url.clone(),
-            model: s.model.clone(),
-            api_key: crate::config::ApiKey::FromEnv(s.api_key_env.clone()),
-            context_window: None,
-        });
+    let summarizer_provider = config.roles.summarizer.as_ref().map(|m| ProviderConfig {
+        name: "compaction-summarizer".into(),
+        base_url: m.base_url.clone(),
+        model: m.model.clone(),
+        api_key: m.api_key.clone(),
+        context_window: m.context_window,
+    });
     let state = Arc::new(ServerState {
         compaction_auto: config.compaction.auto,
         compaction_reserve: config.compaction.reserve,

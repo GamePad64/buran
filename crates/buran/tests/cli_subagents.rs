@@ -46,7 +46,7 @@ fn provider_override_reaches_the_child_provider() {
     std::fs::create_dir_all(home.path().join(".config/buran")).unwrap();
     std::fs::write(
         home.path().join(".config/buran/config.toml"),
-        "[provider]\nbase_url = \"http://parent.test/v1\"\nmodel = \"parent-model\"\napi_key = \"x\"\n",
+        "[providers.main]\nbase_url = \"http://parent.test/v1\"\napi_key = \"x\"\n[roles]\nsession = \"main/parent-model\"\n",
     )
     .unwrap();
 

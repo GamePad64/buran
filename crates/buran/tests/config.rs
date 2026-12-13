@@ -7,11 +7,11 @@ fn parses_minimal_project_config_with_provider() {
     std::fs::write(
         dir.path().join("buran.config.toml"),
         r#"
-[provider]
-name = "openrouter"
+[providers.openrouter]
 base_url = "https://openrouter.ai/api/v1"
 api_key_env = "OPENROUTER_API_KEY"
-model = "anthropic/claude-sonnet-5.5"
+[roles]
+session = "openrouter/anthropic/claude-sonnet-5.5"
 "#,
     )
     .unwrap();
@@ -36,7 +36,7 @@ fn explicit_api_key_beats_env() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://localhost\"\napi_key = \"sk-test\"\nmodel = \"m\"\n",
+        "[providers.p]\nbase_url = \"http://localhost\"\napi_key = \"sk-test\"\n[roles]\nsession = \"p/m\"\n",
     )
     .unwrap();
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
@@ -97,12 +97,12 @@ fn global_config_is_overridden_by_project() {
     std::fs::create_dir_all(home.path().join(".config/buran")).unwrap();
     std::fs::write(
         home.path().join(".config/buran/config.toml"),
-        "[provider]\nbase_url = \"https://global.example.com\"\napi_key = \"sk-global\"\nmodel = \"global-model\"\n\n[permissions]\npolicy = \"allow_all\"\n",
+        "[providers.p]\nbase_url = \"https://global.example.com\"\napi_key = \"sk-global\"\n[roles]\nsession = \"p/global-model\"\n\n[permissions]\npolicy = \"allow_all\"\n",
     )
     .unwrap();
     std::fs::write(
         project.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"https://project.example.com\"\nmodel = \"project-model\"\n",
+        "[providers.p]\nbase_url = \"https://project.example.com\"\n[roles]\nsession = \"p/project-model\"\n",
     )
     .unwrap();
     let cfg = Config::load(Some(project.path()), |name| {
@@ -114,10 +114,11 @@ fn global_config_is_overridden_by_project() {
     })
     .unwrap();
     let p = cfg.provider.as_ref().unwrap();
-    // project fields override, unspecified fields fall back to global
+    // project registry entry wins wholesale (ADR 0015); its unset
+    // api_key falls to the BURAN_API_KEY default, NOT the global entry's
     assert_eq!(p.base_url, "https://project.example.com");
     assert_eq!(p.model, "project-model");
-    assert_eq!(p.api_key, ApiKey::Explicit("sk-global".into()));
+    assert_eq!(p.api_key, ApiKey::FromEnv("BURAN_API_KEY".into()));
     assert_eq!(cfg.permission, PermissionPolicy::AllowAll);
 }
 
@@ -152,7 +153,7 @@ fn buran_api_key_env_overrides_config() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://localhost\"\napi_key = \"sk-config\"\nmodel = \"m\"\n",
+        "[providers.p]\nbase_url = \"http://localhost\"\napi_key = \"sk-config\"\n[roles]\nsession = \"p/m\"\n",
     )
     .unwrap();
     let cfg = Config::load_with_env(
@@ -184,7 +185,7 @@ fn missing_api_key_env_var_is_named_error() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://localhost\"\napi_key_env = \"DEFINITELY_NOT_SET_XYZ\"\nmodel = \"m\"\n",
+        "[providers.p]\nbase_url = \"http://localhost\"\napi_key_env = \"DEFINITELY_NOT_SET_XYZ\"\n[roles]\nsession = \"p/m\"\n",
     )
     .unwrap();
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
@@ -246,7 +247,7 @@ fn compaction_defaults_and_toml_fields() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n",
+        "[providers.p]\nbase_url = \"http://x/v1\"\n[roles]\nsession = \"p/m\"\n",
     )
     .unwrap();
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
@@ -263,9 +264,10 @@ fn compaction_defaults_and_toml_fields() {
     std::fs::write(
         dir.path().join("buran.config.toml"),
         r#"
-[provider]
+[providers.p]
 base_url = "http://x/v1"
-model = "m"
+[roles]
+session = "p/m"
 [compaction]
 auto = false
 reserve = 4096
@@ -283,7 +285,7 @@ fn provider_context_window_parses() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\ncontext_window = 200000\n",
+        "[providers.p]\nbase_url = \"http://x/v1\"\n[models.\"p/m\"]\ncontext = \"200000\"\n[roles]\nsession = \"p/m\"\n",
     )
     .unwrap();
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
@@ -296,9 +298,10 @@ fn mcp_servers_toml_table_parses() {
     std::fs::write(
         dir.path().join("buran.config.toml"),
         r#"
-[provider]
+[providers.p]
 base_url = "http://x/v1"
-model = "m"
+[roles]
+session = "p/m"
 [[mcp_servers]]
 name = "fs"
 command = "/bin/true"
@@ -313,28 +316,48 @@ args = ["a", "b"]
 }
 
 #[test]
-fn compaction_summarizer_section_parses_and_defaults_absent() {
-    // Absent: summarizer = None → summaries use the session provider.
+fn compaction_summarizer_role_and_legacy_inline_error() {
+    // Absent: summarizer role = None → summaries use the session model.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n",
+        "[providers.p]\nbase_url = \"http://x/v1\"\n[roles]\nsession = \"p/m\"\n",
     )
     .unwrap();
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
-    assert!(
-        cfg.compaction.summarizer.is_none(),
-        "no section, no override"
-    );
+    assert!(cfg.roles.summarizer.is_none(), "no role, no override");
 
-    // Present: the full inline provider shape.
+    // Present: the `[roles] summarizer` reference resolves.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
         r#"
-[provider]
+[providers.cheap]
+base_url = "http://cheap.local/v1"
+api_key_env = "CHEAP_KEY"
+[models."cheap/sum"]
+context = "32k"
+[roles]
+session = "cheap/sum"
+summarizer = "cheap/sum"
+"#,
+    )
+    .unwrap();
+    let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
+    let s = cfg.roles.summarizer.expect("role resolved");
+    assert_eq!(s.base_url, "http://cheap.local/v1");
+    assert_eq!(s.model, "sum");
+    assert_eq!(s.context_window, Some(32_768));
+
+    // Legacy inline `[compaction.summarizer]` is a targeted error (ADR 0015).
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("buran.config.toml"),
+        r#"
+[providers.p]
 base_url = "http://x/v1"
-model = "m"
+[roles]
+session = "p/m"
 [compaction.summarizer]
 base_url = "http://cheap.local/v1"
 model = "cheap-model"
@@ -342,11 +365,8 @@ api_key_env = "CHEAP_KEY"
 "#,
     )
     .unwrap();
-    let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
-    let s = cfg.compaction.summarizer.expect("section parsed");
-    assert_eq!(s.base_url, "http://cheap.local/v1");
-    assert_eq!(s.model, "cheap-model");
-    assert_eq!(s.api_key_env, "CHEAP_KEY");
+    let err = Config::load(Some(dir.path()), |_| None).unwrap_err();
+    assert!(err.to_string().contains("ADR 0015"), "{}", err);
 }
 
 #[test]
@@ -355,7 +375,7 @@ fn subagents_section_parse_and_defaults() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n",
+        "[providers.p]\nbase_url = \"http://x/v1\"\n[roles]\nsession = \"p/m\"\n",
     )
     .unwrap();
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
@@ -363,24 +383,23 @@ fn subagents_section_parse_and_defaults() {
     assert!(!s.enabled, "absent section = disabled (opt-in)");
     assert_eq!(s.max_children, 4);
     assert_eq!(s.timeout_secs, 600);
-    assert!(s.provider.is_none(), "no override = inherit");
+    assert!(s.model.is_none(), "no override = inherit");
 
-    // Present: fields parse.
+    // Present: fields parse; the model reference resolves.
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
         r#"
-[provider]
-base_url = "http://x/v1"
-model = "m"
+[providers.cheap]
+base_url = "http://cheap.local/v1"
+api_key_env = "CHEAP_KEY"
+[roles]
+session = "cheap/sum"
 [subagents]
 enabled = true
 max_children = 2
 timeout_secs = 120
-[subagents.provider]
-base_url = "http://cheap.local/v1"
-model = "cheap-model"
-api_key_env = "CHEAP_KEY"
+model = "cheap/sum"
 "#,
     )
     .unwrap();
@@ -389,8 +408,23 @@ api_key_env = "CHEAP_KEY"
     assert!(s.enabled);
     assert_eq!(s.max_children, 2);
     assert_eq!(s.timeout_secs, 120);
-    let p = s.provider.as_ref().expect("override parsed");
-    assert_eq!(p.model, "cheap-model");
+    let m = s.model.as_ref().expect("override resolved");
+    assert_eq!(m.model, "sum");
+
+    // Legacy inline `[subagents.provider]` is a targeted error (ADR 0015).
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("buran.config.toml"),
+        r#"
+[subagents.provider]
+base_url = "http://cheap.local/v1"
+model = "cheap-model"
+api_key_env = "CHEAP_KEY"
+"#,
+    )
+    .unwrap();
+    let err = Config::load(Some(dir.path()), |_| None).unwrap_err();
+    assert!(err.to_string().contains("ADR 0015"), "{}", err);
 }
 
 #[test]
@@ -399,9 +433,10 @@ fn filter_for_subagent_drops_the_subagents_entry_only() {
     std::fs::write(
         dir.path().join("buran.config.toml"),
         r#"
-[provider]
+[providers.p]
 base_url = "http://x/v1"
-model = "m"
+[roles]
+session = "p/m"
 [[mcp_servers]]
 name = "subagents"
 command = "buran"
@@ -433,7 +468,7 @@ fn hooks_section_parse_and_defaults() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n",
+        "[providers.p]\nbase_url = \"http://x/v1\"\n[roles]\nsession = \"p/m\"\n",
     )
     .unwrap();
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
@@ -446,9 +481,10 @@ fn hooks_section_parse_and_defaults() {
     std::fs::write(
         dir.path().join("buran.config.toml"),
         r#"
-[provider]
+[providers.p]
 base_url = "http://x/v1"
-model = "m"
+[roles]
+session = "p/m"
 [hooks]
 post_tool_use = "rtk hook post-tool"
 on_turn_end = "my-bell"
@@ -471,7 +507,7 @@ fn agentsmd_files_parse_and_default() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n",
+        "[providers.p]\nbase_url = \"http://x/v1\"\n[roles]\nsession = \"p/m\"\n",
     )
     .unwrap();
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
@@ -482,9 +518,10 @@ fn agentsmd_files_parse_and_default() {
     std::fs::write(
         dir.path().join("buran.config.toml"),
         r#"
-[provider]
+[providers.p]
 base_url = "http://x/v1"
-model = "m"
+[roles]
+session = "p/m"
 [agentsmd]
 files = ["AGENTS.md", "CLAUDE.md"]
 "#,
@@ -500,7 +537,7 @@ fn diff_watch_enabled_by_default_and_configurable() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://x/v1\"\nmodel = \"m\"\n",
+        "[providers.p]\nbase_url = \"http://x/v1\"\n[roles]\nsession = \"p/m\"\n",
     )
     .unwrap();
     let cfg = Config::load(Some(dir.path()), |_| None).unwrap();
@@ -511,9 +548,10 @@ fn diff_watch_enabled_by_default_and_configurable() {
     std::fs::write(
         dir.path().join("buran.config.toml"),
         r#"
-[provider]
+[providers.p]
 base_url = "http://x/v1"
-model = "m"
+[roles]
+session = "p/m"
 [diff]
 enabled = false
 "#,
