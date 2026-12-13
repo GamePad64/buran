@@ -94,6 +94,48 @@ fn picker_marks_the_selected_row() {
 }
 
 #[test]
+fn picker_selection_wraps_circularly() {
+    let mut picker = Picker {
+        rows: vec![
+            row("a", Some("first"), "/proj"),
+            row("b", Some("second"), "/proj"),
+            row("c", Some("third"), "/proj"),
+        ],
+        hidden: 0,
+        selected: 0,
+    };
+    picker.move_selection(-1);
+    assert_eq!(picker.selected, 2, "Up on the first row wraps to the last");
+    picker.move_selection(1);
+    assert_eq!(picker.selected, 0, "Down wraps back to the first");
+}
+
+#[test]
+fn picker_scrolls_window_to_keep_selection_visible() {
+    // 15 rows render into a 12-row list; selecting the last row must bring
+    // it into the window (the first rows scroll out).
+    let mut app = App {
+        picker: Some(Picker {
+            rows: (0..15)
+                .map(|i| row(&format!("s{i}"), Some(&format!("t{i}")), "/proj"))
+                .collect(),
+            hidden: 0,
+            selected: 14,
+        }),
+        ..App::default()
+    };
+    let screen = render_to_string(&mut app, 90, 30);
+    assert!(
+        screen.contains("t14"),
+        "last row visible in window: {screen}"
+    );
+    assert!(
+        !screen.contains(" t0  "),
+        "rows scrolled off above the window: {screen}"
+    );
+}
+
+#[test]
 fn empty_picker_says_so() {
     let mut app = App {
         picker: Some(Picker {

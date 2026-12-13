@@ -55,15 +55,14 @@ pub struct Picker {
 }
 
 impl Picker {
-    /// Moves the selection; clamped, wrap-free (the list is short and a
-    /// runaway cursor at either end is clearer than a surprise wrap).
+    /// Moves the selection, wrapping circularly like the slash menu: Up on
+    /// the first row jumps to the last and back.
     pub fn move_selection(&mut self, delta: i32) {
         let len = self.rows.len();
         if len == 0 {
             return;
         }
-        let current = self.selected as i32;
-        self.selected = current.saturating_add(delta).clamp(0, len as i32 - 1) as usize;
+        self.selected = (self.selected as i32 + delta).rem_euclid(len as i32) as usize;
     }
 }
 
@@ -660,7 +659,16 @@ fn render_picker(frame: &mut Frame, picker: &Picker, area: Rect) {
             Style::default().fg(Color::DarkGray),
         )));
     }
-    for (i, row) in picker.rows.iter().enumerate() {
+    // Fixed-height scrolling window over the rows: `offset` is the first
+    // visible row, recomputed from the selection each frame so the circular
+    // wraps in `move_selection` stay in view without extra scroll state.
+    let visible = list_height as usize;
+    let offset = if visible == 0 || picker.selected < visible {
+        0
+    } else {
+        picker.selected + 1 - visible
+    };
+    for (i, row) in picker.rows.iter().enumerate().skip(offset).take(visible) {
         let marker = if i == picker.selected { " > " } else { "   " };
         let age = crate::sessions::relative_age(row.started_at, jiff::Timestamp::now());
         // cwd shortened to its last component: the picker is filtered to
