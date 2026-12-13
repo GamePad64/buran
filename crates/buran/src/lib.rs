@@ -12,3 +12,4 @@ pub mod run;
 pub mod skills;
 pub mod store;
 pub mod subagents;
+pub mod title;

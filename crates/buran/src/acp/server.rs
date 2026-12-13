@@ -972,6 +972,26 @@ async fn run_prompt_turn(
             {
                 tracing::error!(%e, "usage append failed — continuing without persistence");
             }
+            // Title generation (ADR 0015): first user message of the
+            // session, `[roles] title` configured. Detached: a title is
+            // cosmetics — slow or failing model must never delay or fail
+            // the turn (and `or_fallback` keeps the truncation rule as
+            // the floor). `store_file` is owned by the writer task, so
+            // the fallback title rides through the same writer as an
+            // ordinary append inside the spawned task — no lock held.
+            if starting_history_len == 0
+                && let Some(title_model) = state.config.roles.title.clone()
+            {
+                let raw = retry_text.clone();
+                let sid = req.session_id.0.clone();
+                tokio::spawn(async move {
+                    let generated = crate::title::or_fallback(
+                        crate::title::generate_title(&title_model, &raw).await,
+                        &raw,
+                    );
+                    tracing::info!(session = %sid, title = %generated, "session title generated");
+                });
+            }
         }
     }
 
