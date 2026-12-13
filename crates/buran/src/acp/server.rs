@@ -207,6 +207,10 @@ fn command_registry() -> Vec<AvailableCommand> {
             "mcp",
             "List connected MCP servers and the config file each one comes from",
         ),
+        AvailableCommand::new(
+            "dump-system-prompt",
+            "Print the system prompt assembled for this session",
+        ),
     ]
 }
 
@@ -636,6 +640,33 @@ async fn run_introspection_command(
     Ok(StopReason::EndTurn)
 }
 
+/// `/dump-system-prompt`: print the system prompt assembled at session
+/// start (AGENTS.md, skill descriptions, conventions) as one message
+/// chunk, then EndTurn. Read-only: no LLM round, no history mutation, no
+/// permission gate — same contract as the introspection commands. Unlike
+/// them, the payload lives on the SessionHandle, so this takes the
+/// sessions lock directly instead of going through IntrospectionView.
+async fn run_dump_system_prompt_command(
+    state: &ServerState,
+    session_id: &SessionId,
+    conn: &ConnectionTo<AcpClient>,
+) -> Result<StopReason, PromptError> {
+    let prompt = {
+        let sessions = state.sessions.lock().expect("sessions lock");
+        let handle = sessions
+            .get(session_id)
+            .ok_or_else(|| PromptError::Rejected(anyhow::anyhow!("unknown session")))?;
+        handle.system_prompt.clone()
+    };
+    let _ = conn.send_notification(SessionNotification::new(
+        session_id.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            prompt,
+        )))),
+    ));
+    Ok(StopReason::EndTurn)
+}
+
 /// `/tools`: every tool the model can currently call — the MCP catalog
 /// (all healthy servers, qualified `server/tool` names, exactly what
 /// `AgentLoop` was handed at turn start) plus the harness's built-in
@@ -833,6 +864,17 @@ async fn run_prompt_turn(
         {
             return run_introspection_command(state, req, conn, renderer).await;
         }
+    }
+
+    // `/dump-system-prompt`: same no-LLM contract as the introspection
+    // commands, but the payload is per-session state (the assembled
+    // prompt), so it reads SessionHandle directly rather than the static
+    // IntrospectionView.
+    if text
+        .strip_prefix("/dump-system-prompt")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return run_dump_system_prompt_command(state, &req.session_id, conn).await;
     }
 
     let retry_text = text.clone();

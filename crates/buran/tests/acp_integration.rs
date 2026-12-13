@@ -2289,6 +2289,111 @@ async fn production_turn_cuts_runaway_tool_loop_after_four_identical_rounds() {
         .expect("ACP connection failed");
 }
 
+/// `/dump-system-prompt` hands back the assembled system prompt (AGENTS.md
+/// instructions, skill descriptions, tool conventions) as a message chunk
+/// without an LLM round — the prompt is session state the user is entitled
+/// to inspect, and paraphrasing it through the model would be unreliable.
+#[tokio::test(flavor = "current_thread")]
+async fn dump_system_prompt_command_prints_session_prompt_without_llm_round() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("AGENTS.md"),
+        "# Instructions\nBe terse.\n",
+    )
+    .unwrap();
+
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        panic!("`/dump-system-prompt` must not call the LLM");
+    })
+    .await
+    .expect("agent builder");
+
+    let cwd = workspace.path().to_path_buf();
+    let client = Client.v1().connect_with(agent, async move |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session(cwd).block_task().start_session().await?;
+
+        session.send_prompt("/dump-system-prompt")?;
+        let mut text = String::new();
+        loop {
+            let message = session.read_update().await?;
+            match message {
+                SessionMessage::PromptResponse(_) => break,
+                other => {
+                    if let Some(n) = as_notification(other)
+                        && let SessionUpdate::AgentMessageChunk(chunk) = n.update
+                        && let ContentBlock::Text(t) = &chunk.content
+                    {
+                        text.push_str(&t.text);
+                    }
+                }
+            }
+        }
+        assert!(
+            text.contains("Be terse."),
+            "dumped prompt must contain the AGENTS.md instructions: {text}"
+        );
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// The slash registry announces /dump-system-prompt so clients can render
+/// it in their completion menus.
+#[tokio::test(flavor = "current_thread")]
+async fn new_session_announces_dump_system_prompt_command() {
+    let m = MockTransport::new();
+    let turn1 = format!("data: {}\n\n{}", text_chunk("x"), stop_and_done());
+    m.push_response_frames(sse(vec![Box::leak(turn1.into_boxed_str())]));
+
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        session.send_prompt("hi")?;
+        let mut saw_dump = false;
+        loop {
+            let message = session.read_update().await?;
+            if let SessionMessage::PromptResponse(_) = message {
+                break;
+            }
+            if let Some(n) = as_notification(message)
+                && let SessionUpdate::AvailableCommandsUpdate(update) = n.update
+            {
+                saw_dump = update
+                    .available_commands
+                    .iter()
+                    .any(|c| c.name == "dump-system-prompt");
+            }
+        }
+        assert!(
+            saw_dump,
+            "AvailableCommandsUpdate must list /dump-system-prompt"
+        );
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
 /// After `newSession` the agent announces its slash commands
 /// (`SessionUpdate::AvailableCommandsUpdate`): clients render completion
 /// menus from this, so the registry must name /compact with a human
