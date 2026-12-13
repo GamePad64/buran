@@ -159,6 +159,7 @@ fn test_config(skills_dirs: Vec<std::path::PathBuf>) -> buran::config::Config {
         agentsmd: Default::default(),
         diff: Default::default(),
         hooks: Default::default(),
+        tui: Default::default(),
     }
 }
 
@@ -434,7 +435,7 @@ done
         command: "bash".into(),
         args: vec!["-c".into(), script],
         env: BTreeMap::new(),
-        source: std::path::PathBuf::from("test"),
+        source: std::path::PathBuf::from("<test>"),
     }];
 
     let agent = buran::acp::agent_builder_with_config(config, move |_provider| {
