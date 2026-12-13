@@ -20,10 +20,11 @@ use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, read};
 use ratatui::crossterm::{execute, terminal};
+use std::io::Write;
 
 use acp_client::{AcpClient, ClientEvent, TurnHandle};
 use ratcn::runtime::Ratcn;
-use ui::{App, Msg};
+use ui::{App, Msg, progress_escape};
 
 #[derive(Parser)]
 #[command(
@@ -116,14 +117,34 @@ async fn run_app(
 
     // The in-flight turn, if any.
     let mut turn: Option<TurnHandle> = None;
+    // Last frame's streaming state, for OSC 9;4 edge emission (the escape
+    // goes out only on a transition, not every redraw).
+    let mut last_streaming = app.streaming;
 
     loop {
         // Draw before blocking on anything: the first frame, and any
         // state change from the previous loop iteration, hit the screen
         // before the next event.
+        // Animate the spinner before drawing: while streaming, every loop
+        // iteration (any event or turn completion) yields the next glyph.
+        if app.streaming {
+            app.spin_frame = app.spin_frame.wrapping_add(1);
+        }
         terminal
             .draw(|frame| ui::draw(frame, &mut app, &mut ratcn, theme))
             .context("draw failed")?;
+
+        // OSC 9;4 edge emission, after the frame so the escape never
+        // interleaves with a partial ratatui diff. crossterm's execute!
+        // writes straight to stdout — safe here: the TUI owns the terminal,
+        // and the write lands between complete frames.
+        if app.streaming != last_streaming {
+            let session = client.current_session_id().map(|s| s.to_string());
+            let escape = progress_escape(app.streaming, session.as_deref());
+            let _ = std::io::stdout().write_all(escape.as_bytes());
+            let _ = std::io::stdout().flush();
+            last_streaming = app.streaming;
+        }
 
         let step = tokio::select! {
             // Keyboard: quit, edit the input, submit a line, answer the
@@ -222,6 +243,13 @@ async fn run_app(
             }
             Step::SwitchSession(id) => {
                 switch_with_rollback(terminal, &client, &mut app, &mut turn, &id).await;
+                // The terminal tab now names the session that just became
+                // active (OSC 0; a failed switch rolled back, so name what
+                // the client actually points at).
+                let session = client.current_session_id().map(|s| s.to_string());
+                let escape = progress_escape(app.streaming, session.as_deref());
+                let _ = std::io::stdout().write_all(escape.as_bytes());
+                let _ = std::io::stdout().flush();
             }
         }
     }

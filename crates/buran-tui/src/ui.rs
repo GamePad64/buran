@@ -25,6 +25,30 @@ use crate::acp_client::{Answer, PermissionQuestion};
 /// Width of the "you: " prompt, which sits left of the field ratcn paints.
 const PROMPT_WIDTH: u16 = 5;
 
+/// Braille spinner frames shown in the status line while a turn streams.
+/// A local const table instead of a spinner crate: `ratatui-spinner` on
+/// crates.io is an empty namespace reservation (no public API at any
+/// published version), and ten glyphs do not justify `throbber-widgets-tui`.
+pub const SPINNER_FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+/// The OSC escape for the terminal-level state (kitty/foot/iTerm2 OSC 9;4
+/// progress; OSC 0 window title for the session id). Three states:
+/// - streaming → `OSC 9;4;3;0` (indeterminate progress),
+/// - idle with a session → `OSC 0` window title carrying the session id
+///   (the terminal tab shows which session is active; the title persists,
+///   the progress escape only clears progress),
+/// - idle with no session → `OSC 9;4;0;0` (clear progress).
+///
+/// Pure so the mapping is unit-testable; the caller writes the string to
+/// stdout between frames.
+pub fn progress_escape(streaming: bool, session: Option<&str>) -> String {
+    match (streaming, session) {
+        (true, _) => "\x1b]9;4;3;0\x1b\\".to_string(),
+        (false, Some(id)) => format!("\x1b]0;buran — {id}\x1b\\"),
+        (false, None) => "\x1b]9;4;0;0\x1b\\".to_string(),
+    }
+}
+
 /// Converts a crossterm key into the ratcn editor's input vocabulary (the
 /// same conversion the runtime's field applies). Used when the menu is open
 /// and edits are applied against the editor directly.
@@ -161,6 +185,11 @@ pub struct App {
     /// The menu's window offset, kept alongside the cursor: the List reports
     /// both in one message and they must move atomically.
     pub menu_scroll_offset: usize,
+    /// Spinner frame index, advanced by the event loop each iteration while
+    /// [`App::streaming`]. No timer of its own: streamed chunks arrive
+    /// continuously during a turn, so each redraw animates the glyph, and
+    /// the loop redraws on every event.
+    pub spin_frame: usize,
 }
 
 impl App {
@@ -1002,10 +1031,19 @@ fn render_status(frame: &mut Frame, app: &App, area: Rect) {
             Style::default().bg(Color::Yellow).fg(Color::Black),
         )
     } else if app.streaming {
-        Span::styled(
+        let glyph = Span::styled(
+            format!(
+                " {} ",
+                SPINNER_FRAMES[app.spin_frame % SPINNER_FRAMES.len()]
+            ),
+            Style::default().bg(Color::Blue).fg(Color::White),
+        );
+        let text = Span::styled(
             " streaming… (Esc: cancel the turn; Ctrl-R waits) ",
             Style::default().bg(Color::Blue).fg(Color::White),
-        )
+        );
+        frame.render_widget(Line::from(vec![glyph, text]), area);
+        return;
     } else {
         Span::styled(
             " ready (Ctrl-R: sessions) ",
@@ -1403,5 +1441,20 @@ mod tests {
         app.picker = None;
         app.menu_selected = Some(0);
         assert!(!app.can_cancel());
+    }
+
+    /// Task 5.5: the OSC mapping is pure and exact — streaming emits
+    /// indeterminate progress (9;4;3), stream end clears progress
+    /// (9;4;0), and a session switch names the session in the window
+    /// title (OSC 0).
+    #[test]
+    fn progress_escape_mapping() {
+        assert_eq!(progress_escape(true, None), "\x1b]9;4;3;0\x1b\\");
+        assert_eq!(progress_escape(true, Some("s1")), "\x1b]9;4;3;0\x1b\\");
+        assert_eq!(progress_escape(false, None), "\x1b]9;4;0;0\x1b\\");
+        let switched = progress_escape(false, Some("abc-123"));
+        assert!(switched.contains("abc-123"), "{switched:?}");
+        assert!(switched.starts_with("\x1b]0;"), "{switched:?}");
+        assert!(switched.ends_with("\x1b\\"), "{switched:?}");
     }
 }

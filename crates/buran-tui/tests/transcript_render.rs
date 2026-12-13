@@ -185,3 +185,41 @@ fn tool_call_new_file_diff_all_plus() {
         "no removals in a new-file diff: {screen}"
     );
 }
+
+/// Task 5.5: while streaming, the status row shows a spinner glyph, and two
+/// successive frames (the tick advanced) show DIFFERENT glyphs — the
+/// spinner is alive, not a frozen character.
+#[test]
+fn streaming_spinner_glyph_differs_between_frames() {
+    let frames: Vec<String> = [0usize, 1]
+        .iter()
+        .map(|&tick| {
+            let mut app = App {
+                streaming: true,
+                spin_frame: tick,
+                ..App::default()
+            };
+            let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
+            let (width, height) = (40u16, 10u16);
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("backend");
+            terminal
+                .draw(|frame| {
+                    buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark())
+                })
+                .expect("draw");
+            // The status row is the second-to-last row (transcript, status,
+            // input from the bottom).
+            (0..width)
+                .map(|x| {
+                    terminal
+                        .backend()
+                        .buffer()
+                        .cell((x, height - 2))
+                        .map(|c| c.symbol().to_string())
+                        .unwrap_or_else(|| " ".to_string())
+                })
+                .collect()
+        })
+        .collect();
+    assert_ne!(frames[0], frames[1], "spinner animated: {frames:?}");
+}
