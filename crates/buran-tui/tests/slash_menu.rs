@@ -1,14 +1,35 @@
 //! Slash-command completion menu: key mapping (open, filter, complete,
 //! close) and rendering. Pure view — no client; the registry arrives as
-//! `App.commands`, the way the event loop stores the announcement.
+//! `App.commands`, the way the event loop stores the announcement. Keys
+//! route through `App::on_key` with the ratcn runtime, exactly as the
+//! event loop drives it.
 
-use buran_tui::ui::{Action, App, CommandRow};
+use buran_tui::ui::{Action, App, CommandRow, Msg};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratcn::Theme;
+use ratcn::runtime::Ratcn;
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::empty())
+}
+
+/// One key on the runtime path: the tree is declared into a scratch
+/// buffer first, so routing sees the same surface `draw` paints.
+fn send_key(app: &mut App, ratcn: &mut Ratcn<App, Msg>, key: KeyEvent) -> Action {
+    let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    ratcn.render_into(&mut buffer, area, app, &Theme::default_dark(), |ctx| {
+        buran_tui::ui::declare_input_field(ctx);
+    });
+    app.on_key(ratcn, key)
+}
+
+fn type_text(app: &mut App, ratcn: &mut Ratcn<App, Msg>, text: &str) {
+    for ch in text.chars() {
+        send_key(app, ratcn, key(KeyCode::Char(ch)));
+    }
 }
 
 fn app_with_registry() -> App {
@@ -30,9 +51,10 @@ fn app_with_registry() -> App {
 #[test]
 fn slash_on_empty_input_opens_the_menu() {
     let mut app = app_with_registry();
-    let action = app.on_key(key(KeyCode::Char('/')));
+    let mut ratcn = Ratcn::new();
+    let action = send_key(&mut app, &mut ratcn, key(KeyCode::Char('/')));
     assert!(matches!(action, Action::None));
-    assert_eq!(app.input, "/");
+    assert_eq!(app.submitted_text(), "/");
     assert_eq!(app.menu_selected, Some(0));
     assert_eq!(app.menu_rows_filtered().len(), 2, "empty query = all rows");
 }
@@ -40,17 +62,16 @@ fn slash_on_empty_input_opens_the_menu() {
 #[test]
 fn typing_narrows_rows_to_the_prefix() {
     let mut app = app_with_registry();
-    app.on_key(key(KeyCode::Char('/')));
-    app.on_key(key(KeyCode::Char('c')));
-    app.on_key(key(KeyCode::Char('o')));
+    let mut ratcn = Ratcn::new();
+    type_text(&mut app, &mut ratcn, "/co");
     let rows = app.menu_rows_filtered();
     assert_eq!(rows.len(), 2, "both commands start with 'co'");
-    app.on_key(key(KeyCode::Char('m')));
+    type_text(&mut app, &mut ratcn, "m");
     // Both "compact" and "commit" start with "com"; narrowing to one
     // needs a fifth char.
     let rows = app.menu_rows_filtered();
     assert_eq!(rows.len(), 2);
-    app.on_key(key(KeyCode::Char('p')));
+    type_text(&mut app, &mut ratcn, "p");
     let rows = app.menu_rows_filtered();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].name, "compact");
@@ -59,50 +80,54 @@ fn typing_narrows_rows_to_the_prefix() {
 #[test]
 fn query_matching_nothing_closes_the_menu() {
     let mut app = app_with_registry();
-    app.on_key(key(KeyCode::Char('/')));
-    app.on_key(key(KeyCode::Char('z')));
+    let mut ratcn = Ratcn::new();
+    type_text(&mut app, &mut ratcn, "/z");
     assert_eq!(app.menu_selected, None, "no match = no menu");
-    assert_eq!(app.input, "/z");
+    assert_eq!(app.submitted_text(), "/z");
 }
 
 #[test]
 fn tab_completes_the_selected_command_and_closes() {
     let mut app = app_with_registry();
-    app.on_key(key(KeyCode::Char('/')));
-    app.on_key(key(KeyCode::Down)); // select "commit"
-    let action = app.on_key(key(KeyCode::Tab));
+    let mut ratcn = Ratcn::new();
+    send_key(&mut app, &mut ratcn, key(KeyCode::Char('/')));
+    send_key(&mut app, &mut ratcn, key(KeyCode::Down)); // select "commit"
+    let action = send_key(&mut app, &mut ratcn, key(KeyCode::Tab));
     assert!(matches!(action, Action::None));
-    assert_eq!(app.input, "/commit");
+    assert_eq!(app.submitted_text(), "/commit");
     assert_eq!(app.menu_selected, None);
 }
 
 #[test]
 fn esc_closes_the_menu_without_changing_input() {
     let mut app = app_with_registry();
-    app.on_key(key(KeyCode::Char('/')));
-    app.on_key(key(KeyCode::Esc));
+    let mut ratcn = Ratcn::new();
+    send_key(&mut app, &mut ratcn, key(KeyCode::Char('/')));
+    send_key(&mut app, &mut ratcn, key(KeyCode::Esc));
     assert_eq!(app.menu_selected, None);
-    assert_eq!(app.input, "/");
+    assert_eq!(app.submitted_text(), "/");
 }
 
 #[test]
 fn slash_without_a_registry_just_types() {
     let mut app = App::default(); // no commands
-    app.on_key(key(KeyCode::Char('/')));
+    let mut ratcn = Ratcn::new();
+    send_key(&mut app, &mut ratcn, key(KeyCode::Char('/')));
     assert_eq!(
         app.menu_selected, None,
         "old agent: no announcement, no menu"
     );
-    assert_eq!(app.input, "/");
+    assert_eq!(app.submitted_text(), "/");
 }
 
 #[test]
 fn menu_renders_rows_with_marker() {
     let mut app = app_with_registry();
-    app.on_key(key(KeyCode::Char('/')));
+    let mut ratcn = Ratcn::new();
+    send_key(&mut app, &mut ratcn, key(KeyCode::Char('/')));
     let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app))
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .unwrap();
     let backend = terminal.backend();
     let screen: String = (0..12)
@@ -152,10 +177,11 @@ fn menu_renders_all_rows_not_just_two() {
         ],
         ..App::default()
     };
-    app.on_key(key(KeyCode::Char('/')));
+    let mut ratcn = Ratcn::new();
+    send_key(&mut app, &mut ratcn, key(KeyCode::Char('/')));
     let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app))
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .unwrap();
     let backend = terminal.backend();
     let screen: String = (0..14)
@@ -184,35 +210,36 @@ fn left_right_edit_even_while_menu_is_open() {
     // Arrow Left/Right stay free for text editing when the completion
     // menu is open: only Up/Down/Tab/Esc are menu keys.
     let mut app = app_with_registry();
-    app.on_key(key(KeyCode::Char('/')));
-    app.on_key(key(KeyCode::Char('c')));
-    assert_eq!(app.cursor, 2); // after "/c"
+    let mut ratcn = Ratcn::new();
+    type_text(&mut app, &mut ratcn, "/c");
+    let (_, col) = app.input_state.cursor();
+    assert_eq!(col, 2); // after "/c"
 
-    app.on_key(key(KeyCode::Left));
-    assert_eq!(app.cursor, 1, "Left edits the line, not the menu");
-    app.on_key(key(KeyCode::Char('x')));
-    assert_eq!(app.input, "/xc");
-    app.on_key(key(KeyCode::Right));
-    assert_eq!(app.cursor, 3);
+    send_key(&mut app, &mut ratcn, key(KeyCode::Left));
+    let (_, col) = app.input_state.cursor();
+    assert_eq!(col, 1, "Left edits the line, not the menu");
+    send_key(&mut app, &mut ratcn, key(KeyCode::Char('x')));
+    assert_eq!(app.submitted_text(), "/xc");
+    send_key(&mut app, &mut ratcn, key(KeyCode::Right));
+    let (_, col) = app.input_state.cursor();
+    assert_eq!(col, 3);
     // Backspace at end-of-line deletes the char before the cursor —
     // readline parity, no menu interference.
-    app.on_key(key(KeyCode::Backspace));
-    assert_eq!(app.input, "/x");
+    send_key(&mut app, &mut ratcn, key(KeyCode::Backspace));
+    assert_eq!(app.submitted_text(), "/x");
 }
 
 #[test]
-fn cursor_renders_at_its_true_position() {
+fn input_row_renders_prompt_and_text() {
     let mut app = App::default();
-    for ch in "ab".chars() {
-        app.on_key(key(KeyCode::Char(ch)));
-    }
-    app.on_key(key(KeyCode::Left));
+    let mut ratcn = Ratcn::new();
+    type_text(&mut app, &mut ratcn, "ab");
     let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app))
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .unwrap();
     let backend = terminal.backend();
-    // The input row is the last one; "you: a" then the highlighted "b".
+    // The input row is the last one: the prompt, then the field's text.
     let row: String = (0..20)
         .map(|x| {
             backend
@@ -223,14 +250,59 @@ fn cursor_renders_at_its_true_position() {
         })
         .collect::<String>();
     assert!(row.starts_with("you: ab"), "{row:?}");
-    // The char under the cursor ("b") is rendered with REVERSED modifier.
-    let b_cell = backend.buffer().cell((6, 4)).unwrap();
-    assert_eq!(b_cell.symbol(), "b");
-    assert!(
-        b_cell
-            .style()
-            .add_modifier
-            .contains(ratatui::style::Modifier::REVERSED),
-        "cursor highlights the char under it: {row:?}"
-    );
+}
+
+#[test]
+fn input_row_keeps_the_query_while_menu_is_open() {
+    // The field is undeclared while the menu is up (the menu's List holds
+    // focus); the app-side input row must still paint the typed query, or
+    // the line goes blank and flickers when a narrowed menu closes.
+    let mut app = app_with_registry();
+    let mut ratcn = Ratcn::new();
+    type_text(&mut app, &mut ratcn, "/co");
+    assert_eq!(app.menu_selected, Some(0));
+    let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
+    terminal
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
+        .unwrap();
+    let backend = terminal.backend();
+    let row: String = (0..20)
+        .map(|x| {
+            backend
+                .buffer()
+                .cell((x, 4))
+                .map(|c| c.symbol())
+                .unwrap_or(" ")
+        })
+        .collect::<String>();
+    assert!(row.starts_with("you: /co"), "{row:?}");
+}
+
+#[test]
+fn frozen_input_renders_while_modal_is_up() {
+    // The permission modal owns the keyboard; the draft stays visible in
+    // dim gray (the field is not declared that frame, the app paints it).
+    let mut app = App::default();
+    let mut ratcn = Ratcn::new();
+    type_text(&mut app, &mut ratcn, "draft");
+    app.question = Some(buran_tui::acp_client::PermissionQuestion::for_render_test(
+        "tool",
+    ));
+    // Tall enough that the centered modal (7 rows) leaves the input row
+    // (the last one) uncovered.
+    let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
+    terminal
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
+        .unwrap();
+    let backend = terminal.backend();
+    let row: String = (0..40)
+        .map(|x| {
+            backend
+                .buffer()
+                .cell((x, 23))
+                .map(|c| c.symbol())
+                .unwrap_or(" ")
+        })
+        .collect::<String>();
+    assert!(row.starts_with("you: draft"), "{row:?}");
 }

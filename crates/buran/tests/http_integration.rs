@@ -66,6 +66,7 @@ fn test_config() -> buran::config::Config {
         agentsmd: Default::default(),
         diff: Default::default(),
         hooks: Default::default(),
+        tui: Default::default(),
     }
 }
 

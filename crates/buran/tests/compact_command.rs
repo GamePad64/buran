@@ -42,6 +42,7 @@ fn test_config(sessions_dir: Option<std::path::PathBuf>) -> Config {
         agentsmd: Default::default(),
         diff: Default::default(),
         hooks: Default::default(),
+        tui: Default::default(),
     }
 }
 
