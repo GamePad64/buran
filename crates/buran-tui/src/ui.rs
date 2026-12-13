@@ -81,11 +81,8 @@ pub struct CommandRow {
 #[derive(Default)]
 pub struct App {
     pub entries: Vec<Entry>,
-    pub input: String,
-    /// Cursor position within `input` as a byte offset. Invariant: always
-    /// on a char boundary — every mutation moves it by whole chars, so
-    /// slicing `input[..cursor]` is safe.
-    pub cursor: usize,
+    /// The editable input line (buffer + cursor + edit operations).
+    pub line: crate::input_line::InputLine,
     /// `Some` while the agent awaits a permission answer.
     pub question: Option<PermissionQuestion>,
     /// Manual scroll offset from the bottom; `None` follows the tail.
@@ -107,7 +104,7 @@ impl App {
         if self.menu_selected.is_none() {
             return Vec::new();
         }
-        let Some(query) = self.input.strip_prefix('/') else {
+        let Some(query) = self.line.input.strip_prefix('/') else {
             return Vec::new();
         };
         self.commands
@@ -198,65 +195,6 @@ impl App {
         self.scroll = None;
     }
 
-    /// Inserts a char at the cursor and moves the cursor after it.
-    fn insert_char(&mut self, ch: char) {
-        let at = self.cursor.min(self.input.len());
-        self.input.insert(at, ch);
-        self.cursor = at + ch.len_utf8();
-    }
-
-    /// Deletes the char before the cursor (Backspace semantics); no-op at
-    /// the start of the line.
-    fn delete_before_cursor(&mut self) {
-        if self.cursor == 0 {
-            return;
-        }
-        let prev = self.input[..self.cursor]
-            .chars()
-            .next_back()
-            .expect("cursor > 0 means a char exists before it");
-        let start = self.cursor - prev.len_utf8();
-        self.input.replace_range(start..self.cursor, "");
-        self.cursor = start;
-    }
-
-    /// Deletes the word before the cursor (readline `backward-kill-word`):
-    /// first any trailing whitespace, then the non-whitespace run. No-op at
-    /// the line start.
-    fn kill_prev_word(&mut self) {
-        let before = &self.input[..self.cursor];
-        let non_word_end = before.trim_end().len();
-        let start = before[..non_word_end]
-            .char_indices()
-            .rev()
-            .find(|(_, ch)| ch.is_whitespace())
-            .map(|(i, ch)| i + ch.len_utf8())
-            .unwrap_or(0);
-        self.input.replace_range(start..self.cursor, "");
-        self.cursor = start;
-    }
-
-    /// Moves the cursor one char left; no-op at the line start.
-    fn cursor_left(&mut self) {
-        if let Some(prev) = self.input[..self.cursor].chars().next_back() {
-            self.cursor -= prev.len_utf8();
-        }
-    }
-
-    /// Moves the cursor one char right; no-op at the line end.
-    fn cursor_right(&mut self) {
-        if let Some(next) = self.input[self.cursor..].chars().next() {
-            self.cursor += next.len_utf8();
-        }
-    }
-
-    /// Clears the input after submit: buffer and cursor reset together —
-    /// a stale cursor past an empty buffer would break the invariant.
-    fn take_input(&mut self) -> String {
-        self.cursor = 0;
-        std::mem::take(&mut self.input)
-    }
-
     /// Maps a key press to an action. While the permission modal is up it
     /// captures y/n/Esc; otherwise input keys edit the buffer.
     pub fn on_key(&mut self, key: KeyEvent) -> Action {
@@ -329,15 +267,15 @@ impl App {
             // completed command line as-is.
             (_, KeyCode::Char('/'))
                 if self.menu_selected.is_none()
-                    && self.input.is_empty()
+                    && self.line.input.is_empty()
                     && !self.commands.is_empty() =>
             {
-                self.insert_char('/');
+                self.line.insert_char('/');
                 self.menu_selected = Some(0);
                 Action::None
             }
             (_, KeyCode::Char(ch)) if self.menu_selected.is_some() => {
-                self.insert_char(ch);
+                self.line.insert_char(ch);
                 // Typing narrows the rows; keep the selection in range.
                 let rows = self.menu_rows_filtered().len();
                 if let Some(selected) = self.menu_selected.as_mut() {
@@ -354,8 +292,8 @@ impl App {
                 if let Some(selected) = self.menu_selected
                     && let Some(row) = rows.get(selected)
                 {
-                    self.input = format!("/{}", row.name);
-                    self.cursor = self.input.len();
+                    self.line.input = format!("/{}", row.name);
+                    self.line.cursor = self.line.input.len();
                 }
                 self.menu_selected = None;
                 Action::None
@@ -378,8 +316,8 @@ impl App {
                 Action::None
             }
             (_, KeyCode::Backspace) if self.menu_selected.is_some() => {
-                self.delete_before_cursor();
-                if !self.input.starts_with('/') {
+                self.line.delete_before_cursor();
+                if !self.line.input.starts_with('/') {
                     self.menu_selected = None;
                 }
                 Action::None
@@ -387,7 +325,7 @@ impl App {
             // Alt+Enter inserts a newline (multi-line input); plain Enter
             // below submits. Must sit above the submit arm.
             (m, KeyCode::Enter) if m.contains(KeyModifiers::ALT) => {
-                self.insert_char('\n');
+                self.line.insert_char('\n');
                 // A newline after '/' can't be a slash command query anymore.
                 if self.menu_selected.is_some() {
                     self.menu_selected = None;
@@ -395,7 +333,7 @@ impl App {
                 Action::None
             }
             (_, KeyCode::Enter) => {
-                let line = self.take_input();
+                let line = self.line.take_input();
                 self.menu_selected = None;
                 if line == ":quit" {
                     return Action::Quit;
@@ -409,7 +347,7 @@ impl App {
             // Ctrl+W = readline `unix-word-rubout`; same word deletion as
             // Ctrl/Alt+Backspace below.
             (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
-                self.kill_prev_word();
+                self.line.kill_prev_word();
                 Action::None
             }
             // Ctrl+Backspace / Alt+Backspace = backward-kill-word. Some
@@ -420,36 +358,36 @@ impl App {
             (m, KeyCode::Backspace)
                 if m.contains(KeyModifiers::CONTROL) || m.contains(KeyModifiers::ALT) =>
             {
-                self.kill_prev_word();
+                self.line.kill_prev_word();
                 Action::None
             }
             (KeyModifiers::CONTROL, KeyCode::Char('\x08')) => {
-                self.kill_prev_word();
+                self.line.kill_prev_word();
                 Action::None
             }
             (_, KeyCode::Backspace) => {
-                self.delete_before_cursor();
+                self.line.delete_before_cursor();
                 Action::None
             }
             // Arrow keys move the edit cursor within the input line; the
             // slash menu navigates with Up/Down only, so Left/Right stay
             // free for text editing even while the menu is open.
             (_, KeyCode::Left) => {
-                self.cursor_left();
+                self.line.cursor_left();
                 Action::None
             }
             (_, KeyCode::Right) => {
-                self.cursor_right();
+                self.line.cursor_right();
                 Action::None
             }
             // Home/End jump to the line boundaries (readline parity:
             // without them a multi-line typo fix means holding an arrow).
             (_, KeyCode::Home) => {
-                self.cursor = 0;
+                self.line.cursor = 0;
                 Action::None
             }
             (_, KeyCode::End) => {
-                self.cursor = self.input.len();
+                self.line.cursor = self.line.input.len();
                 Action::None
             }
             // PageUp/PageDown scroll the transcript away from the tail;
@@ -469,7 +407,7 @@ impl App {
                 }
             },
             (_, KeyCode::Char(ch)) => {
-                self.insert_char(ch);
+                self.line.insert_char(ch);
                 Action::None
             }
             _ => Action::None,
@@ -676,16 +614,16 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect) {
     } else {
         // The cursor is drawn at its true position: reversed highlight on
         // the char under it, or a caret block past the end of the line.
-        let cursor = app.cursor.min(app.input.len());
-        spans.push(Span::styled(app.input[..cursor].to_string(), style));
-        match app.input[cursor..].chars().next() {
+        let cursor = app.line.cursor.min(app.line.input.len());
+        spans.push(Span::styled(app.line.input[..cursor].to_string(), style));
+        match app.line.input[cursor..].chars().next() {
             Some(ch) => {
                 spans.push(Span::styled(
                     ch.to_string(),
                     style.add_modifier(Modifier::REVERSED),
                 ));
                 spans.push(Span::styled(
-                    app.input[cursor + ch.len_utf8()..].to_string(),
+                    app.line.input[cursor + ch.len_utf8()..].to_string(),
                     style,
                 ));
             }
@@ -824,27 +762,27 @@ mod tests {
         for ch in "abc".chars() {
             app.on_key(key(KeyCode::Char(ch)));
         }
-        assert_eq!(app.input, "abc");
-        assert_eq!(app.cursor, 3);
+        assert_eq!(app.line.input, "abc");
+        assert_eq!(app.line.cursor, 3);
 
         app.on_key(key(KeyCode::Left));
         app.on_key(key(KeyCode::Left));
-        assert_eq!(app.cursor, 1);
+        assert_eq!(app.line.cursor, 1);
 
         app.on_key(key(KeyCode::Char('X')));
-        assert_eq!(app.input, "aXbc");
-        assert_eq!(app.cursor, 2);
+        assert_eq!(app.line.input, "aXbc");
+        assert_eq!(app.line.cursor, 2);
 
         // Clamped at both ends: no panic, no wraparound.
         app.on_key(key(KeyCode::Left));
         app.on_key(key(KeyCode::Left));
         app.on_key(key(KeyCode::Left));
-        assert_eq!(app.cursor, 0);
+        assert_eq!(app.line.cursor, 0);
         app.on_key(key(KeyCode::Right));
         app.on_key(key(KeyCode::Right));
         app.on_key(key(KeyCode::Right));
         app.on_key(key(KeyCode::Right));
-        assert_eq!(app.cursor, app.input.len());
+        assert_eq!(app.line.cursor, app.line.input.len());
     }
 
     #[test]
@@ -855,12 +793,12 @@ mod tests {
         }
         app.on_key(key(KeyCode::Left));
         app.on_key(key(KeyCode::Backspace));
-        assert_eq!(app.input, "b");
-        assert_eq!(app.cursor, 0);
+        assert_eq!(app.line.input, "b");
+        assert_eq!(app.line.cursor, 0);
         // At the start of the line Backspace is a no-op.
         app.on_key(key(KeyCode::Backspace));
-        assert_eq!(app.input, "b");
-        assert_eq!(app.cursor, 0);
+        assert_eq!(app.line.input, "b");
+        assert_eq!(app.line.cursor, 0);
     }
 
     #[test]
@@ -869,15 +807,15 @@ mod tests {
         for ch in "абв".chars() {
             app.on_key(key(KeyCode::Char(ch)));
         }
-        assert_eq!(app.cursor, 6); // 3 chars × 2 bytes
+        assert_eq!(app.line.cursor, 6); // 3 chars × 2 bytes
         app.on_key(key(KeyCode::Left));
-        assert_eq!(app.cursor, 4);
+        assert_eq!(app.line.cursor, 4);
         app.on_key(key(KeyCode::Backspace));
-        assert_eq!(app.input, "ав");
-        assert_eq!(app.cursor, 2);
+        assert_eq!(app.line.input, "ав");
+        assert_eq!(app.line.cursor, 2);
         app.on_key(key(KeyCode::Char('ы')));
-        assert_eq!(app.input, "аыв");
-        assert_eq!(app.cursor, 4);
+        assert_eq!(app.line.input, "аыв");
+        assert_eq!(app.line.cursor, 4);
     }
 
     #[test]
@@ -891,8 +829,8 @@ mod tests {
             Action::Submit(line) => assert_eq!(line, "hi"),
             _ => panic!("expected Submit"),
         }
-        assert_eq!(app.input, "");
-        assert_eq!(app.cursor, 0);
+        assert_eq!(app.line.input, "");
+        assert_eq!(app.line.cursor, 0);
     }
 
     #[test]
@@ -905,15 +843,15 @@ mod tests {
         for ch in "two".chars() {
             app.on_key(key(KeyCode::Char(ch)));
         }
-        assert_eq!(app.input, "one\ntwo");
-        assert_eq!(app.cursor, "one\ntwo".len());
+        assert_eq!(app.line.input, "one\ntwo");
+        assert_eq!(app.line.cursor, "one\ntwo".len());
 
         match app.on_key(key(KeyCode::Enter)) {
             Action::Submit(line) => assert_eq!(line, "one\ntwo"),
             _ => panic!("expected Submit"),
         }
-        assert_eq!(app.input, "");
-        assert_eq!(app.cursor, 0);
+        assert_eq!(app.line.input, "");
+        assert_eq!(app.line.cursor, 0);
     }
 
     #[test]
@@ -923,10 +861,10 @@ mod tests {
             app.on_key(key(KeyCode::Char(ch)));
         }
         app.on_key(key_with(KeyCode::Char('w'), KeyModifiers::CONTROL));
-        assert_eq!(app.input, "one ");
+        assert_eq!(app.line.input, "one ");
         app.on_key(key_with(KeyCode::Char('w'), KeyModifiers::CONTROL));
-        assert_eq!(app.input, "");
-        assert_eq!(app.cursor, 0);
+        assert_eq!(app.line.input, "");
+        assert_eq!(app.line.cursor, 0);
     }
 
     #[test]
@@ -936,26 +874,26 @@ mod tests {
             app.on_key(key(KeyCode::Char(ch)));
         }
         app.on_key(key_with(KeyCode::Backspace, KeyModifiers::CONTROL));
-        assert_eq!(app.input, "one ");
+        assert_eq!(app.line.input, "one ");
         app.on_key(key_with(KeyCode::Backspace, KeyModifiers::ALT));
-        assert_eq!(app.input, "");
+        assert_eq!(app.line.input, "");
         // Cursor did not move past the (now shorter) buffer.
-        assert_eq!(app.cursor, 0);
+        assert_eq!(app.line.cursor, 0);
 
         // Some terminals encode Ctrl+Backspace as Char('\x08').
         for ch in "ab cd".chars() {
             app.on_key(key(KeyCode::Char(ch)));
         }
         app.on_key(key_with(KeyCode::Char('\x08'), KeyModifiers::CONTROL));
-        assert_eq!(app.input, "ab ");
+        assert_eq!(app.line.input, "ab ");
     }
 
     #[test]
     fn kill_prev_word_at_start_is_noop() {
         let mut app = App::default();
         app.on_key(key_with(KeyCode::Backspace, KeyModifiers::CONTROL));
-        assert_eq!(app.input, "");
-        assert_eq!(app.cursor, 0);
+        assert_eq!(app.line.input, "");
+        assert_eq!(app.line.cursor, 0);
     }
 
     #[test]
@@ -965,11 +903,11 @@ mod tests {
             app.on_key(key(KeyCode::Char(ch)));
         }
         app.on_key(key(KeyCode::Home));
-        assert_eq!(app.cursor, 0);
+        assert_eq!(app.line.cursor, 0);
         app.on_key(key(KeyCode::Char('a')));
-        assert_eq!(app.input, "axyz");
+        assert_eq!(app.line.input, "axyz");
         app.on_key(key(KeyCode::End));
-        assert_eq!(app.cursor, app.input.len());
+        assert_eq!(app.line.cursor, app.line.input.len());
     }
 
     #[test]

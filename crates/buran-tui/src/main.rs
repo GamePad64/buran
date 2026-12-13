@@ -10,6 +10,7 @@
 
 mod acp_client;
 mod diff;
+mod input_line;
 mod sessions;
 mod ui;
 
@@ -240,7 +241,7 @@ async fn switch_with_rollback(
         Ok(_) => {
             // Replay arrives through next_event in the main loop; nothing
             // else to do here. The draft input is gone by design.
-            app.input.clear();
+            app.line.clear();
         }
         Err(error) => {
             // Roll the view and the client back to the session that works.

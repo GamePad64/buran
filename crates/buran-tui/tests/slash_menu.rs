@@ -32,7 +32,7 @@ fn slash_on_empty_input_opens_the_menu() {
     let mut app = app_with_registry();
     let action = app.on_key(key(KeyCode::Char('/')));
     assert!(matches!(action, Action::None));
-    assert_eq!(app.input, "/");
+    assert_eq!(app.line.input, "/");
     assert_eq!(app.menu_selected, Some(0));
     assert_eq!(app.menu_rows_filtered().len(), 2, "empty query = all rows");
 }
@@ -62,7 +62,7 @@ fn query_matching_nothing_closes_the_menu() {
     app.on_key(key(KeyCode::Char('/')));
     app.on_key(key(KeyCode::Char('z')));
     assert_eq!(app.menu_selected, None, "no match = no menu");
-    assert_eq!(app.input, "/z");
+    assert_eq!(app.line.input, "/z");
 }
 
 #[test]
@@ -72,7 +72,7 @@ fn tab_completes_the_selected_command_and_closes() {
     app.on_key(key(KeyCode::Down)); // select "commit"
     let action = app.on_key(key(KeyCode::Tab));
     assert!(matches!(action, Action::None));
-    assert_eq!(app.input, "/commit");
+    assert_eq!(app.line.input, "/commit");
     assert_eq!(app.menu_selected, None);
 }
 
@@ -82,7 +82,7 @@ fn esc_closes_the_menu_without_changing_input() {
     app.on_key(key(KeyCode::Char('/')));
     app.on_key(key(KeyCode::Esc));
     assert_eq!(app.menu_selected, None);
-    assert_eq!(app.input, "/");
+    assert_eq!(app.line.input, "/");
 }
 
 #[test]
@@ -93,7 +93,7 @@ fn slash_without_a_registry_just_types() {
         app.menu_selected, None,
         "old agent: no announcement, no menu"
     );
-    assert_eq!(app.input, "/");
+    assert_eq!(app.line.input, "/");
 }
 
 #[test]
@@ -186,18 +186,18 @@ fn left_right_edit_even_while_menu_is_open() {
     let mut app = app_with_registry();
     app.on_key(key(KeyCode::Char('/')));
     app.on_key(key(KeyCode::Char('c')));
-    assert_eq!(app.cursor, 2); // after "/c"
+    assert_eq!(app.line.cursor, 2); // after "/c"
 
     app.on_key(key(KeyCode::Left));
-    assert_eq!(app.cursor, 1, "Left edits the line, not the menu");
+    assert_eq!(app.line.cursor, 1, "Left edits the line, not the menu");
     app.on_key(key(KeyCode::Char('x')));
-    assert_eq!(app.input, "/xc");
+    assert_eq!(app.line.input, "/xc");
     app.on_key(key(KeyCode::Right));
-    assert_eq!(app.cursor, 3);
+    assert_eq!(app.line.cursor, 3);
     // Backspace at end-of-line deletes the char before the cursor —
     // readline parity, no menu interference.
     app.on_key(key(KeyCode::Backspace));
-    assert_eq!(app.input, "/x");
+    assert_eq!(app.line.input, "/x");
 }
 
 #[test]
