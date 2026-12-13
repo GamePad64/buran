@@ -84,6 +84,22 @@ impl ToolCaller for crate::mcp::McpManager {
     }
 }
 
+/// A harness-native tool: registered directly on the loop, no MCP
+/// server behind it (design 2026-12-13). Bare names — MCP wire names are
+/// always `server__tool`, so the two namespaces cannot collide. Native
+/// tools are read-only by contract: they skip the permission query and
+/// the diff-watch snapshot.
+pub trait NativeTool: Send + Sync {
+    fn name(&self) -> &str;
+    fn description(&self) -> &str;
+    /// JSON Schema for the `parameters` field of the wire `ToolDef`.
+    fn parameters(&self) -> serde_json::Value;
+    fn call<'a>(
+        &'a self,
+        args: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, McpError>> + Send + 'a>>;
+}
+
 /// One turn's event stream, as consumed by the ACP server or a test.
 #[derive(Debug, Clone, PartialEq)]
 pub enum TurnEvent {
@@ -225,6 +241,8 @@ pub struct AgentLoop {
     tool_defs: Vec<ToolDef>,
     /// Wire name `server__tool` → MCP qualified `server/tool`.
     tool_map: BTreeMap<String, String>,
+    /// Harness-native tools (bare names), checked before `tool_map`.
+    native_tools: Vec<Arc<dyn NativeTool>>,
     max_turns: u32,
     /// Same-tool streak guard (hardening v1.5.1): after this many
     /// consecutive rounds requesting the identical tool-call set, the turn
@@ -266,6 +284,7 @@ impl AgentLoop {
             hook_timeout_secs: 10,
             tool_defs: Vec::new(),
             tool_map: BTreeMap::new(),
+            native_tools: Vec::new(),
             max_turns: 32,
             same_tool_streak_guard: None,
             skills: Vec::new(),
@@ -277,6 +296,29 @@ impl AgentLoop {
     /// Registers the skills loadable via the `<skill>` tag convention.
     pub fn with_skills(mut self, skills: Vec<crate::skills::SkillDescription>) -> Self {
         self.skills = skills;
+        self
+    }
+
+    /// Model-visible tool definitions, in registration order (native
+    /// tools first, then the MCP catalog). Read by tests/introspection.
+    pub fn tool_defs(&self) -> &[ToolDef] {
+        &self.tool_defs
+    }
+
+    /// Registers a harness-native tool (see [`NativeTool`]). Its
+    /// `ToolDef` is prepended to the model-visible list on
+    /// [`Self::with_catalog`]; execution dispatches by bare name before
+    /// the MCP map is consulted.
+    pub fn with_native_tool(mut self, tool: Arc<dyn NativeTool>) -> Self {
+        self.tool_defs.push(ToolDef {
+            ty: FunctionType::Function,
+            function: ToolDefFn {
+                name: tool.name().to_string(),
+                description: Some(tool.description().to_string()),
+                parameters: tool.parameters(),
+            },
+        });
+        self.native_tools.push(tool);
         self
     }
 
@@ -560,9 +602,18 @@ impl AgentLoop {
                     })
                     .await;
 
-                let decision = self
-                    .ask_permission(call, &events, &mut permissions, &mut cancel)
-                    .await;
+                // Native tools are read-only by contract: no permission
+                // query, no client round-trip.
+                let decision = if self
+                    .native_tools
+                    .iter()
+                    .any(|t| t.name() == call.function.name)
+                {
+                    PermissionDecision::Allow
+                } else {
+                    self.ask_permission(call, &events, &mut permissions, &mut cancel)
+                        .await
+                };
                 let tool_message = match decision {
                     PermissionDecision::Deny => ChatMessage::tool(
                         call.id.clone(),
@@ -585,42 +636,54 @@ impl AgentLoop {
                             }
                             _ => None,
                         };
-                        let qualified = self
-                            .tool_map
-                            .get(call.function.name.as_str())
-                            .cloned()
-                            .ok_or_else(|| McpError::UnknownTool {
-                                name: call.function.name.clone(),
-                            });
+                        // Native tools first (bare names cannot collide
+                        // with `server__tool` wire names). They skip
+                        // progress streaming: no MCP server to report it.
+                        let native = self
+                            .native_tools
+                            .iter()
+                            .find(|t| t.name() == call.function.name);
                         let call_id = call.id.clone();
-                        let output = match qualified {
-                            Ok(qualified) => {
-                                // Progress deltas stream to the client as
-                                // they land: the sync callback forwards each
-                                // one with `try_send` (capacity-bounded, so a
-                                // burst beyond the buffer drops live chunks —
-                                // the final result still carries the full
-                                // output, only the display degrades). No
-                                // concurrent drain needed: try_send never
-                                // awaits, and the events channel consumer (the
-                                // ACP pump / test watcher) is independent.
-                                let events_for_deltas = events.clone();
-                                self.tools
-                                    .call_streaming(
-                                        &qualified,
-                                        args,
-                                        Box::new(move |delta: String| {
-                                            let _ = events_for_deltas.try_send(
-                                                TurnEvent::ToolCallProgress {
-                                                    call_id: call_id.clone(),
-                                                    delta,
-                                                },
-                                            );
-                                        }),
-                                    )
-                                    .await
+                        let output = match native {
+                            Some(tool) => tool.call(args).await,
+                            None => {
+                                let qualified = self
+                                    .tool_map
+                                    .get(call.function.name.as_str())
+                                    .cloned()
+                                    .ok_or_else(|| McpError::UnknownTool {
+                                        name: call.function.name.clone(),
+                                    });
+                                match qualified {
+                                    Ok(qualified) => {
+                                        // Progress deltas stream to the client as
+                                        // they land: the sync callback forwards each
+                                        // one with `try_send` (capacity-bounded, so a
+                                        // burst beyond the buffer drops live chunks —
+                                        // the final result still carries the full
+                                        // output, only the display degrades). No
+                                        // concurrent drain needed: try_send never
+                                        // awaits, and the events channel consumer (the
+                                        // ACP pump / test watcher) is independent.
+                                        let events_for_deltas = events.clone();
+                                        self.tools
+                                            .call_streaming(
+                                                &qualified,
+                                                args,
+                                                Box::new(move |delta: String| {
+                                                    let _ = events_for_deltas.try_send(
+                                                        TurnEvent::ToolCallProgress {
+                                                            call_id: call_id.clone(),
+                                                            delta,
+                                                        },
+                                                    );
+                                                }),
+                                            )
+                                            .await
+                                    }
+                                    Err(error) => Err(error),
+                                }
                             }
-                            Err(error) => Err(error),
                         };
                         // A failed tool call is model-visible content, not a
                         // loop error: the model reads the text and decides.

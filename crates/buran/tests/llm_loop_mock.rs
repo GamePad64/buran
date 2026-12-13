@@ -918,3 +918,193 @@ async fn read_only_tool_call_carries_no_diff() {
         "a read-only tool must not produce diffs, events: {got:?}"
     );
 }
+
+// ---- Native tool registry (design 2026-12-13) ----
+
+use buran::llm::loop_::NativeTool;
+
+/// Echo tool standing in for a real native tool: returns its configured
+/// text for any arguments.
+struct EchoTool {
+    text: &'static str,
+}
+
+impl NativeTool for EchoTool {
+    fn name(&self) -> &str {
+        "echo"
+    }
+    fn description(&self) -> &str {
+        "echoes a fixed text"
+    }
+    fn parameters(&self) -> serde_json::Value {
+        serde_json::json!({"type": "object", "properties": {}})
+    }
+    fn call<'a>(
+        &'a self,
+        _args: serde_json::Value,
+    ) -> Pin<Box<dyn Future<Output = Result<ToolOutput, McpError>> + Send + 'a>> {
+        Box::pin(std::future::ready(Ok(ToolOutput {
+            text: self.text.to_string(),
+            is_error: false,
+        })))
+    }
+}
+
+fn native_call_chunks(name: &str) -> &'static str {
+    let frame1 = format!(
+        "data: {}",
+        serde_json::json!({
+            "choices": [{
+                "delta": {
+                    "tool_calls": [{
+                        "index": 0,
+                        "id": "n1",
+                        "function": {
+                            "name": name,
+                            "arguments": "{}",
+                        }
+                    }]
+                }
+            }]
+        })
+    );
+    let frame2 = format!(
+        "data: {}",
+        serde_json::json!({
+            "choices": [{
+                "delta": {},
+                "finish_reason": "tool_calls",
+            }]
+        })
+    );
+    format!("{frame1}\n\n{frame2}\n\ndata: [DONE]\n\n").leak() as &'static str
+}
+
+/// Collects the watcher task's events (test-local alias to keep call sites
+/// short).
+async fn answer_by_name(seen: tokio::task::JoinHandle<Vec<TurnEvent>>) -> Vec<TurnEvent> {
+    seen.await.unwrap()
+}
+
+#[tokio::test]
+async fn native_tool_dispatches_without_permission_query() {
+    let m = MockTransport::new();
+    m.push_response_frames(sse(vec![native_call_chunks("echo")]));
+    m.push_response_frames(sse(vec![stop_chunk("all done")]));
+
+    let llm = LlmClient::with_transport(provider(), hclient::Client::builder(m).build().unwrap());
+    let tools = Arc::new(StubCaller::default());
+    let loop_ = AgentLoop::new(llm, tools, "sys".to_string())
+        .with_native_tool(Arc::new(EchoTool { text: "native ran" }));
+    let mut session = SessionState::default();
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
+    let (_perm_tx, perm_rx) = tokio::sync::mpsc::channel(8);
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    let seen = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        while let Some(ev) = events_rx.recv().await {
+            seen.push(ev);
+        }
+        seen
+    });
+
+    let summary = loop_
+        .run_turn(&mut session, "go", events_tx, perm_rx, cancel_rx)
+        .await
+        .unwrap();
+    let got = answer_by_name(seen).await;
+
+    // No PermissionQuery for native tools (read-only by contract).
+    assert!(
+        !got.iter()
+            .any(|ev| matches!(ev, TurnEvent::PermissionQuery(_))),
+        "native tool asked for permission: {got:?}"
+    );
+    assert!(
+        matches!(&got[0], TurnEvent::ToolCallStarted { name, .. } if name == "echo"),
+        "events: {got:?}"
+    );
+    assert!(
+        matches!(&got[1], TurnEvent::ToolCallFinished { output, .. } if output.text == "native ran"),
+        "events: {got:?}"
+    );
+    assert_eq!(summary.finish, FinishReason::Stop);
+    assert_eq!(summary.tool_calls_made, 1);
+    // History: user, assistant(tool_calls), tool(result), assistant(final).
+    assert_eq!(session.history.len(), 4, "{:?}", session.history);
+}
+
+#[tokio::test]
+async fn mcp_tools_still_route_after_native_registration() {
+    let m = MockTransport::new();
+    m.push_response_frames(sse(vec![tool_call_chunks()]));
+    m.push_response_frames(sse(vec![stop_chunk("done")]));
+
+    let llm = LlmClient::with_transport(provider(), hclient::Client::builder(m).build().unwrap());
+    let tools = Arc::new(StubCaller::default());
+    let entry = buran::mcp::ToolEntry {
+        server: "fs".into(),
+        tool: buran::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
+    };
+    let loop_ = AgentLoop::new(llm, tools.clone(), "sys".to_string())
+        .with_catalog(&buran::mcp::ToolCatalog::new(vec![entry]))
+        .with_native_tool(Arc::new(EchoTool { text: "native ran" }));
+    let mut session = SessionState::default();
+
+    let (events_tx, mut events_rx) = tokio::sync::mpsc::channel(64);
+    let (perm_tx, perm_rx) = tokio::sync::mpsc::channel(8);
+    let (_cancel_tx, cancel_rx) = tokio::sync::watch::channel(false);
+
+    let seen = tokio::spawn(async move {
+        let mut seen = Vec::new();
+        let perm_tx = perm_tx;
+        while let Some(ev) = events_rx.recv().await {
+            if let TurnEvent::PermissionQuery(_) = &ev {
+                let _ = perm_tx.send(PermissionDecision::Allow).await;
+            }
+            seen.push(ev);
+        }
+        seen
+    });
+
+    let summary = loop_
+        .run_turn(&mut session, "read it", events_tx, perm_rx, cancel_rx)
+        .await
+        .unwrap();
+    let got = answer_by_name(seen).await;
+
+    assert!(
+        matches!(&got[0], TurnEvent::ToolCallStarted { name, .. } if name == "fs__read"),
+        "events: {got:?}"
+    );
+    assert!(
+        matches!(&got[1], TurnEvent::PermissionQuery(_)),
+        "MCP tool lost its permission query: {got:?}"
+    );
+    assert_eq!(summary.tool_calls_made, 1);
+    assert_eq!(tools.real_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn native_tool_defs_merge_with_catalog_in_tool_defs() {
+    // The model must SEE the native tool: its ToolDef lands in the
+    // loop's tool list alongside catalog entries — native first, then
+    // catalog, a deterministic order.
+    let m = MockTransport::new();
+    let llm = LlmClient::with_transport(provider(), hclient::Client::builder(m).build().unwrap());
+    let entry = buran::mcp::ToolEntry {
+        server: "fs".into(),
+        tool: buran::mcp::McpTool::new("read", "read a file", serde_json::Map::new()),
+    };
+    let loop_ = AgentLoop::new(llm, Arc::new(StubCaller::default()), "sys".to_string())
+        .with_catalog(&buran::mcp::ToolCatalog::new(vec![entry]))
+        .with_native_tool(Arc::new(EchoTool { text: "x" }));
+    let names: Vec<&str> = loop_
+        .tool_defs()
+        .iter()
+        .map(|d| d.function.name.as_str())
+        .collect();
+    assert_eq!(names, vec!["fs__read", "echo"], "defs: {names:?}");
+}
