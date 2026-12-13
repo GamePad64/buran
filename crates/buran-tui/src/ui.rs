@@ -1087,7 +1087,6 @@ fn declare_modal(ctx: &mut DeclareCtx<'_, App, Msg>) {
     let Some(question) = ctx.state().question.as_ref() else {
         return;
     };
-    #[allow(clippy::redundant_clone)]
     let title = question.title().to_string();
     let dialog = Dialog::new()
         .title(" permission required ")
@@ -1215,6 +1214,27 @@ mod tests {
         );
         // Ctrl+Backspace is not an editor binding: the app's own arm kills
         // the word through the editor directly.
+        assert_eq!(app.submitted_text(), "one ");
+    }
+
+    #[test]
+    fn ctrl_backspace_mid_word_kills_the_whole_word() {
+        // Semantic change vs the old InputLine: readline's unix-word-rubout
+        // with the cursor mid-word kills only the part left of the cursor
+        // ("one tw|o" -> "one |o"); here WordEnd first snaps to the word's
+        // end, so delete_word removes the WHOLE word ("one tw|o" -> "one |",
+        // losing both "tw" and "o"). Pinned as-is; restoring readline
+        // semantics
+        // would need dropping the WordEnd pre-move.
+        let mut app = App::default();
+        let mut ratcn = Ratcn::new();
+        type_text(&mut app, &mut ratcn, "one two");
+        send_key(&mut app, &mut ratcn, key(KeyCode::Left));
+        send_key(
+            &mut app,
+            &mut ratcn,
+            key_with(KeyCode::Backspace, KeyModifiers::CONTROL),
+        );
         assert_eq!(app.submitted_text(), "one ");
     }
 

@@ -16,7 +16,8 @@ fn slug(name: &str) -> String {
 
 /// Resolves the configured theme name to a preset. `None` (no `[tui]`
 /// section, or no `theme` key) selects the runtime default
-/// (`default_dark`); a known slug selects that preset; anything else is
+/// (`default`, slug of the runtime-default dark preset); a known slug
+/// selects that preset; anything else is
 /// an error whose message lists every valid slug.
 pub fn resolve_theme(name: Option<&str>) -> Result<Theme, String> {
     let Some(name) = name else {
