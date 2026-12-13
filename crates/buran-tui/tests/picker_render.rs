@@ -6,6 +6,8 @@ use buran_tui::sessions::SessionRow;
 use buran_tui::ui::{App, Picker};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
+use ratcn::Theme;
+use ratcn::runtime::Ratcn;
 
 fn row(id: &str, title: Option<&str>, cwd: &str) -> SessionRow {
     SessionRow {
@@ -17,9 +19,10 @@ fn row(id: &str, title: Option<&str>, cwd: &str) -> SessionRow {
 }
 
 fn render_to_string(app: &mut App, width: u16, height: u16) -> String {
+    let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, app))
+        .draw(|frame| buran_tui::ui::draw(frame, app, &mut ratcn, &Theme::default_dark()))
         .unwrap();
     let backend = terminal.backend();
     (0..height)

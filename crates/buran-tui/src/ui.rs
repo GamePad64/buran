@@ -8,6 +8,8 @@ use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, List, ListItem, ListState, Paragraph};
+use ratcn::Theme;
+use ratcn::runtime::Ratcn;
 
 use crate::acp_client::{Answer, PermissionQuestion};
 
@@ -414,8 +416,25 @@ impl App {
     }
 }
 
-/// Renders one frame.
-pub fn draw(frame: &mut Frame, app: &mut App) {
+/// Messages the ratcn component runtime can emit. Components are declared
+/// in later tasks; only the placeholder exists at this stage, so `Noop`
+/// has no producer yet (until then it is deliberately allowed dead).
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub enum Msg {
+    Noop,
+}
+
+/// Renders one frame. The ratcn runtime declares the frame first (no
+/// components yet — they arrive in later tasks); transcript/status/input
+/// then paint as plain ratatui widgets as before, so visuals are
+/// unchanged at this stage.
+pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme: &Theme) {
+    let area = frame.area();
+    ratcn.render(frame, area, app, theme, |_ctx| {
+        // Components are declared in later tasks; nothing yet.
+    });
+
     // When the slash menu is open, reserve one line per filtered row (the
     // registry can hold many commands — a fixed 2-row band silently hid
     // rows 3+). Otherwise the three-row layout is unchanged.
@@ -430,7 +449,7 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
         Constraint::Length(menu_height),
         Constraint::Length(1),
     ])
-    .areas(frame.area());
+    .areas(area);
 
     render_transcript(frame, app, transcript);
     render_status(frame, app, status);
@@ -439,10 +458,10 @@ pub fn draw(frame: &mut Frame, app: &mut App) {
     }
     render_input(frame, app, input);
     if let Some(picker) = &app.picker {
-        render_picker(frame, picker, frame.area());
+        render_picker(frame, picker, area);
     }
     if let Some(question) = &app.question {
-        render_modal(frame, question, frame.area());
+        render_modal(frame, question, area);
     }
 }
 

@@ -473,6 +473,7 @@ dependencies = [
  "crossterm",
  "jiff 1.1.0",
  "ratatui",
+ "ratcn",
  "serde",
  "serde_json",
  "similar",
@@ -2731,6 +2732,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "ratatui-textarea"
+version = "0.9.5"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "81f352556099c227d581a48fc7791c8f8569ad9a472a85fa8e4910c33fe1b19a"
+dependencies = [
+ "ratatui-core",
+ "ratatui-widgets",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
 name = "ratatui-widgets"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2746,6 +2759,18 @@ dependencies = [
  "serde",
  "strum",
  "time",
+ "unicode-segmentation",
+ "unicode-width",
+]
+
+[[package]]
+name = "ratcn"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "74c4619f89866cc62cc41ed62be7c3204da4e9c59e3d6abc3376dec66fcf5032"
+dependencies = [
+ "ratatui",
+ "ratatui-textarea",
  "unicode-segmentation",
  "unicode-width",
 ]

@@ -6,6 +6,8 @@ use buran_tui::ui::{Action, App, CommandRow};
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratcn::Theme;
+use ratcn::runtime::Ratcn;
 
 fn key(code: KeyCode) -> KeyEvent {
     KeyEvent::new(code, KeyModifiers::empty())
@@ -100,9 +102,10 @@ fn slash_without_a_registry_just_types() {
 fn menu_renders_rows_with_marker() {
     let mut app = app_with_registry();
     app.on_key(key(KeyCode::Char('/')));
+    let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app))
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .unwrap();
     let backend = terminal.backend();
     let screen: String = (0..12)
@@ -153,9 +156,10 @@ fn menu_renders_all_rows_not_just_two() {
         ..App::default()
     };
     app.on_key(key(KeyCode::Char('/')));
+    let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app))
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .unwrap();
     let backend = terminal.backend();
     let screen: String = (0..14)
@@ -207,9 +211,10 @@ fn cursor_renders_at_its_true_position() {
         app.on_key(key(KeyCode::Char(ch)));
     }
     app.on_key(key(KeyCode::Left));
+    let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app))
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .unwrap();
     let backend = terminal.backend();
     // The input row is the last one; "you: a" then the highlighted "b".

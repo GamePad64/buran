@@ -9,6 +9,7 @@
 //! invisible even though the protocol delivered them).
 
 use ratatui::{Terminal, backend::TestBackend};
+use ratcn::{Theme, runtime::Ratcn};
 
 use buran_tui::ui::{App, Entry};
 
@@ -20,9 +21,10 @@ fn screen_with(entries: Vec<Entry>, width: u16, height: u16) -> String {
         app.entries.push(entry);
     }
 
+    let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app))
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .expect("draw");
 
     let backend = terminal.backend();
@@ -93,9 +95,10 @@ fn follow_mode_reaches_the_bottom_of_wrapped_content() {
     app.entries.push(Entry::Assistant(long_line.clone()));
     app.entries.push(Entry::Assistant("[EndTurn]".into()));
 
+    let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(40, 10)).expect("test backend");
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app))
+        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
         .expect("draw");
 
     let backend = terminal.backend();

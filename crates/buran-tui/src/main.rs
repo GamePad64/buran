@@ -22,7 +22,9 @@ use ratatui::crossterm::event::{Event, KeyCode, KeyEvent, read};
 use ratatui::crossterm::{execute, terminal};
 
 use acp_client::{AcpClient, ClientEvent, TurnHandle};
-use ui::App;
+use ratcn::Theme;
+use ratcn::runtime::Ratcn;
+use ui::{App, Msg};
 
 #[derive(Parser)]
 #[command(
@@ -95,6 +97,11 @@ async fn run_app(
 ) -> anyhow::Result<()> {
     let client = AcpClient::spawn(agent_command, resume, fork).await?;
     let mut app = App::default();
+    // The ratcn component runtime and its theme live beside the app state;
+    // components are declared in later tasks, so nothing routes through
+    // them yet.
+    let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
+    let theme = Theme::default_dark();
     let (key_tx, mut key_rx) = tokio::sync::mpsc::channel::<Event>(32);
     spawn_key_reader(key_tx);
 
@@ -106,7 +113,7 @@ async fn run_app(
         // state change from the previous loop iteration, hit the screen
         // before the next event.
         terminal
-            .draw(|frame| ui::draw(frame, &mut app))
+            .draw(|frame| ui::draw(frame, &mut app, &mut ratcn, &theme))
             .context("draw failed")?;
 
         let step = tokio::select! {
