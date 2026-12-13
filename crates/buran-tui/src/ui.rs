@@ -999,7 +999,11 @@ fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
     let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
         .begin_symbol(None)
         .end_symbol(None);
-    let mut state = ScrollbarState::new(row_count)
+    // The thumb's scale is the scroll RANGE (max_offset), not the row
+    // count: position maxes out at max_offset (bottom = follow mode), and a
+    // content_length of row_count would leave the thumb stranded at ~77%
+    // even at the true bottom — as if more content followed.
+    let mut state = ScrollbarState::new(max_offset)
         .position(offset as usize)
         .viewport_content_length(area.height as usize);
     frame.render_widget(paragraph, area);

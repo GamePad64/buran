@@ -264,3 +264,32 @@ fn streaming_spinner_glyph_differs_between_frames() {
         .collect();
     assert_ne!(frames[0], frames[1], "spinner animated: {frames:?}");
 }
+/// Regression: the scrollbar's content_length was the row count, but the
+/// scroll position tops out at max_offset (row_count - height), so at the
+/// true bottom the thumb stopped ~77% down the track — reading as "more
+/// content follows". content_length must be the scroll range.
+#[test]
+fn scrollbar_thumb_reaches_track_bottom_at_follow_mode() {
+    let entries: Vec<Entry> = (0..100)
+        .map(|i| Entry::Assistant(format!("line {i}")))
+        .collect();
+    let screen = screen_with(entries, 60, 24);
+    let track = (0..22u16)
+        .map(|y| {
+            screen
+                .lines()
+                .nth(y as usize)
+                .and_then(|l| l.chars().nth(59))
+                .unwrap_or(' ')
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        track.last(),
+        Some(&'\u{2588}'),
+        "at follow mode the thumb's last cell must be the track's bottom row; track: {track:?}"
+    );
+    assert!(
+        track.first() == Some(&'\u{2551}') || track.first() == Some(&' '),
+        "the thumb must not sit at the top when following the tail; track: {track:?}"
+    );
+}
