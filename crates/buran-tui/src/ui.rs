@@ -396,6 +396,12 @@ impl App {
                 self.push_user(&line);
                 Action::Submit(line)
             }
+            // Ctrl+W = readline `unix-word-rubout`; same word deletion as
+            // Ctrl/Alt+Backspace below.
+            (KeyModifiers::CONTROL, KeyCode::Char('w')) => {
+                self.kill_prev_word();
+                Action::None
+            }
             // Ctrl+Backspace / Alt+Backspace = backward-kill-word. Some
             // terminals deliver the modifiers on Backspace, others translate
             // Ctrl+Backspace to Char('\x08') (and Alt+Backspace to Esc +
@@ -871,6 +877,19 @@ mod tests {
             Action::Submit(line) => assert_eq!(line, "hi"),
             _ => panic!("expected Submit"),
         }
+        assert_eq!(app.input, "");
+        assert_eq!(app.cursor, 0);
+    }
+
+    #[test]
+    fn ctrl_w_kills_prev_word() {
+        let mut app = App::default();
+        for ch in "one two  ".chars() {
+            app.on_key(key(KeyCode::Char(ch)));
+        }
+        app.on_key(key_with(KeyCode::Char('w'), KeyModifiers::CONTROL));
+        assert_eq!(app.input, "one ");
+        app.on_key(key_with(KeyCode::Char('w'), KeyModifiers::CONTROL));
         assert_eq!(app.input, "");
         assert_eq!(app.cursor, 0);
     }
