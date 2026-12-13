@@ -2,8 +2,8 @@ use buran_tui::ui::{App, SessionInfo};
 use ratcn::{Theme, runtime::Ratcn};
 
 #[test]
+#[allow(clippy::field_reassign_with_default)]
 fn status_bar_right_blocks_reach_the_right_edge() {
-    #[allow(clippy::field_reassign_with_default)]
     let mut app = App::default();
     app.session_info = Some(SessionInfo {
         cwd: "/home/workdir".into(),
