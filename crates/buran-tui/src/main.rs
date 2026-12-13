@@ -190,6 +190,10 @@ async fn run_app(
                     app.push_tool_call(&title, None, None);
                     Step::Continue
                 }
+                Some(ClientEvent::ToolCallOutput { text }) => {
+                    app.append_tool_output(&text);
+                    Step::Continue
+                }
                 Some(ClientEvent::ToolCallFinished {
                     call_id,
                     status,

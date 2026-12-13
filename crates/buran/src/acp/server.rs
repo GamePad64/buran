@@ -1273,6 +1273,24 @@ async fn run_prompt_turn_inner(
                         break;
                     }
                 }
+                TurnEvent::ToolCallProgress { call_id, delta } => {
+                    // Live tool output: an append-only text chunk on the
+                    // in-progress tool call. Clients that ignore
+                    // ToolCallUpdate content simply see nothing until the
+                    // finished update carries the full output.
+                    let notification = SessionNotification::new(
+                        session_id.clone(),
+                        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                            ToolCallId::new(call_id),
+                            ToolCallUpdateFields::new().content(vec![ToolCallContent::Content(
+                                Content::new(ContentBlock::Text(TextContent::new(delta))),
+                            )]),
+                        )),
+                    );
+                    if conn2.send_notification(notification).is_err() {
+                        break;
+                    }
+                }
                 TurnEvent::ToolCallFinished {
                     call_id,
                     output,
