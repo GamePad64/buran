@@ -2581,3 +2581,105 @@ async fn tools_command_answers_without_llm_round() {
         .expect("integration test timed out")
         .expect("ACP connection failed");
 }
+
+/// `providers/list` + `providers/set` (ADR 0015): the registry is
+/// exposed; a valid switch is accepted; an unknown id is a JSON-RPC
+/// error. ACP providers/* is an UNSTABLE extension in
+/// agent-client-protocol 5.3, enabled via the `unstable_llm_providers`
+/// feature.
+#[tokio::test(flavor = "current_thread")]
+async fn providers_list_and_set_route_the_registry() {
+    use agent_client_protocol::v1::schema::{
+        ListProvidersRequest, LlmProtocol, ProviderId, ProviderInfo, SetProviderRequest,
+    };
+
+    let m = MockTransport::new();
+    m.push_response_frames(sse(vec![Box::leak(hello_body().into_boxed_str())]));
+    let m2 = m.clone();
+
+    let mut config = test_config(Vec::new());
+    config.providers.insert(
+        "main".into(),
+        ProviderConfig {
+            name: "main".into(),
+            base_url: "http://main.test/v1".into(),
+            model: String::new(),
+            api_key: ApiKey::Explicit("k".into()),
+            context_window: None,
+        },
+    );
+    config.providers.insert(
+        "fast".into(),
+        ProviderConfig {
+            name: "fast".into(),
+            base_url: "http://fast.test/v1".into(),
+            model: String::new(),
+            api_key: ApiKey::Explicit("k".into()),
+            context_window: None,
+        },
+    );
+
+    let agent = buran::acp::agent_builder_with_config(config, move |p: &ProviderConfig| {
+        Ok(LlmClient::with_transport(
+            p.clone(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        // list: both registry names, openai protocol, current base urls.
+        let list = cx
+            .send_request(ListProvidersRequest::new())
+            .block_task()
+            .await?;
+        let names: Vec<&str> = list
+            .providers
+            .iter()
+            .map(|p: &ProviderInfo| p.provider_id.0.as_ref())
+            .collect();
+        assert!(names.contains(&"main"), "{names:?}");
+        assert!(names.contains(&"fast"), "{names:?}");
+        for p in &list.providers {
+            assert_eq!(p.supported, vec![LlmProtocol::OpenAi]);
+            let current = p.current.as_ref().expect("current config");
+            assert!(current.base_url.starts_with("http://"), "{current:?}");
+        }
+
+        // set: valid id accepted.
+        cx.send_request(SetProviderRequest::new(
+            ProviderId::new("fast"),
+            LlmProtocol::OpenAi,
+            "http://fast.test/v1".to_string(),
+        ))
+        .block_task()
+        .await?;
+
+        // set: unknown id → JSON-RPC error.
+        let err = cx
+            .send_request(SetProviderRequest::new(
+                ProviderId::new("nope"),
+                LlmProtocol::OpenAi,
+                "http://x".to_string(),
+            ))
+            .block_task()
+            .await;
+        assert!(err.is_err(), "unknown provider must error");
+
+        // The switch did not break the session: a prompt still streams.
+        session.send_prompt("hi")?;
+        let text = session.read_to_string().await?;
+        assert_eq!(text, "Hello from buran");
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}

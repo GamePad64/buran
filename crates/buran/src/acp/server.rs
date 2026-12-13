@@ -10,14 +10,23 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::{
-    Agent, Client as AcpClient, Stdio, on_receive_notification, on_receive_request,
+    Agent,
+    Client as AcpClient,
+    Stdio,
+    on_receive_notification,
+    on_receive_request,
     v1::ConnectionTo,
+    // ACP providers/* types are an UNSTABLE extension (agent-client-protocol
+    // 5.3, `unstable_llm_providers`): not in the spec; buran implements the
+    // methods so registry-aware clients can switch the session model at
+    // runtime.
     v1::schema::{
         AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification, Content,
         ContentBlock, ContentChunk, Diff, InitializeRequest, InitializeResponse,
-        LoadSessionRequest, LoadSessionResponse, NewSessionRequest, NewSessionResponse,
-        PromptRequest, PromptResponse, SessionId, SessionMode, SessionModeId, SessionModeState,
-        SessionNotification, SessionUpdate, SetSessionModeRequest, SetSessionModeResponse,
+        ListProvidersRequest, ListProvidersResponse, LoadSessionRequest, LoadSessionResponse,
+        NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionId,
+        SessionMode, SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
+        SetProviderRequest, SetProviderResponse, SetSessionModeRequest, SetSessionModeResponse,
         StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus,
         ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
     },
@@ -88,6 +97,10 @@ struct ServerState {
     /// provider (the Aider use case — a cheaper model), not the session
     /// one. `None` = session provider everywhere.
     summarizer_provider: Option<ProviderConfig>,
+    /// Runtime provider switch (`providers/set`, ADR 0015): the next
+    /// turn's LLM client is built from this when set. An in-flight turn
+    /// keeps the client it already built — the swap is next-turn only.
+    provider_override: Arc<Mutex<Option<ProviderConfig>>>,
 }
 
 /// Builds the buran ACP agent from the real filesystem config and an
@@ -176,6 +189,7 @@ pub async fn agent_builder_with_config(
         store,
         mcp: Arc::new(mcp),
         llm_factory: Arc::new(llm_factory),
+        provider_override: Arc::new(Mutex::new(None)),
         sessions: Arc::new(Mutex::new(HashMap::new())),
     });
 
@@ -227,6 +241,8 @@ fn build_agent(
     let state_prompt = state.clone();
     let state_cancel = state.clone();
     let state_set_mode = state.clone();
+    let state_providers_list = state.clone();
+    let state_providers_set = state.clone();
     let provider_new_session = provider.clone();
     let provider_prompt = provider.clone();
 
@@ -474,6 +490,67 @@ fn build_agent(
                         let _ = responder.respond_with_error(agent_client_protocol::Error::new(
                             agent_client_protocol::ErrorCode::INVALID_PARAMS,
                             format!("unknown mode {}", req.mode_id.0),
+                        ));
+                    }
+                }
+                Ok::<(), agent_client_protocol::Error>(())
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |_req: ListProvidersRequest, responder, _cx| {
+                // Registry → ACP provider list (ADR 0015). All buran
+                // providers are OpenAI-compatible by architecture (spec
+                // philosophy №3); `required` marks the session role's
+                // provider, which cannot be disabled away.
+                let session_provider = state_providers_list
+                    .config
+                    .roles
+                    .session
+                    .as_ref()
+                    .map(|m| m.provider.clone());
+                let providers = state_providers_list
+                    .config
+                    .providers
+                    .iter()
+                    .map(|(name, p)| {
+                        agent_client_protocol::v1::schema::ProviderInfo::new(
+                            agent_client_protocol::v1::schema::ProviderId::new(name.clone()),
+                            vec![agent_client_protocol::v1::schema::LlmProtocol::OpenAi],
+                            session_provider.as_deref() == Some(name.as_str()),
+                            agent_client_protocol::v1::schema::ProviderCurrentConfig::new(
+                                agent_client_protocol::v1::schema::LlmProtocol::OpenAi,
+                                p.base_url.clone(),
+                            ),
+                        )
+                    })
+                    .collect();
+                let _ = responder.respond(ListProvidersResponse::new(providers));
+                Ok::<(), agent_client_protocol::Error>(())
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: SetProviderRequest, responder, _cx| {
+                // Runtime provider switch (ADR 0015): the id must exist in
+                // the registry. The switch affects the NEXT turn — an
+                // in-flight turn keeps the client it already built (the
+                // loop owns it for the turn's duration). The session model
+                // line of the provider is what newSession used to pin; the
+                // registry's session role picks the model.
+                let name = req.provider_id.0.as_ref();
+                match state_providers_set.config.providers.get(name) {
+                    Some(provider) => {
+                        *state_providers_set
+                            .provider_override
+                            .lock()
+                            .expect("provider override lock") = Some(provider.clone());
+                        let _ = responder.respond(SetProviderResponse::new());
+                    }
+                    None => {
+                        let _ = responder.respond_with_error(agent_client_protocol::Error::new(
+                            agent_client_protocol::ErrorCode::INVALID_PARAMS,
+                            format!("unknown provider: {name}"),
                         ));
                     }
                 }
@@ -824,6 +901,17 @@ async fn run_prompt_turn(
     req: &PromptRequest,
     conn: &ConnectionTo<AcpClient>,
 ) -> Result<StopReason, PromptError> {
+    // Runtime provider switch (`providers/set`, ADR 0015) wins over the
+    // config's session provider for this turn; take-and-clear so the
+    // switch is one-shot until the client sets it again (a sticky switch
+    // would make `providers/list`'s `current` lie after a config reload).
+    let provider = state
+        .provider_override
+        .lock()
+        .expect("provider override lock")
+        .take()
+        .unwrap_or_else(|| provider.clone());
+    let provider = &provider;
     // Flatten the prompt blocks into one user text (text blocks only for
     // MVP; resource blocks arrive in v1.5 with context attachments).
     let mut text = String::new();
