@@ -1,0 +1,254 @@
+//! Session manager (plan Task 5): owns every session entry and its
+//! actor, drives actor events into Overview-visible status, and groups
+//! entries by project cwd. Production builds sessions against a real
+//! hub (`new`); tests inject mock transports (`with_transports`).
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::sync::mpsc;
+
+use crate::hub::HubProcess;
+use crate::session_actor::{ActorEvent, SessionHandle};
+use crate::transport::HttpAcpTransport;
+
+/// Overview-visible session status.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SessionStatus {
+    /// `session/new` sent, no answer yet.
+    Starting,
+    /// Ready, no turn in flight.
+    Idle,
+    /// A turn is streaming.
+    Streaming,
+    /// The agent asked for permission; the user must enter the session.
+    /// (Wired by the UI event loop in Task 7; the manager exposes it so
+    /// Overview can badge it.)
+    AwaitingPermission,
+    /// A background session's turn finished and it waits for the user.
+    /// Cleared by focusing.
+    TurnDone,
+    /// A connection- or request-level failure; carries the message.
+    Error(String),
+    /// Killed by the user.
+    Dead,
+}
+
+/// One row of the Overview list.
+#[derive(Debug, Clone)]
+pub struct SessionEntry {
+    /// The hub-minted session id; None until Ready.
+    pub id: Option<String>,
+    /// Display title: the rename if set, else the first user message
+    /// (`session_title` rule shared with the picker via buran-core).
+    pub title: Option<String>,
+    /// The project directory this session runs in.
+    pub cwd: PathBuf,
+    pub status: SessionStatus,
+}
+
+struct SessionSlot {
+    entry: SessionEntry,
+    /// None when session/new failed before any actor existed: the row is
+    /// Error-only and `kill` just removes it.
+    handle: Option<SessionHandle>,
+}
+
+/// Owns all sessions for one hub.
+pub struct SessionManager {
+    slots: Vec<SessionSlot>,
+    focused: Option<usize>,
+    /// Tagged actor events, drained by `poll_event`.
+    events: mpsc::Receiver<(usize, ActorEvent)>,
+    event_tx: mpsc::Sender<(usize, ActorEvent)>,
+    /// Test seam: transports to consume per `start_session` (production
+    /// dials the hub instead).
+    pending_transports: Vec<Arc<HttpAcpTransport>>,
+    /// Production: the hub (killed on `shutdown`/drop). Tests have none.
+    hub: Option<HubProcess>,
+}
+
+impl SessionManager {
+    /// Production constructor: dials the hub once for wiring sanity and
+    /// parks the hub process; sessions dial their own connections.
+    pub async fn new(hub: HubProcess) -> anyhow::Result<Self> {
+        let base = hub.base_url();
+        HttpAcpTransport::connect(&base).await?;
+        let (event_tx, events) = mpsc::channel(256);
+        Ok(Self {
+            slots: Vec::new(),
+            focused: None,
+            events,
+            event_tx,
+            pending_transports: Vec::new(),
+            hub: Some(hub),
+        })
+    }
+
+    /// Test seam: manage sessions over pre-built (mock) transports.
+    pub fn with_transports(transports: Vec<Arc<HttpAcpTransport>>) -> Self {
+        let (event_tx, events) = mpsc::channel(256);
+        Self {
+            slots: Vec::new(),
+            focused: None,
+            events,
+            event_tx,
+            pending_transports: transports,
+            hub: None,
+        }
+    }
+
+    /// Starts one session: its own connection, `session/new { cwd }`,
+    /// registered as `Starting`; the actor drives status from there.
+    /// A rejection (bad cwd, hub error) surfaces as an `Error` row —
+    /// never a dropped attempt (Review Focus #4).
+    pub async fn start_session(
+        &mut self,
+        cwd: PathBuf,
+        initial_prompt: Option<String>,
+    ) -> anyhow::Result<()> {
+        let transport = if let Some(t) = self.pending_transports.pop() {
+            t
+        } else {
+            anyhow::bail!("no hub transport available (production wiring lands in Task 7)");
+        };
+        let index = self.slots.len();
+        let (tx, mut rx) = mpsc::channel::<ActorEvent>(256);
+        // Bridge the actor's untagged events into the manager's tagged
+        // fan. Spawned before `start` so no event can race registration.
+        let tag_tx = self.event_tx.clone();
+        tokio::spawn(async move {
+            while let Some(ev) = rx.recv().await {
+                if tag_tx.send((index, ev)).await.is_err() {
+                    return;
+                }
+            }
+        });
+        let started = SessionHandle::start(transport, cwd.clone(), initial_prompt, tx).await;
+        let handle = match started {
+            Ok(h) => h,
+            Err(e) => {
+                self.slots.push(SessionSlot {
+                    entry: SessionEntry {
+                        id: None,
+                        title: None,
+                        cwd,
+                        status: SessionStatus::Error(format!("{e:#}")),
+                    },
+                    handle: None,
+                });
+                return Ok(());
+            }
+        };
+        self.slots.push(SessionSlot {
+            entry: SessionEntry {
+                id: None,
+                title: None,
+                cwd,
+                status: SessionStatus::Starting,
+            },
+            handle: Some(handle),
+        });
+        Ok(())
+    }
+
+    pub async fn kill(&mut self, index: usize) {
+        if index < self.slots.len() {
+            let slot = self.slots.remove(index);
+            if let Some(h) = slot.handle {
+                h.kill().await;
+            }
+            if self.focused == Some(index) {
+                self.focused = None;
+            } else if let Some(f) = self.focused
+                && f > index
+            {
+                self.focused = Some(f - 1);
+            }
+        }
+    }
+
+    pub fn rename(&mut self, index: usize, title: String) {
+        if let Some(slot) = self.slots.get_mut(index) {
+            slot.entry.title = Some(title);
+        }
+    }
+
+    pub fn focused(&self) -> Option<usize> {
+        self.focused
+    }
+
+    /// Focuses a session; clears its TurnDone badge (the user answered
+    /// by showing up).
+    pub fn set_focused(&mut self, index: Option<usize>) {
+        self.focused = index;
+        if let Some(i) = index
+            && let Some(slot) = self.slots.get_mut(i)
+            && slot.entry.status == SessionStatus::TurnDone
+        {
+            slot.entry.status = SessionStatus::Idle;
+        }
+    }
+
+    /// Drives exactly one tagged actor event into entry state. Returns
+    /// the (index, event) pair for the UI, or None when the fan is
+    /// closed (all actors gone).
+    pub async fn poll_event(&mut self) -> Option<(usize, ActorEvent)> {
+        let (index, event) = self.events.recv().await?;
+        eprintln!("POLL-EV: idx={index} {event:?}");
+        if let Some(slot) = self.slots.get_mut(index) {
+            match &event {
+                ActorEvent::Ready { session_id } => {
+                    slot.entry.id = Some(session_id.clone());
+                    if slot.entry.status == SessionStatus::Starting {
+                        slot.entry.status = SessionStatus::Idle;
+                    }
+                }
+                ActorEvent::Client(_) => {
+                    // Streaming is the safe default for live traffic;
+                    // Idle is restored by the turn-end marker the UI
+                    // layer sends (Task 7 wiring).
+                    slot.entry.status = SessionStatus::Streaming;
+                }
+                ActorEvent::Failed(why) => {
+                    eprintln!("POLL-FAILED idx={index} -> Error");
+                    slot.entry.status = SessionStatus::Error(why.clone());
+                }
+            }
+        }
+        Some((index, event))
+    }
+
+    /// Snapshot for the Overview render.
+    pub fn entries(&self) -> Vec<SessionEntry> {
+        self.slots.iter().map(|s| s.entry.clone()).collect()
+    }
+
+    /// The id of the session at `index` (the UI routes prompts by it).
+    pub fn session_id(&self, index: usize) -> Option<String> {
+        self.slots.get(index).and_then(|s| s.entry.id.clone())
+    }
+
+    /// Overview grouping: sessions by project cwd, groups sorted.
+    pub fn groups_by_project(&self) -> Vec<(PathBuf, Vec<usize>)> {
+        let mut groups: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+        for (i, slot) in self.slots.iter().enumerate() {
+            match groups.iter_mut().find(|(c, _)| c == &slot.entry.cwd) {
+                Some((_, idxs)) => idxs.push(i),
+                None => groups.push((slot.entry.cwd.clone(), vec![i])),
+            }
+        }
+        groups.sort_by(|a, b| a.0.cmp(&b.0));
+        groups
+    }
+
+    /// Kills every session and the hub.
+    pub async fn shutdown(mut self) {
+        for slot in self.slots.drain(..) {
+            if let Some(h) = slot.handle {
+                h.kill().await;
+            }
+        }
+        drop(self.hub.take()); // HubProcess::drop kills the child
+    }
+}

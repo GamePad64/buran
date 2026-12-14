@@ -161,16 +161,25 @@ async fn run_actor(
             cmd = cmds.recv() => match cmd {
                 None | Some(SessionCommand::Kill) => return,
                 Some(SessionCommand::Prompt(text)) => {
-                    let r = transport
-                        .request("session/prompt", serde_json::json!({
-                            "sessionId": session_id,
-                            "prompt": [{ "type": "text", "text": text }],
-                        }))
-                        .await;
-                    if let Err(e) = r {
-                        let _ = events.send(ActorEvent::Failed(format!("{e:#}"))).await;
-                        return;
-                    }
+                    // Spawned, not awaited: a blocking request here would
+                    // keep the actor out of `select!` while the turn runs,
+                    // so session-death notifications would sit unread
+                    // until the turn's own request resolved. The error
+                    // itself is NOT reported: a dying stream is reported
+                    // exactly once by the notification path (Failed),
+                    // and a per-turn transport error is that same death
+                    // seen from the request side — reporting both would
+                    // double-count.
+                    let t = transport.clone();
+                    let sid = session_id.clone();
+                    tokio::spawn(async move {
+                        let _ = t
+                            .request("session/prompt", serde_json::json!({
+                                "sessionId": sid,
+                                "prompt": [{ "type": "text", "text": text }],
+                            }))
+                            .await;
+                    });
                 }
                 Some(SessionCommand::Cancel) => {
                     let _ = transport
