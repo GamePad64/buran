@@ -216,6 +216,21 @@ async fn run_actor(
                         let _ = events.send(ActorEvent::Failed(why.to_string())).await;
                         return;
                     }
+                    // A CONNECTION-scope marker is not terminal by itself
+                    // (its session stream may live on) — unless the hub
+                    // is actually gone. Health probe decides: the hub
+                    // death must surface as Failed, not leave the session
+                    // Idle forever (multi_flow pins this).
+                    // Only a real hub answers /health meaningfully; the
+                    // mock auto-answers, so the probe runs on real
+                    // transports only (hermetic tests use the
+                    // session-scoped marker path).
+                    if transport.is_real() && transport.health().await.is_err() {
+                        let _ = events
+                            .send(ActorEvent::Failed("hub is gone".into()))
+                            .await;
+                        return;
+                    }
                     if let Some(reply_to) = permission_request(&msg) {
                         surface_question(&events, &cmd_tx, &reply_to, &msg, &pending_questions)
                             .await;

@@ -36,6 +36,10 @@ pub struct HttpAcpTransport {
     /// second `request` for the same session reuses the subscriber slot
     /// (the server allows one subscriber per stream, 409 otherwise).
     session_streams: Arc<Mutex<HashMap<String, ()>>>,
+    /// True for transports built by `connect` (a real hub): gates the
+    /// actor's health probe on connection-scope stream loss. The mock
+    /// auto-answers /health, so a probe against it is meaningless.
+    real: bool,
 }
 
 impl std::fmt::Debug for HttpAcpTransport {
@@ -52,7 +56,7 @@ impl HttpAcpTransport {
     /// answer mints the connection), then the connection SSE reader.
     pub async fn connect(base_url: &str) -> anyhow::Result<Self> {
         let http = hclient::Client::new().context("hclient client")?;
-        let t = Self::bare(http, base_url.to_string(), String::new());
+        let mut t = Self::bare(http, base_url.to_string(), String::new());
         let result = t
             .request_initialize(serde_json::json!({
                 "protocolVersion": 1,
@@ -62,9 +66,18 @@ impl HttpAcpTransport {
             }))
             .await?;
         bail_unless!(result.is_object(), "initialize returned a non-object");
+        // A real hub dialed us: health probes on connection loss are
+        // meaningful from here on (the mock auto-answers, see is_real).
+        t.real = true;
         // The reader needs the minted connection id, so it opens only
         // now — lazily, never racing the mock queue or the hub's
-        // one-subscriber-per-stream rule.
+        // one-subscriber-per-stream rule. Mark the connection stream as
+        // open: ensure_connection_stream must not open a second
+        // subscriber (the hub answers 409).
+        t.session_streams
+            .lock()
+            .expect("streams lock")
+            .insert(String::new(), ());
         t.open_stream_reader(None).await?;
         Ok(t)
     }
@@ -79,6 +92,12 @@ impl HttpAcpTransport {
         Self::bare(http, base_url, connection_id)
     }
 
+    /// Whether this transport dials a real hub (health probes are
+    /// meaningful only then).
+    pub fn is_real(&self) -> bool {
+        self.real
+    }
+
     fn bare(http: hclient::Client, base_url: String, connection_id: String) -> Self {
         let (notifications, _) = broadcast::channel(256);
         Self {
@@ -89,6 +108,7 @@ impl HttpAcpTransport {
             pending: Arc::new(Mutex::new(HashMap::new())),
             next_id: Arc::new(AtomicU64::new(1)),
             session_streams: Arc::new(Mutex::new(HashMap::new())),
+            real: false,
         }
     }
 
@@ -106,12 +126,16 @@ impl HttpAcpTransport {
 
     /// Health probe for liveness checks.
     pub async fn health(&self) -> anyhow::Result<()> {
-        let resp = self
-            .http
-            .get(format!("{}/health", self.base_url))
-            .send()
-            .await
-            .context("health request")?;
+        // Bounded: a dead hub must be declared within the actor's select
+        // loop, and a mock transport with no queued response must not
+        // hang the probe.
+        let resp = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            self.http.get(format!("{}/health", self.base_url)).send(),
+        )
+        .await
+        .context("health probe timed out")?
+        .context("health request")?;
         anyhow::ensure!(
             resp.status().is_success(),
             "health status {}",
@@ -340,6 +364,7 @@ fn dispatch_frame(t: &HttpAcpTransport, msg: serde_json::Value) {
 /// announces the death as a session-scoped transport error (the actor
 /// maps this to exactly one Failed).
 fn session_transport_error(t: &HttpAcpTransport, why: &str) {
+    eprintln!("SESSION TRANSPORT ERROR: {why}");
     let _ = t.notifications.send(serde_json::json!({
         "buranTransportError": why,
         "buranSessionScoped": true

@@ -133,3 +133,56 @@ pub fn render_overview(
     let _ = project_hint;
     frame.render_widget(Paragraph::new(lines), area);
 }
+
+/// One tab in the top bar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabInfo {
+    pub label: String,
+    pub status: SessionStatus,
+    pub kind: TabKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TabKind {
+    Overview,
+    Session,
+}
+
+/// The full top bar state: Overview anchor + one tab per session.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TabBar {
+    pub tabs: Vec<TabInfo>,
+    /// Index into `tabs` of the active one.
+    pub active: usize,
+    /// Right-aligned current project label.
+    pub project: String,
+}
+
+/// Paints the bar on one row: `F2 Overview │ <tabs…>`, status badges on
+/// session tabs, truncation with `…`, project right-aligned (dropped
+/// when the tabs leave no room).
+pub fn render_tab_bar(frame: &mut ratatui::Frame, area: Rect, bar: &TabBar) {
+    let badge = |s: &SessionStatus| status_badge(s).unwrap_or(" ");
+    let mut spans: Vec<ratatui::text::Span> = vec![ratatui::text::Span::from(" F2 Overview │")];
+    // Keep 14 columns for the right-aligned project label.
+    let avail = area.width.saturating_sub(16 + 14) as usize;
+    let mut used = 0usize;
+    for (i, tab) in bar.tabs.iter().enumerate() {
+        let active_mark = if i == bar.active { "*" } else { " " };
+        let mut chunk = format!(" {active_mark}{0} {1}", badge(&tab.status), tab.label);
+        if used + chunk.chars().count() + 1 > avail {
+            spans.push(ratatui::text::Span::from(" …"));
+            break;
+        }
+        chunk.push_str(" │");
+        used += chunk.chars().count();
+        spans.push(ratatui::text::Span::from(chunk));
+    }
+    let mut line = ratatui::text::Line::from(spans);
+    let taken = line.width().min(area.width as usize);
+    let pad = (area.width as usize).saturating_sub(taken + bar.project.chars().count() + 1);
+    line.spans.push(ratatui::text::Span::from(" ".repeat(pad)));
+    line.spans
+        .push(ratatui::text::Span::from(format!(" {}", bar.project)));
+    frame.render_widget(Paragraph::new(line), area);
+}

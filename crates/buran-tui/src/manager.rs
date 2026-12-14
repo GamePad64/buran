@@ -61,9 +61,12 @@ pub struct SessionManager {
     /// Tagged actor events, drained by `poll_event`.
     events: mpsc::Receiver<(usize, ActorEvent)>,
     event_tx: mpsc::Sender<(usize, ActorEvent)>,
-    /// Test seam: transports to consume per `start_session` (production
-    /// dials the hub instead).
+    /// Test seam: transports to consume per `start_session`. When empty
+    /// and `hub_base` is set, start_session dials the hub instead.
     pending_transports: Vec<Arc<HttpAcpTransport>>,
+    /// Production: the hub base URL; `start_session` dials it per
+    /// session (one connection per session, ADR 0015).
+    hub_base: Option<String>,
     /// Production: the hub (killed on `shutdown`/drop). Tests have none.
     hub: Option<HubProcess>,
 }
@@ -81,8 +84,24 @@ impl SessionManager {
             events,
             event_tx,
             pending_transports: Vec::new(),
+            hub_base: Some(base),
             hub: Some(hub),
         })
+    }
+
+    /// Test seam: a manager without a HubProcess — tests own the hub
+    /// lifecycle and dial via `set_hub_base`.
+    pub fn detached() -> Self {
+        let (event_tx, events) = mpsc::channel(256);
+        Self {
+            slots: Vec::new(),
+            focused: None,
+            events,
+            event_tx,
+            pending_transports: Vec::new(),
+            hub_base: None,
+            hub: None,
+        }
     }
 
     /// Test seam: manage sessions over pre-built (mock) transports.
@@ -94,8 +113,16 @@ impl SessionManager {
             events,
             event_tx,
             pending_transports: transports,
+            hub_base: None,
             hub: None,
         }
+    }
+
+    /// Production dial: start_session creates its own connection to the
+    /// hub (per-session isolation, ADR 0015). Tests inject transports
+    /// instead and never call this.
+    pub fn set_hub_base(&mut self, base: String) {
+        self.hub_base = Some(base);
     }
 
     /// Starts one session: its own connection, `session/new { cwd }`,
@@ -109,8 +136,10 @@ impl SessionManager {
     ) -> anyhow::Result<()> {
         let transport = if let Some(t) = self.pending_transports.pop() {
             t
+        } else if let Some(base) = self.hub_base.clone() {
+            Arc::new(HttpAcpTransport::connect(&base).await?)
         } else {
-            anyhow::bail!("no hub transport available (production wiring lands in Task 7)");
+            anyhow::bail!("no transport seam: neither test transports nor a hub base URL");
         };
         let index = self.slots.len();
         let (tx, mut rx) = mpsc::channel::<ActorEvent>(256);
@@ -195,7 +224,6 @@ impl SessionManager {
     /// closed (all actors gone).
     pub async fn poll_event(&mut self) -> Option<(usize, ActorEvent)> {
         let (index, event) = self.events.recv().await?;
-        eprintln!("POLL-EV: idx={index} {event:?}");
         if let Some(slot) = self.slots.get_mut(index) {
             match &event {
                 ActorEvent::Ready { session_id } => {
@@ -211,7 +239,6 @@ impl SessionManager {
                     slot.entry.status = SessionStatus::Streaming;
                 }
                 ActorEvent::Failed(why) => {
-                    eprintln!("POLL-FAILED idx={index} -> Error");
                     slot.entry.status = SessionStatus::Error(why.clone());
                 }
             }

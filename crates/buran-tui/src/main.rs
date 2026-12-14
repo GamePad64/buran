@@ -51,6 +51,10 @@ struct Cli {
     /// Conflicts with `--resume`.
     #[arg(long, conflicts_with = "resume")]
     fork: Option<String>,
+    /// Multi-session mode (ADR 0015): TUI-owned hub, parallel sessions,
+    /// Overview screen.
+    #[arg(long)]
+    multi: bool,
 }
 
 #[tokio::main(flavor = "current_thread")]
@@ -79,7 +83,11 @@ async fn main() -> anyhow::Result<()> {
     };
 
     let mut terminal = setup_terminal().context("failed to enter TUI mode")?;
-    let result = run_app(&mut terminal, &theme, &cli.agent, cli.resume, cli.fork).await;
+    let result = if cli.multi {
+        buran_tui::multi::run_multi(&mut terminal, &cli.agent).await
+    } else {
+        run_app(&mut terminal, &theme, &cli.agent, cli.resume, cli.fork).await
+    };
     restore_terminal(&mut terminal)?;
 
     result
