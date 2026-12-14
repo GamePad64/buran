@@ -124,6 +124,27 @@ impl HttpAcpTransport {
         self.notifications.subscribe()
     }
 
+    /// Posts a JSON-RPC RESPONSE to a request the agent sent us (e.g.
+    /// `session/request_permission`). Fire-and-forget: a Response frame
+    /// carries no method, so the server routes it via the pending-route
+    /// record made at request time; the agent consumes it from the
+    /// demuxed stream. Never resolves a client pending entry.
+    pub async fn respond(&self, response: serde_json::Value) -> anyhow::Result<()> {
+        let conn_id = self.connection_id();
+        anyhow::ensure!(!conn_id.is_empty(), "not initialized: no connection id");
+        let resp = self
+            .http
+            .post(format!("{}/acp", self.base_url))
+            .header("Content-Type", "application/json")
+            .header("Acp-Connection-Id", conn_id)
+            .body(response.to_string())
+            .send()
+            .await
+            .context("respond POST")?;
+        anyhow::ensure!(resp.status().is_success(), "respond POST {}", resp.status());
+        Ok(())
+    }
+
     /// Health probe for liveness checks.
     pub async fn health(&self) -> anyhow::Result<()> {
         // Bounded: a dead hub must be declared within the actor's select
@@ -252,6 +273,7 @@ impl HttpAcpTransport {
     /// lesson of the hung-mock bug: a spawned GET raced the POST for the
     /// queue head and lost silently.
     async fn ensure_session_stream(&self, session_id: &str) -> anyhow::Result<()> {
+        eprintln!("ENSURE SESSION {session_id}");
         let already = self
             .session_streams
             .lock()
@@ -270,6 +292,7 @@ impl HttpAcpTransport {
     /// Same-before-the-POST rule for the connection stream. Tracked by a
     /// sentinel key (empty string is never a session id).
     async fn ensure_connection_stream(&self) -> anyhow::Result<()> {
+        eprintln!("ENSURE CONN");
         let already = self
             .session_streams
             .lock()
@@ -333,14 +356,25 @@ impl HttpAcpTransport {
                 dispatch_frame(&this, msg);
             }
             // Stream closed: everything still pending on THIS routing
-            // scope fails. Scope semantics differ: a closed CONNECTION
-            // stream is announced (the hub may still be fine — sessions
-            // keep their own streams) but is not terminal; a closed
-            // SESSION stream is that session's death (the actor maps it
-            // to exactly one Failed).
-            if session_id.is_some() {
-                session_transport_error(&this, "session stream closed");
+            // scope fails. A close is NOT a session death in either
+            // scope: the next request reopens its stream lazily (the
+            // scope's sentinel is dropped here to allow that reopen —
+            // without it ensure_* would see the stale entry and never
+            // resubscribe, wedging the session). Terminal failures are
+            // the error paths above (decode/open failures and the
+            // hub-death probe); announced via the scoped marker.
+            if let Some(sid) = &session_id {
+                this.session_streams
+                    .lock()
+                    .expect("streams lock")
+                    .remove(sid);
+            } else {
+                this.session_streams
+                    .lock()
+                    .expect("streams lock")
+                    .remove("");
             }
+            session_transport_error(&this, "stream closed");
             fail_pending_scoped(&this, session_id.as_deref(), "stream closed");
         });
         Ok(())
@@ -350,6 +384,15 @@ impl HttpAcpTransport {
 /// Resolves pending requests: a message with an id matching a pending
 /// entry resolves it; id-less messages fan out as notifications.
 fn dispatch_frame(t: &HttpAcpTransport, msg: serde_json::Value) {
+    // A frame carrying `method` is a request or notification FROM the
+    // agent — never a response to our pending request, even when the
+    // agent picked an id our counter would mint (agent ids are
+    // agent-chosen; only shape disambiguates). Such frames go to the
+    // fan-out so the actor sees permission asks.
+    if msg.get("method").is_some() {
+        let _ = t.notifications.send(msg);
+        return;
+    }
     let pending_id = msg.get("id").cloned().filter(|v| !v.is_null());
     if let Some(id) = pending_id
         && let Some(tx) = t.pending.lock().expect("pending lock").remove(&id)

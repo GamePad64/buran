@@ -96,3 +96,26 @@ async fn stream_error_resolves_pending_with_err() {
     let got = sub.recv().await.expect("failure notification");
     assert!(got.get("buranTransportError").is_some());
 }
+
+#[tokio::test]
+async fn agent_request_frames_never_resolve_pending_by_id_collision() {
+    let m = hclient::mock::MockTransport::new();
+    // The agent's permission REQUEST carries id 1 — the same value the
+    // client's own first request will mint. Shape, not id, must decide
+    // the demux: a frame with `method` is never a response.
+    m.push_response_frames(sse_response(vec![
+        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/request_permission\",\"params\":{}}\n\n",
+        "data: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"who\":\"mine\"}}\n\n",
+    ]));
+    m.push_response(http::Response::builder().status(202).body("").unwrap());
+    let t = transport_with(m);
+    let mut sub = t.notifications();
+    // join!: the request must run while we read the fan-out (a bare
+    // future is inert until polled — current-thread runtime).
+    let pending = t.request("session/prompt", serde_json::json!({"sessionId": "s"}));
+    let (got, r) = tokio::join!(sub.recv(), pending);
+    let got = got.expect("agent request reaches fan-out");
+    assert_eq!(got["method"], "session/request_permission");
+    let r = r.expect("pending resolves");
+    assert_eq!(r["who"], "mine", "own response resolves the pending");
+}

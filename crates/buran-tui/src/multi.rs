@@ -202,6 +202,27 @@ pub async fn run_multi(
         }
         if let Some(i) = app.pending_kill.take() {
             manager.kill(i).await;
+            // Indexes shifted below `i`: re-key the view buffers so no
+            // session renders a dead neighbour's transcript (review
+            // finding #4). Stale events for killed indexes are dropped
+            // by the manager.
+            let rekeyed: std::collections::HashMap<usize, Vec<String>> = app
+                .transcripts
+                .drain()
+                .filter_map(|(k, v)| {
+                    let nk = if k == i {
+                        None
+                    } else if k > i {
+                        Some(k - 1)
+                    } else {
+                        Some(k)
+                    };
+                    nk.map(|k| (k, v))
+                })
+                .collect();
+            app.transcripts = rekeyed;
+            // The cursor may point past the (shorter) list now.
+            app.cursor = app.cursor.saturating_sub(1);
         }
 
         let step = tokio::select! {
@@ -348,7 +369,7 @@ fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> Mu
                 MultiStep::Continue
             }
             KeyCode::Down | KeyCode::Char('j') => {
-                app.cursor += 1;
+                app.cursor = (app.cursor + 1).min(cursor_max(app, manager));
                 MultiStep::Continue
             }
             KeyCode::Up | KeyCode::Char('k') => {
@@ -578,4 +599,12 @@ impl RenameInput {
             _ => RenameOutcome::Pending,
         }
     }
+}
+
+/// The highest valid cursor: the last visible row of the Overview.
+fn cursor_max(app: &MultiApp, manager: &SessionManager) -> usize {
+    let entries = manager.entries();
+    let groups = manager.groups_by_project();
+    let rows = layout_overview(&entries, &groups, &app.collapsed);
+    rows.len().saturating_sub(1)
 }

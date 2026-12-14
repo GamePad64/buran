@@ -81,7 +81,7 @@ async fn background_turn_done_vs_focused_idle() {
     let m2 = hclient::mock::MockTransport::new();
     queue_session(&m1, "sess-a", vec![]);
     queue_session(&m2, "sess-b", vec![]);
-    let mut mgr = manager_with_mocks(vec![m1, m2]);
+    let mut mgr = manager_with_mocks(vec![m1.clone(), m2.clone()]);
     mgr.start_session(PathBuf::from("/p/a"), None)
         .await
         .unwrap();
@@ -91,15 +91,90 @@ async fn background_turn_done_vs_focused_idle() {
     pump(&mut mgr, 4).await;
     mgr.set_focused(Some(0)); // session 0 is focused: turn-end keeps it Idle
 
-    // Session 1 (background) ends its turn: its status becomes TurnDone.
-    // Turn-end is observable when the prompt's response frame arrives on
-    // that session's stream. Drive a prompt into session 1:
-    // (its queue: we appended nothing — so simulate via the prompt path)
-    // For status derivation, the manager treats a prompt response with
-    // stopReason as turn end. Post one through the transport:
-    let _ = &mgr;
-    // (Detailed turn-end flow exercised in Task 7 integration; here we
-    // pin the manager's mapping directly.)
+    // Session 1 (background) streams text and ends its turn: its row
+    // shows TurnDone while the focused session 0 stays Idle. The turn
+    // end arrives as the prompt's JSON-RPC response with stopReason on
+    // that session's stream; text rides as a session/update before it.
+    // Transport pop is LIFO: session 0 = m2 (sess-b), session 1 = m1
+    // (sess-a). The background session (1) is sess-a: its frames ride m1.
+    m1.push_response_frames(sse(vec![
+        data(serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "session/update",
+            "params": { "sessionId": "sess-a", "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": "..." } } }
+        })),
+        data(serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "result": { "stopReason": "end_turn" }
+        })),
+    ]));
+    // The prompt's POST ack (its SSE batch was queued above).
+    m1.push_response(accepted());
+    mgr.prompt(1, "go");
+    // Drain with a bounded pump (events: session 1 Streaming then
+    // turn-end marker).
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    // (A `while let Ok(Some(_))` would read cleaner, but the manager's
+    // poll returns None on channel close and the deadline breaks the
+    // loop either way — keep the explicit match for the trace points.)
+    #[allow(clippy::while_let_loop)]
+    loop {
+        match tokio::time::timeout_at(deadline, mgr.poll_event()).await {
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    let entries = mgr.entries();
+    assert_eq!(entries[0].status, SessionStatus::Idle, "focused stays Idle");
+    assert_eq!(
+        entries[1].status,
+        SessionStatus::TurnDone,
+        "background shows TurnDone"
+    );
+
+    // Permission badge: the actor surfaces the agent's request as a
+    // Client(Question), and the manager maps it to AwaitingPermission.
+    // The question rides the FIRST connection batch (a closed stream
+    // delivers nothing — reopen happens only on the next request).
+    let m3 = hclient::mock::MockTransport::new();
+    m3.push_response_frames(sse(vec![
+        data(session_new_response("sess-p")),
+        data(serde_json::json!({
+            "jsonrpc": "2.0", "id": "p1",
+            "method": "session/request_permission",
+            "params": { "sessionId": "sess-p", "options": [
+                { "optionId": "allow-once", "name": "Allow", "kind": "allow_once" } ],
+            "toolCall": { "toolCallId": "t", "title": "write" } }
+        })),
+    ]));
+    m3.push_response(accepted());
+    mgr.push_test_transport(std::sync::Arc::new(
+        buran_tui::transport::HttpAcpTransport::with_client(
+            hclient::Client::builder(m3).build().unwrap(),
+            "http://127.0.0.1:1".to_string(),
+            "conn-3".to_string(),
+        ),
+    ));
+    mgr.start_session(PathBuf::from("/p/p"), None)
+        .await
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    // (A `while let Ok(Some(_))` would read cleaner, but the manager's
+    // poll returns None on channel close and the deadline breaks the
+    // loop either way — keep the explicit match for the trace points.)
+    #[allow(clippy::while_let_loop)]
+    loop {
+        match tokio::time::timeout_at(deadline, mgr.poll_event()).await {
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+    let entries = mgr.entries();
+    assert!(
+        entries
+            .iter()
+            .any(|e| e.status == SessionStatus::AwaitingPermission),
+        "a permission question badges its row: {entries:?}"
+    );
 }
 
 #[tokio::test]
@@ -134,14 +209,22 @@ async fn rename_overrides_title() {
 
 #[tokio::test]
 async fn failed_maps_to_error_status_once() {
-    // The session stream dies right after Ready (empty batch drains ->
-    // close): a session-scope stream close is terminal, the actor
-    // reports exactly one Failed, and the entry lands in Error — no
-    // spin (plan Review Focus #3).
+    // A terminal stream failure (the session stream GET answers with a
+    // non-SSE body — an open/decode error, not a clean close): the
+    // actor reports exactly one Failed, and the entry lands in Error —
+    // no spin (plan Review Focus #3). A plain idle close is NOT
+    // terminal by design: the next request reopens the stream.
     let m1 = hclient::mock::MockTransport::new();
     m1.push_response_frames(sse(vec![data(session_new_response("sess-f"))]));
     m1.push_response(accepted());
-    m1.push_response_frames(sse(vec![])); // session stream: dies immediately
+    // The prompt's session-stream GET gets a JSON body: not SSE.
+    m1.push_response(
+        http::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body("{}")
+            .unwrap(),
+    );
     m1.push_response(accepted());
     let mut mgr = manager_with_mocks(vec![m1]);
     mgr.start_session(PathBuf::from("/p/f"), Some("go".into()))

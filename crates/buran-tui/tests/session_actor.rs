@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-use buran_tui::session_actor::{ActorEvent, SessionHandle};
+use buran_tui::session_actor::{ActorEvent, SessionCommand, SessionHandle};
 use buran_tui::transport::HttpAcpTransport;
 
 fn sse(frames: Vec<String>) -> http::Response<Vec<&'static str>> {
@@ -226,38 +226,90 @@ async fn permission_question_surfaces_and_answer_resolves() {
     assert_eq!(q.title(), "write file");
     q.answer(buran_tui::acp_client::Answer::Allow);
 
-    // The answer must ride a POST to the hub.
+    // The answer must ride a POST carrying a JSON-RPC RESPONSE to the
+    // agent's request id: no `method`, `result` with the selected
+    // outcome (a Request-shaped answer never resolves the agent's ask —
+    // the server routes responses only).
     let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
-    while tokio::time::Instant::now() < deadline {
+    let answer = loop {
         let posted = m.requests();
-        if posted.iter().any(|r| {
-            r.method == http::Method::POST
-                && r.body.text().unwrap_or("").contains("request_permission")
-        }) {
-            break;
+        let found = posted.iter().find_map(|r| {
+            let body = r.body.text()?;
+            if r.method == http::Method::POST && !body.contains("\"method\"") {
+                serde_json::from_str::<serde_json::Value>(body).ok()
+            } else {
+                None
+            }
+        });
+        if let Some(v) = found {
+            break v;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            panic!("no JSON-RPC response POST within 2s");
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert_eq!(answer["id"], "perm-1", "answers the agent's request id");
+    assert_eq!(answer["result"]["outcome"]["optionId"], "allow-once");
+    handle.kill().await;
+}
+
+#[tokio::test]
+async fn prompt_round_trip_yields_turn_end() {
+    let m = hclient::mock::MockTransport::new();
+    m.push_response_frames(sse(vec![data(session_new_response("sess-pt"))]));
+    m.push_response(accepted());
+    // Session stream (opened by the prompt request): the turn response.
+    m.push_response_frames(sse(vec![data(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2,
+        "result": { "stopReason": "end_turn" }
+    }))]));
+    m.push_response(accepted());
+    let t = transport_with(m);
+    let (tx, mut rx) = tokio::sync::mpsc::channel(16);
+    let handle = SessionHandle::start(t, PathBuf::from("/tmp"), None, tx)
+        .await
+        .expect("start");
+    match rx.recv().await {
+        Some(ActorEvent::Ready { .. }) => {}
+        other => panic!("expected Ready, got {other:?}"),
+    }
+    handle.send(SessionCommand::Prompt("go".into()));
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let mut turn_ended = false;
+    while tokio::time::Instant::now() < deadline {
+        match tokio::time::timeout_at(deadline, rx.recv()).await {
+            Ok(Some(ActorEvent::TurnEnded)) => {
+                turn_ended = true;
+                break;
+            }
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
     }
     assert!(
-        m.requests()
-            .iter()
-            .any(|r| r.body.text().unwrap_or("").contains("request_permission")),
-        "actor must POST the permission response"
+        turn_ended,
+        "TurnEnded must arrive after the prompt response"
     );
     handle.kill().await;
 }
 
 #[tokio::test]
-async fn stream_close_yields_exactly_one_failed() {
-    // The SESSION stream dies immediately: a client turn opens it (its
-    // mock batch is empty and drains → close), and a session-scope
-    // stream close is terminal — the actor reports exactly one Failed
-    // and ends (no spin). A closed CONNECTION stream is not terminal by
-    // design (the session's own stream stays alive).
+async fn stream_open_failure_yields_exactly_one_failed() {
+    // A TERMINAL stream failure: the prompt's session-stream GET answers
+    // with a non-SSE body (open/decode error). The actor reports exactly
+    // one Failed and ends — no spin. (A plain idle close is NOT
+    // terminal: the next request reopens the stream.)
     let m = hclient::mock::MockTransport::new();
     m.push_response_frames(sse(vec![data(session_new_response("sess-5"))]));
     m.push_response(accepted()); // session/new POST ack
-    m.push_response_frames(sse(vec![])); // session stream: opens, drains, closes
+    m.push_response(
+        http::Response::builder()
+            .status(200)
+            .header("content-type", "application/json")
+            .body("{}")
+            .unwrap(),
+    ); // session stream GET: not SSE
     m.push_response(accepted()); // the prompt POST ack
     let t = transport_with(m);
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);

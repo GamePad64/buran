@@ -54,6 +54,10 @@ pub enum ActorEvent {
     Ready { session_id: String },
     /// A UI-visible protocol event (text, tool calls, questions...).
     Client(ClientEvent),
+    /// The turn's JSON-RPC response arrived (`stopReason` present):
+    /// turn end. The manager derives Idle (focused) / TurnDone
+    /// (background) from this.
+    TurnEnded,
     /// Terminal transport failure. Exactly one; the actor ends after it.
     Failed(String),
 }
@@ -126,8 +130,10 @@ impl SessionHandle {
     }
 
     /// Fire-and-forget command send (the UI never awaits the actor).
-    pub fn send(&self, cmd: SessionCommand) {
-        self.cmds.try_send(cmd).ok();
+    /// Returns false when the actor cannot receive (dead task or full
+    /// queue) — the manager surfaces that as an Error row via status.
+    pub fn send(&self, cmd: SessionCommand) -> bool {
+        self.cmds.try_send(cmd).is_ok()
     }
 
     /// Kills the actor task. Best effort: the hub-side session dies with
@@ -171,14 +177,39 @@ async fn run_actor(
                     // seen from the request side — reporting both would
                     // double-count.
                     let t = transport.clone();
+                    let ev = events.clone();
                     let sid = session_id.clone();
                     tokio::spawn(async move {
-                        let _ = t
+                        // The turn's response rides the pending oneshot
+                        // (dispatch resolves it), so the notification arm
+                        // never sees it — turn-end is reported HERE, from
+                        // the resolved result's stopReason.
+                        let outcome = t
                             .request("session/prompt", serde_json::json!({
                                 "sessionId": sid,
                                 "prompt": [{ "type": "text", "text": text }],
                             }))
                             .await;
+                        match outcome {
+                            Ok(result) => {
+                                if result.get("stopReason").is_some() {
+                                    let _ = ev.send(ActorEvent::TurnEnded).await;
+                                }
+                            }
+                            Err(e) => {
+                                // A clean-close error ("stream closed"
+                                // / stream-open race with an idle
+                                // close) is retryable by the next
+                                // request; an open/decode failure is
+                                // the session's death — one Failed.
+                                let why = format!("{e:#}");
+                                if !why.contains("stream closed")
+                                    && !why.contains("SSE GET")
+                                {
+                                    let _ = ev.send(ActorEvent::Failed(why)).await;
+                                }
+                            }
+                        }
                     });
                 }
                 Some(SessionCommand::Cancel) => {
@@ -187,18 +218,22 @@ async fn run_actor(
                         .await;
                 }
                 Some(SessionCommand::AnswerPermission { option_id, request_id }) => {
-                    let _ = transport
-                        .request(
-                            "session/request_permission",
-                            serde_json::json!({
-                                "sessionId": session_id,
-                                "id": request_id,
-                                "result": {
-                                    "outcome": { "outcome": "selected", "optionId": option_id }
-                                }
-                            }),
-                        )
-                        .await;
+                    // A JSON-RPC RESPONSE (no `method`): the server routes
+                    // it by the pending-route recorded when the agent's
+                    // request arrived. Sending it as a Request would leave
+                    // the agent's ask unanswered — a denial by timeout.
+                    let response = serde_json::json!({
+                        "jsonrpc": "2.0",
+                        "id": request_id,
+                        "result": {
+                            "outcome": { "outcome": "selected", "optionId": option_id }
+                        }
+                    });
+                    // Spawned: never block the select loop on the POST.
+                    let t = transport.clone();
+                    tokio::spawn(async move {
+                        let _ = t.respond(response).await;
+                    });
                 }
             },
             notification = notifications.recv() => match notification {
@@ -213,8 +248,15 @@ async fn run_actor(
                         && msg.get("buranSessionScoped").is_some()
                     {
                         let why = msg["buranTransportError"].as_str().unwrap_or("unknown");
-                        let _ = events.send(ActorEvent::Failed(why.to_string())).await;
-                        return;
+                        // A plain "stream closed" is an idle close: the
+                        // next request reopens the stream (the transport
+                        // drops the scope's sentinel on close). Terminal
+                        // failures are open/decode errors and the
+                        // hub-death probe.
+                        if why != "stream closed" {
+                            let _ = events.send(ActorEvent::Failed(why.to_string())).await;
+                            return;
+                        }
                     }
                     // A CONNECTION-scope marker is not terminal by itself
                     // (its session stream may live on) — unless the hub
@@ -236,10 +278,17 @@ async fn run_actor(
                             .await;
                     } else if msg.get("method").is_some() {
                         emit_client_event(&events, &msg).await;
+                    } else if msg
+                        .get("result")
+                        .and_then(|r| r.get("stopReason"))
+                        .is_some()
+                    {
+                        // Turn-end marker: the prompt's JSON-RPC response.
+                        let _ = events.send(ActorEvent::TurnEnded).await;
                     }
-                    // Responses to our own requests (id-bearing, no method)
-                    // are turn-end markers the manager derives status from;
-                    // the actor forwards nothing for them.
+                    // Responses without stopReason (session/new's
+                    // response rides the fan too) carry nothing for the
+                    // UI.
                 }
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => {
                     let _ = events

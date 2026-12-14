@@ -125,6 +125,12 @@ impl SessionManager {
         self.hub_base = Some(base);
     }
 
+    /// Test seam: add one transport to the pool `start_session` pops
+    /// from (LIFO — mind the order when a test indexes entries).
+    pub fn push_test_transport(&mut self, transport: Arc<HttpAcpTransport>) {
+        self.pending_transports.push(transport);
+    }
+
     /// Starts one session: its own connection, `session/new { cwd }`,
     /// registered as `Starting`; the actor drives status from there.
     /// A rejection (bad cwd, hub error) surfaces as an `Error` row —
@@ -222,28 +228,65 @@ impl SessionManager {
     /// Drives exactly one tagged actor event into entry state. Returns
     /// the (index, event) pair for the UI, or None when the fan is
     /// closed (all actors gone).
+    /// Sends a user prompt to the session at `index`. Turn-end arrives
+    /// as the prompt's response frame, which the actor forwards as a
+    /// `TurnEnded` event.
+    pub fn prompt(&self, index: usize, text: &str) {
+        eprintln!("MANAGER PROMPT idx={index}");
+        if let Some(Some(handle)) = self.slots.get(index).map(|s| s.handle.as_ref()) {
+            eprintln!("HANDLE SEND");
+            handle.send(crate::session_actor::SessionCommand::Prompt(
+                text.to_string(),
+            ));
+        }
+    }
+
     pub async fn poll_event(&mut self) -> Option<(usize, ActorEvent)> {
-        let (index, event) = self.events.recv().await?;
-        if let Some(slot) = self.slots.get_mut(index) {
-            match &event {
-                ActorEvent::Ready { session_id } => {
-                    slot.entry.id = Some(session_id.clone());
-                    if slot.entry.status == SessionStatus::Starting {
-                        slot.entry.status = SessionStatus::Idle;
+        // Stale-slot events (the slot was killed, indexes shifted) are
+        // skipped in a loop — recursion in async fn needs boxing.
+        loop {
+            let (index, event) = self.events.recv().await?;
+            if self.slots.get(index).is_none() {
+                // The slot was killed: its late events must not land on
+                // the session that now occupies this index (review
+                // finding #4).
+                continue;
+            }
+            if let Some(slot) = self.slots.get_mut(index) {
+                match &event {
+                    ActorEvent::Ready { session_id } => {
+                        slot.entry.id = Some(session_id.clone());
+                        if slot.entry.status == SessionStatus::Starting {
+                            slot.entry.status = SessionStatus::Idle;
+                        }
+                    }
+                    ActorEvent::Client(evt) => {
+                        // A permission question badges the row; the modal
+                        // opens only when the user focuses the session
+                        // (the multi loop owns that policy).
+                        if matches!(evt, crate::acp_client::ClientEvent::Question(_)) {
+                            slot.entry.status = SessionStatus::AwaitingPermission;
+                        } else {
+                            slot.entry.status = SessionStatus::Streaming;
+                        }
+                    }
+                    ActorEvent::TurnEnded => {
+                        // Focused sessions stay Idle (the user is
+                        // watching); background ones badge TurnDone
+                        // until visited.
+                        slot.entry.status = if self.focused == Some(index) {
+                            SessionStatus::Idle
+                        } else {
+                            SessionStatus::TurnDone
+                        };
+                    }
+                    ActorEvent::Failed(why) => {
+                        slot.entry.status = SessionStatus::Error(why.clone());
                     }
                 }
-                ActorEvent::Client(_) => {
-                    // Streaming is the safe default for live traffic;
-                    // Idle is restored by the turn-end marker the UI
-                    // layer sends (Task 7 wiring).
-                    slot.entry.status = SessionStatus::Streaming;
-                }
-                ActorEvent::Failed(why) => {
-                    slot.entry.status = SessionStatus::Error(why.clone());
-                }
             }
+            return Some((index, event));
         }
-        Some((index, event))
     }
 
     /// Snapshot for the Overview render.
