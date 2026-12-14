@@ -46,6 +46,75 @@ struct MultiApp {
     /// Background transcripts: text buffered while the user is on
     /// another screen. `Screen::Session(i)` renders from here.
     transcripts: std::collections::HashMap<usize, Vec<String>>,
+    /// `n` overlay while open.
+    new_overlay: Option<NewOverlay>,
+    /// A submitted (cwd, prompt) waiting for the loop to start it —
+    /// key handling is sync, `start_session` is async.
+    pending_start: Option<(PathBuf, Option<String>)>,
+}
+
+/// The `n` overlay: project path + optional initial prompt.
+#[derive(Debug, Clone)]
+pub struct NewOverlay {
+    pub cwd: PathBuf,
+    pub prompt: String,
+    /// 0 = cwd, 1 = prompt.
+    pub field: usize,
+}
+
+/// What one overlay key press means to the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayAction {
+    /// Enter: start this session (prompt None when empty).
+    Submit {
+        cwd: PathBuf,
+        prompt: Option<String>,
+    },
+    /// Esc: forget it.
+    Cancel,
+    /// Just an edit; keep going.
+    Edit,
+}
+
+impl NewOverlay {
+    pub fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            prompt: String::new(),
+            field: 0,
+        }
+    }
+
+    /// Applies one key. Enter/Ctrl-char edits are cwd-field no-ops for
+    /// now (the path is prefilled; per-char path editing lands with the
+    /// line-editor wiring if a workflow asks for it).
+    pub fn on_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> OverlayAction {
+        use ratatui::crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Esc => OverlayAction::Cancel,
+            KeyCode::Enter => OverlayAction::Submit {
+                cwd: self.cwd.clone(),
+                prompt: (!self.prompt.is_empty()).then_some(self.prompt.clone()),
+            },
+            KeyCode::Tab => {
+                self.field = (self.field + 1) % 2;
+                OverlayAction::Edit
+            }
+            KeyCode::Char(c) => {
+                if self.field == 1 {
+                    self.prompt.push(c);
+                }
+                OverlayAction::Edit
+            }
+            KeyCode::Backspace => {
+                if self.field == 1 {
+                    self.prompt.pop();
+                }
+                OverlayAction::Edit
+            }
+            _ => OverlayAction::Edit,
+        }
+    }
 }
 
 pub async fn run_multi(
@@ -61,6 +130,8 @@ pub async fn run_multi(
         cursor: 0,
         collapsed: HashSet::new(),
         transcripts: Default::default(),
+        new_overlay: None,
+        pending_start: None,
     };
     let (key_tx, mut key_rx) = mpsc::channel::<Event>(32);
     spawn_key_reader(key_tx);
@@ -102,12 +173,37 @@ pub async fn run_multi(
                     }
                     Screen::Session(i) => render_session_view(frame, body, &manager, i, &app),
                 }
+                if let Some(draft) = &app.new_overlay {
+                    render_new_overlay(frame, frame.area(), draft);
+                }
             })
             .ok();
 
+        // A submitted overlay: start the session (async work the sync key
+        // handler deferred here). Stays on Overview: the FleetView
+        // pattern — launch, then move on.
+        if let Some((cwd, prompt)) = app.pending_start.take() {
+            manager.start_session(cwd, prompt).await?;
+        }
+
         let step = tokio::select! {
             event = key_rx.recv() => match event {
-                Some(Event::Key(key)) => on_key(&mut app, &mut manager, key),
+                Some(Event::Key(key)) => {
+                    // The overlay owns the keyboard while open.
+                    if let Some(draft) = &mut app.new_overlay {
+                        match draft.on_key(key) {
+                            OverlayAction::Submit { cwd, prompt } => {
+                                app.new_overlay = None;
+                                app.pending_start = Some((cwd, prompt));
+                            }
+                            OverlayAction::Cancel => app.new_overlay = None,
+                            OverlayAction::Edit => {}
+                        }
+                        MultiStep::Continue
+                    } else {
+                        on_key(&mut app, &mut manager, key)
+                    }
+                }
                 Some(_) => MultiStep::Continue,
                 None => MultiStep::Quit,
             },
@@ -180,6 +276,12 @@ fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> Mu
     match app.screen {
         Screen::Overview => match key.code {
             KeyCode::Char('q') | KeyCode::F(10) => MultiStep::Quit,
+            KeyCode::Char('n') => {
+                app.new_overlay = Some(NewOverlay::new(
+                    std::env::current_dir().unwrap_or_else(|_| ".".into()),
+                ));
+                MultiStep::Continue
+            }
             KeyCode::Down | KeyCode::Char('j') => {
                 app.cursor += 1;
                 MultiStep::Continue
@@ -250,4 +352,28 @@ fn spawn_key_reader(tx: tokio::sync::mpsc::Sender<Event>) {
             }
         }
     });
+}
+
+/// The New-session overlay: centered box, cwd (prefilled) + prompt
+/// fields, focus mark on the active one.
+fn render_new_overlay(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, draft: &NewOverlay) {
+    let w = 60.min(area.width);
+    let h = 7.min(area.height);
+    let box_area = ratatui::layout::Rect {
+        x: (area.width - w) / 2,
+        y: (area.height - h) / 2,
+        width: w,
+        height: h,
+    };
+    let block = ratatui::widgets::Block::default()
+        .borders(ratatui::widgets::Borders::ALL)
+        .title(" new session (Tab: field, Enter: start, Esc: cancel) ");
+    let inner = block.inner(box_area);
+    frame.render_widget(block, box_area);
+    let mark = |f: usize| if draft.field == f { "▸ " } else { "  " };
+    let lines = vec![
+        ratatui::text::Line::from(format!("{}project: {}", mark(0), draft.cwd.display())),
+        ratatui::text::Line::from(format!("{}prompt:  {}", mark(1), draft.prompt)),
+    ];
+    frame.render_widget(ratatui::widgets::Paragraph::new(lines), inner);
 }
