@@ -189,6 +189,32 @@ api_key_env = "CHEAP_KEY"
 
 When a turn is cut by the provider's context limit (`finish_reason: length` with no tool calls — the model truncated mid-prose), buran recovers: one aggressive compaction (keeping 25% of the window) and one retry of the same prompt. A second cut is final — no recovery loops.
 
+## Multi-session mode (opt-in)
+
+```sh
+buran-tui --multi
+```
+
+`--multi` runs many parallel sessions in one TUI (ADR 0015, FleetView style). The TUI spawns **one** `buran serve --listen 127.0.0.1:<port>` hub; every session is a new ACP connection to it (per-connection MCP isolation preserved). The hub lives and dies with the TUI — close the TUI, the hub and all sessions go with it. Single-session mode (no flag) is unchanged.
+
+Two screens, switched by the top tab bar (`F2`) or `Esc`:
+
+- **Overview** — all live sessions grouped by project (the directory each session runs in). Rows carry status badges: `●` streaming, `⏸` permission pending, `✓` turn done, `…` starting, `!` error.
+- **Session** — the focused session's transcript; background text keeps buffering while you are elsewhere.
+
+Keymap (Overview):
+
+| Key | Action |
+|---|---|
+| `n` | New session: project path (prefilled with the TUI's cwd) + optional initial prompt; it starts in the background and Overview stays |
+| `↑`/`↓` or `k`/`j` | move the cursor |
+| `Space`/`Enter` | collapse/expand a project; Enter on a session focuses it |
+| `r` | rename the session (Enter commits, Esc cancels) |
+| `d` / `Del` | kill the session (Enter confirms, Esc cancels) |
+| `q` / `F10` | quit |
+
+Background sessions that ask for permission get the `⏸` badge — Enter the session to review the request. A hub-side rejection (e.g. an unwritable cwd) surfaces as an `!` error row, not a dropped attempt.
+
 ## ACP contract
 
 `buran serve` speaks ACP over stdio (`initialize` → `newSession` → `prompt` → streamed `session/update`, with `session/request_permission` for tool calls). Clients declare their capabilities at `initialize`; a client without fs capability simply gets a catalog without fs tools — honest degradation, no crash, no bundled fallback.
