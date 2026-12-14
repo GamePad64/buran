@@ -6,4 +6,5 @@
 pub mod acp_client;
 pub mod diff;
 pub mod sessions;
+pub mod transport;
 pub mod ui;

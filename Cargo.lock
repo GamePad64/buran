@@ -474,7 +474,7 @@ dependencies = [
  "clap",
  "crossterm",
  "hclient",
- "hclient-mock",
+ "http",
  "jiff 1.1.0",
  "ratatui",
  "ratcn",
@@ -484,6 +484,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-stream",
  "tracing",
  "tracing-subscriber",
 ]

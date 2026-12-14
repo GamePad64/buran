@@ -29,8 +29,13 @@ similar = "2.7"
 # Multi-session mode (ADR 0015): TUI-owned hub over ACP-over-HTTP.
 # SSE decode ships in the default build (used by buran's LLM client too).
 hclient = { version = "0.1.0-alpha.20", features = ["default-transport", "json"] }
+tokio-stream = "0.1.19"
 
 [dev-dependencies]
 tempfile = "3"
+http = "1"
 serde_json.workspace = true
-hclient-mock = "0.1.0-alpha.20"
+# hclient's in-crate mock transport (`hclient::mock`) lives behind
+# `test-util` (same ruling as crates/buran: dev-only features unify
+# into the same crate for tests, prod builds never enable them).
+hclient = { version = "0.1.0-alpha.20", features = ["test-util", "json"] }
