@@ -5,6 +5,7 @@
 
 pub mod acp_client;
 pub mod diff;
+pub mod hub;
 pub mod session_actor;
 pub mod sessions;
 pub mod transport;
