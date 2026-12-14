@@ -51,6 +51,12 @@ struct MultiApp {
     /// A submitted (cwd, prompt) waiting for the loop to start it —
     /// key handling is sync, `start_session` is async.
     pending_start: Option<(PathBuf, Option<String>)>,
+    /// Kill confirmation modal while open.
+    confirm_kill: Option<ConfirmKill>,
+    /// Inline rename input while open.
+    rename_input: Option<RenameInput>,
+    /// A confirmed kill deferred to the loop (async).
+    pending_kill: Option<usize>,
 }
 
 /// The `n` overlay: project path + optional initial prompt.
@@ -132,6 +138,9 @@ pub async fn run_multi(
         transcripts: Default::default(),
         new_overlay: None,
         pending_start: None,
+        confirm_kill: None,
+        rename_input: None,
+        pending_kill: None,
     };
     let (key_tx, mut key_rx) = mpsc::channel::<Event>(32);
     spawn_key_reader(key_tx);
@@ -176,6 +185,12 @@ pub async fn run_multi(
                 if let Some(draft) = &app.new_overlay {
                     render_new_overlay(frame, frame.area(), draft);
                 }
+                if let Some(kill) = &app.confirm_kill {
+                    render_confirm_kill(frame, frame.area(), kill);
+                }
+                if let Some(rename) = &app.rename_input {
+                    render_rename_input(frame, frame.area(), rename);
+                }
             })
             .ok();
 
@@ -184,6 +199,9 @@ pub async fn run_multi(
         // pattern — launch, then move on.
         if let Some((cwd, prompt)) = app.pending_start.take() {
             manager.start_session(cwd, prompt).await?;
+        }
+        if let Some(i) = app.pending_kill.take() {
+            manager.kill(i).await;
         }
 
         let step = tokio::select! {
@@ -271,8 +289,38 @@ fn ingest_client_event(app: &mut MultiApp, index: usize, evt: crate::acp_client:
 }
 
 /// Keymap: Overview navigation; Enter into a session; Esc/F2 back;
-/// q/F10 quit. (n/r/k land in Tasks 8–9.)
+/// q/F10 quit; n/r/k manage the cursor's session.
 fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> MultiStep {
+    // Kill-confirm and rename own the keyboard while open.
+    if let Some(kill) = &mut app.confirm_kill {
+        match kill.on_key(key) {
+            ConfirmOutcome::Kill(i) => {
+                app.confirm_kill = None;
+                // The async kill is deferred to the loop, same as start.
+                app.pending_kill = Some(i);
+                return MultiStep::Continue;
+            }
+            ConfirmOutcome::Cancel => {
+                app.confirm_kill = None;
+                return MultiStep::Continue;
+            }
+            ConfirmOutcome::Pending => return MultiStep::Continue,
+        }
+    }
+    if let Some(rename) = &mut app.rename_input {
+        match rename.on_key(key) {
+            RenameOutcome::Commit { index, title } => {
+                app.rename_input = None;
+                manager.rename(index, title);
+                return MultiStep::Continue;
+            }
+            RenameOutcome::Cancel => {
+                app.rename_input = None;
+                return MultiStep::Continue;
+            }
+            RenameOutcome::Pending => return MultiStep::Continue,
+        }
+    }
     match app.screen {
         Screen::Overview => match key.code {
             KeyCode::Char('q') | KeyCode::F(10) => MultiStep::Quit,
@@ -280,6 +328,23 @@ fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> Mu
                 app.new_overlay = Some(NewOverlay::new(
                     std::env::current_dir().unwrap_or_else(|_| ".".into()),
                 ));
+                MultiStep::Continue
+            }
+            KeyCode::Char('r') => {
+                if let Some(i) = cursor_session_index(app, manager) {
+                    let title = manager
+                        .entries()
+                        .get(i)
+                        .and_then(|e| e.title.clone())
+                        .unwrap_or_else(String::new);
+                    app.rename_input = Some(RenameInput::new(i, &title));
+                }
+                MultiStep::Continue
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(i) = cursor_session_index(app, manager) {
+                    app.confirm_kill = Some(ConfirmKill::new(i));
+                }
                 MultiStep::Continue
             }
             KeyCode::Down | KeyCode::Char('j') => {
@@ -315,6 +380,17 @@ fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> Mu
             }
             _ => MultiStep::Continue,
         },
+    }
+}
+
+/// The session index if the cursor sits on a session row.
+fn cursor_session_index(app: &MultiApp, manager: &SessionManager) -> Option<usize> {
+    let entries = manager.entries();
+    let groups = manager.groups_by_project();
+    let rows = layout_overview(&entries, &groups, &app.collapsed);
+    match rows.get(app.cursor).map(|r| &r.kind) {
+        Some(RowKind::Session { index }) => Some(*index),
+        _ => None,
     }
 }
 
@@ -354,6 +430,54 @@ fn spawn_key_reader(tx: tokio::sync::mpsc::Sender<Event>) {
     });
 }
 
+/// Kill confirmation: centered one-line modal.
+fn render_confirm_kill(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    _kill: &ConfirmKill,
+) {
+    let w = 50.min(area.width);
+    let box_area = ratatui::layout::Rect {
+        x: (area.width - w) / 2,
+        y: area.height / 3,
+        width: w,
+        height: 5,
+    };
+    let block = ratatui::widgets::Block::default()
+        .borders(ratatui::widgets::Borders::ALL)
+        .title(" kill session ");
+    let inner = block.inner(box_area);
+    frame.render_widget(block, box_area);
+    frame.render_widget(
+        ratatui::widgets::Paragraph::new("Enter: kill   Esc: cancel"),
+        inner,
+    );
+}
+
+/// Inline rename: centered input echoing the buffer.
+fn render_rename_input(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    rename: &RenameInput,
+) {
+    let w = 60.min(area.width);
+    let box_area = ratatui::layout::Rect {
+        x: (area.width - w) / 2,
+        y: area.height / 3,
+        width: w,
+        height: 5,
+    };
+    let block = ratatui::widgets::Block::default()
+        .borders(ratatui::widgets::Borders::ALL)
+        .title(" rename (Enter: commit, Esc: cancel) ");
+    let inner = block.inner(box_area);
+    frame.render_widget(block, box_area);
+    frame.render_widget(
+        ratatui::widgets::Paragraph::new(rename.buffer.clone()),
+        inner,
+    );
+}
+
 /// The New-session overlay: centered box, cwd (prefilled) + prompt
 /// fields, focus mark on the active one.
 fn render_new_overlay(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, draft: &NewOverlay) {
@@ -376,4 +500,82 @@ fn render_new_overlay(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, d
         ratatui::text::Line::from(format!("{}prompt:  {}", mark(1), draft.prompt)),
     ];
     frame.render_widget(ratatui::widgets::Paragraph::new(lines), inner);
+}
+
+/// Kill confirmation: one modal, one decision.
+#[derive(Debug, Clone)]
+pub struct ConfirmKill {
+    session_index: usize,
+}
+
+/// What a key press on the kill modal means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    Kill(usize),
+    Cancel,
+    Pending,
+}
+
+impl ConfirmKill {
+    pub fn new(session_index: usize) -> Self {
+        Self { session_index }
+    }
+
+    pub fn session_index(&self) -> usize {
+        self.session_index
+    }
+
+    pub fn on_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> ConfirmOutcome {
+        use ratatui::crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Enter => ConfirmOutcome::Kill(self.session_index),
+            KeyCode::Esc => ConfirmOutcome::Cancel,
+            _ => ConfirmOutcome::Pending,
+        }
+    }
+}
+
+/// Inline rename: typed text appends to the current title; Enter
+/// commits, Esc discards.
+#[derive(Debug, Clone)]
+pub struct RenameInput {
+    session_index: usize,
+    pub buffer: String,
+}
+
+/// What a key press on the rename input means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameOutcome {
+    Commit { index: usize, title: String },
+    Cancel,
+    Pending,
+}
+
+impl RenameInput {
+    pub fn new(session_index: usize, current: &str) -> Self {
+        Self {
+            session_index,
+            buffer: current.to_string(),
+        }
+    }
+
+    pub fn on_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> RenameOutcome {
+        use ratatui::crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Enter => RenameOutcome::Commit {
+                index: self.session_index,
+                title: self.buffer.clone(),
+            },
+            KeyCode::Esc => RenameOutcome::Cancel,
+            KeyCode::Backspace => {
+                self.buffer.pop();
+                RenameOutcome::Pending
+            }
+            KeyCode::Char(c) => {
+                self.buffer.push(c);
+                RenameOutcome::Pending
+            }
+            _ => RenameOutcome::Pending,
+        }
+    }
 }
