@@ -109,8 +109,21 @@ async fn full_acp_round_trip_over_hclient() {
     // back through the workspace target dirs: this worktree's first, the
     // main checkout's second (cargo test may build either).
     let hub_bin = hub_binary();
+    // Isolated HOME: the hub reads ~/.config/buran/config.toml, and the
+    // developer's real config is a moving target (provider scheme
+    // changed under this test once). A minimal `[provider]` in a temp
+    // HOME makes the spike hermetic.
+    let home = tempfile::tempdir().expect("temp home");
+    let cfg_dir = home.path().join(".config/buran");
+    std::fs::create_dir_all(&cfg_dir).expect("cfg dir");
+    std::fs::write(
+        cfg_dir.join("config.toml"),
+        "[provider]\nname = \"test\"\nbase_url = \"http://127.0.0.1:9\"\napi_key = \"k\"\nmodel = \"m\"\n",
+    )
+    .expect("write config");
     let hub = Command::new(&hub_bin)
         .args(["serve", "--listen", &format!("127.0.0.1:{port}")])
+        .env("HOME", home.path())
         .stdout(Stdio::null())
         // Hub logs go to stderr; keep them for the failure path.
         .stderr(std::process::Stdio::inherit())

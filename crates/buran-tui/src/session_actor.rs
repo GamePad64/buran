@@ -1,0 +1,332 @@
+//! Session actor (plan Task 3): one task owning one hub session over
+//! [`HttpAcpTransport`]. Owns the full session lifecycle — initialize is
+//! the transport's job at `connect`; the actor does `session/new { cwd }`,
+//! emits `Ready`, then (only after Ready) fires the optional initial
+//! prompt — and translates hub notifications into [`ClientEvent`]s so the
+//! UI event loop treats HTTP sessions exactly like stdio ones.
+//!
+//! The permission loop mirrors `acp_client`'s semantics (surface a
+//! question, wait bounded, cancel on timeout/close) but talks raw
+//! JSON-RPC: this transport has no SDK connection object to register
+//! handlers on.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::Context;
+use tokio::sync::{mpsc, oneshot};
+
+use crate::acp_client::{ClientEvent, PermissionQuestion};
+use crate::transport::HttpAcpTransport;
+
+use agent_client_protocol::v1::schema::PermissionOption;
+
+/// How long the actor waits for the UI's permission answer before
+/// cancelling — same bound and reasoning as `acp_client`'s
+/// `PERMISSION_UI_TIMEOUT` (a human reads the modal).
+const PERMISSION_UI_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Commands the UI can send into a running session.
+#[derive(Debug)]
+pub enum SessionCommand {
+    /// One user turn.
+    Prompt(String),
+    /// Answer the currently open permission question (the UI holds the
+    /// `PermissionQuestion` from the `Client` event).
+    AnswerPermission {
+        option_id: String,
+        /// The request id the question was asked under; the actor needs
+        /// it to address the response frame.
+        request_id: serde_json::Value,
+    },
+    /// Cancel the in-flight turn (`session/cancel`).
+    Cancel,
+    /// Kill this session (task ends; the hub side tears down with the
+    /// connection).
+    Kill,
+}
+
+/// One event out of the actor.
+#[derive(Debug)]
+pub enum ActorEvent {
+    /// `session/new` answered; the hub minted this session id.
+    Ready { session_id: String },
+    /// A UI-visible protocol event (text, tool calls, questions...).
+    Client(ClientEvent),
+    /// Terminal transport failure. Exactly one; the actor ends after it.
+    Failed(String),
+}
+
+/// A handle to one running session actor.
+pub struct SessionHandle {
+    cmds: mpsc::Sender<SessionCommand>,
+    task: tokio::task::JoinHandle<()>,
+    /// Ids of in-flight permission requests, so the UI's answer can be
+    /// matched to its request frame. Shared with the actor task.
+    pending_questions: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+}
+
+impl SessionHandle {
+    /// Starts the actor: `session/new { cwd }` → `Ready` → optional
+    /// initial prompt. Never buffers prompts before Ready (plan Review
+    /// Focus #5).
+    pub async fn start(
+        transport: Arc<HttpAcpTransport>,
+        cwd: PathBuf,
+        initial_prompt: Option<String>,
+        events: mpsc::Sender<ActorEvent>,
+    ) -> anyhow::Result<Self> {
+        // Subscribe BEFORE the first request: the stream readers open
+        // with that request, and broadcast frames dispatched before this
+        // subscription would be lost (broadcast has no replay).
+        let notifications = transport.notifications();
+        let session_id = transport
+            .request(
+                "session/new",
+                serde_json::json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }),
+            )
+            .await?
+            .get("sessionId")
+            .and_then(|v| v.as_str())
+            .map(String::from)
+            .ok_or_else(|| anyhow::anyhow!("hub returned no sessionId"))?;
+        events
+            .send(ActorEvent::Ready {
+                session_id: session_id.clone(),
+            })
+            .await
+            .ok()
+            .context("event channel closed at Ready")?;
+
+        let (cmd_tx, cmd_rx) = mpsc::channel::<SessionCommand>(16);
+        let pending_questions: Arc<std::sync::Mutex<Vec<serde_json::Value>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+
+        // Initial prompt strictly after Ready: it rides the same command
+        // channel, so it can never overtake the session/new above.
+        if let Some(text) = initial_prompt {
+            cmd_tx.send(SessionCommand::Prompt(text)).await.ok();
+        }
+
+        let task = tokio::spawn(run_actor(
+            transport,
+            session_id,
+            events,
+            cmd_tx.clone(),
+            cmd_rx,
+            notifications,
+            pending_questions.clone(),
+        ));
+        Ok(Self {
+            cmds: cmd_tx,
+            task,
+            pending_questions,
+        })
+    }
+
+    /// Fire-and-forget command send (the UI never awaits the actor).
+    pub fn send(&self, cmd: SessionCommand) {
+        self.cmds.try_send(cmd).ok();
+    }
+
+    /// Kills the actor task. Best effort: the hub-side session dies with
+    /// the connection or the hub process.
+    pub async fn kill(self) {
+        self.cmds.send(SessionCommand::Kill).await.ok();
+        let _ = tokio::time::timeout(Duration::from_secs(2), self.task).await;
+    }
+
+    /// The request ids of permission questions awaiting answers (the UI
+    /// needs them to route `AnswerPermission`).
+    pub fn pending_question_ids(&self) -> Vec<serde_json::Value> {
+        self.pending_questions
+            .lock()
+            .expect("questions lock")
+            .clone()
+    }
+}
+
+async fn run_actor(
+    transport: Arc<HttpAcpTransport>,
+    session_id: String,
+    events: mpsc::Sender<ActorEvent>,
+    cmd_tx: mpsc::Sender<SessionCommand>,
+    mut cmds: mpsc::Receiver<SessionCommand>,
+    mut notifications: tokio::sync::broadcast::Receiver<serde_json::Value>,
+    pending_questions: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    loop {
+        tokio::select! {
+            cmd = cmds.recv() => match cmd {
+                None | Some(SessionCommand::Kill) => return,
+                Some(SessionCommand::Prompt(text)) => {
+                    let r = transport
+                        .request("session/prompt", serde_json::json!({
+                            "sessionId": session_id,
+                            "prompt": [{ "type": "text", "text": text }],
+                        }))
+                        .await;
+                    if let Err(e) = r {
+                        let _ = events.send(ActorEvent::Failed(format!("{e:#}"))).await;
+                        return;
+                    }
+                }
+                Some(SessionCommand::Cancel) => {
+                    let _ = transport
+                        .request("session/cancel", serde_json::json!({ "sessionId": session_id }))
+                        .await;
+                }
+                Some(SessionCommand::AnswerPermission { option_id, request_id }) => {
+                    let _ = transport
+                        .request(
+                            "session/request_permission",
+                            serde_json::json!({
+                                "sessionId": session_id,
+                                "id": request_id,
+                                "result": {
+                                    "outcome": { "outcome": "selected", "optionId": option_id }
+                                }
+                            }),
+                        )
+                        .await;
+                }
+            },
+            notification = notifications.recv() => match notification {
+                Ok(msg) => {
+                    // A SESSION-scoped transport failure marker from the
+                    // reader (that session's stream died) is terminal:
+                    // exactly one Failed, then the actor ends — no spin.
+                    // Connection-scope markers (conn stream closed) are
+                    // announced but not terminal: the session's own
+                    // stream stays alive.
+                    if msg.get("buranTransportError").is_some()
+                        && msg.get("buranSessionScoped").is_some()
+                    {
+                        let why = msg["buranTransportError"].as_str().unwrap_or("unknown");
+                        let _ = events.send(ActorEvent::Failed(why.to_string())).await;
+                        return;
+                    }
+                    if let Some(reply_to) = permission_request(&msg) {
+                        surface_question(&events, &cmd_tx, &reply_to, &msg, &pending_questions)
+                            .await;
+                    } else if msg.get("method").is_some() {
+                        emit_client_event(&events, &msg).await;
+                    }
+                    // Responses to our own requests (id-bearing, no method)
+                    // are turn-end markers the manager derives status from;
+                    // the actor forwards nothing for them.
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                    let _ = events
+                        .send(ActorEvent::Failed("notification stream closed".into()))
+                        .await;
+                    return;
+                }
+                Err(tokio::sync::broadcast::error::RecvError::Lagged(n)) => {
+                    let _ = events
+                        .send(ActorEvent::Failed(format!("notification lag: {n} dropped")))
+                        .await;
+                    return;
+                }
+            },
+        }
+    }
+}
+
+/// Is this frame an agent→client REQUEST we must answer (a permission
+/// ask)? Returns its JSON-RPC id when so.
+fn permission_request(msg: &serde_json::Value) -> Option<serde_json::Value> {
+    if msg.get("method").and_then(|m| m.as_str()) == Some("session/request_permission") {
+        msg.get("id").cloned().filter(|v| !v.is_null())
+    } else {
+        None
+    }
+}
+
+/// Surfaces a permission request as a [`ClientEvent::Question`]. The
+/// request id is remembered so `AnswerPermission` can be routed; the
+/// bounded wait mirrors `acp_client` (cancel on timeout).
+async fn surface_question(
+    events: &mpsc::Sender<ActorEvent>,
+    cmds: &mpsc::Sender<SessionCommand>,
+    request_id: &serde_json::Value,
+    msg: &serde_json::Value,
+    pending_questions: &Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
+) {
+    let params = msg
+        .get("params")
+        .cloned()
+        .unwrap_or(serde_json::Value::Null);
+    let title = params
+        .pointer("/toolCall/title")
+        .and_then(|v| v.as_str())
+        .unwrap_or("tool call")
+        .to_string();
+    let options: Vec<PermissionOption> = params
+        .get("options")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    pending_questions
+        .lock()
+        .expect("questions lock")
+        .push(request_id.clone());
+    let (answer_tx, answer_rx) = oneshot::channel();
+    let _ = events
+        .send(ActorEvent::Client(ClientEvent::Question(
+            PermissionQuestion::new(title, options, answer_tx),
+        )))
+        .await;
+    // Bounded wait: an unanswered modal cancels, same as stdio. The
+    // resolved answer (option id chosen by kind-matching inside
+    // `PermissionQuestion::answer`) goes back out as the JSON-RPC
+    // response POST; a timeout or drop means no POST at all — the hub
+    // treats an unanswered request as denial (ADR 0002).
+    let resolved = tokio::time::timeout(PERMISSION_UI_TIMEOUT, answer_rx).await;
+    if let Ok(Ok(crate::acp_client::ResolvedAnswer::Selected(option_id))) = resolved {
+        let _ = cmds
+            .send(SessionCommand::AnswerPermission {
+                option_id,
+                request_id: request_id.clone(),
+            })
+            .await;
+    }
+    // Remove the id once resolved so a stale id cannot be answered twice.
+    pending_questions
+        .lock()
+        .expect("questions lock")
+        .retain(|id| id != request_id);
+}
+
+/// Maps a `session/update` notification to UI events. Same semantics as
+/// the stdio path: text chunks, tool-call lifecycle, usage.
+async fn emit_client_event(events: &mpsc::Sender<ActorEvent>, msg: &serde_json::Value) {
+    let update = &msg["params"]["update"];
+    let kind = update.get("sessionUpdate").and_then(|v| v.as_str());
+    let event = match kind {
+        Some("agent_message_chunk") => update
+            .pointer("/content/text")
+            .and_then(|v| v.as_str())
+            .map(|s| ClientEvent::Text(s.to_string())),
+        Some("user_message_chunk") => update
+            .pointer("/content/text")
+            .and_then(|v| v.as_str())
+            .map(|s| ClientEvent::UserText(s.to_string())),
+        Some("tool_call") => update
+            .get("title")
+            .and_then(|v| v.as_str())
+            .or_else(|| update.get("name").and_then(|v| v.as_str()).or(Some("tool")))
+            .map(|title| ClientEvent::ToolCallStarted {
+                title: title.to_string(),
+            }),
+        Some("usage_update") => Some(ClientEvent::Usage {
+            used: update["used"].as_u64().unwrap_or(0),
+            size: update["size"].as_u64().unwrap_or(0),
+        }),
+        _ => None,
+    };
+    if let Some(e) = event {
+        let _ = events.send(ActorEvent::Client(e)).await;
+    }
+}

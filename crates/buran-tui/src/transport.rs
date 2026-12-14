@@ -148,10 +148,15 @@ impl HttpAcpTransport {
             .get("sessionId")
             .and_then(|v| v.as_str())
             .map(String::from);
-        // The session stream must be subscribed before the request fires,
-        // or the response has nowhere to land (one subscriber per stream).
+        // The response stream must be subscribed before the request
+        // fires, or the response has nowhere to land (one subscriber per
+        // stream). Server routing (spike): sessionId-carrying params go
+        // to that session's stream; everything else to the connection
+        // stream — which a with_client-built transport has not opened.
         if let Some(sid) = &session_id {
             self.ensure_session_stream(sid).await?;
+        } else {
+            self.ensure_connection_stream().await?;
         }
         let body = serde_json::json!({
             "jsonrpc": "2.0",
@@ -238,6 +243,24 @@ impl HttpAcpTransport {
         self.open_stream_reader(Some(session_id.to_string())).await
     }
 
+    /// Same-before-the-POST rule for the connection stream. Tracked by a
+    /// sentinel key (empty string is never a session id).
+    async fn ensure_connection_stream(&self) -> anyhow::Result<()> {
+        let already = self
+            .session_streams
+            .lock()
+            .expect("streams lock")
+            .contains_key("");
+        if already {
+            return Ok(());
+        }
+        self.session_streams
+            .lock()
+            .expect("streams lock")
+            .insert(String::new(), ());
+        self.open_stream_reader(None).await
+    }
+
     /// Opens the SSE GET, then spawns the demux loop. Called by
     /// `connect` (connection scope) and `ensure_session_stream` (session
     /// scope) — both await the open, so the reader never races a POST.
@@ -267,7 +290,14 @@ impl HttpAcpTransport {
                     }
                     Ok(_) => continue, // keep-alive comments / retry hints
                     Err(e) => {
-                        fail_pending(&this, &format!("stream error: {e}"));
+                        let why = format!("stream error: {e}");
+                        if session_id.is_some() {
+                            session_transport_error(&this, &why);
+                        } else {
+                            let _ = this.notifications.send(serde_json::json!({
+                                "buranTransportError": why
+                            }));
+                        }
                         break;
                     }
                 };
@@ -278,8 +308,15 @@ impl HttpAcpTransport {
                 };
                 dispatch_frame(&this, msg);
             }
-            // Stream closed: everything still pending fails. Scoped
-            // matching is deliberately coarse (see fail_pending_scoped).
+            // Stream closed: everything still pending on THIS routing
+            // scope fails. Scope semantics differ: a closed CONNECTION
+            // stream is announced (the hub may still be fine — sessions
+            // keep their own streams) but is not terminal; a closed
+            // SESSION stream is that session's death (the actor maps it
+            // to exactly one Failed).
+            if session_id.is_some() {
+                session_transport_error(&this, "session stream closed");
+            }
             fail_pending_scoped(&this, session_id.as_deref(), "stream closed");
         });
         Ok(())
@@ -299,8 +336,14 @@ fn dispatch_frame(t: &HttpAcpTransport, msg: serde_json::Value) {
     let _ = t.notifications.send(msg);
 }
 
-fn fail_pending(t: &HttpAcpTransport, why: &str) {
-    fail_pending_scoped(t, None, why)
+/// Terminal session-scope failure: fails that session's pending and
+/// announces the death as a session-scoped transport error (the actor
+/// maps this to exactly one Failed).
+fn session_transport_error(t: &HttpAcpTransport, why: &str) {
+    let _ = t.notifications.send(serde_json::json!({
+        "buranTransportError": why,
+        "buranSessionScoped": true
+    }));
 }
 
 /// Fails pending requests, optionally only those for one session
