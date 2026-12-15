@@ -31,6 +31,8 @@ fn provider() -> ProviderConfig {
 fn test_config(sessions_dir: Option<std::path::PathBuf>) -> Config {
     Config {
         provider: Some(provider()),
+        providers: Default::default(),
+        roles: Default::default(),
         mcp_servers: Vec::new(),
         skills_dirs: Vec::new(),
         permission: PermissionPolicy::Ask,
@@ -390,10 +392,13 @@ async fn compaction_summarizer_section_routes_summary_to_the_alternate_provider(
     let m2 = m.clone();
 
     let mut config = test_config(Some(dir.path().to_path_buf()));
-    config.compaction.summarizer = Some(buran::config::SummarizerProvider {
-        base_url: "http://cheap.test/v1".into(),
+    config.roles.summarizer = Some(buran::config::ResolvedModel {
+        provider: "cheap".into(),
         model: "cheap-model".into(),
-        api_key_env: "CHEAP_KEY".into(),
+        base_url: "http://cheap.test/v1".into(),
+        api_key: ApiKey::FromEnv("CHEAP_KEY".into()),
+        context_window: None,
+        params: buran::llm::RequestParams::default(),
     });
 
     let agent =

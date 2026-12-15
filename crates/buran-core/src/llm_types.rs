@@ -116,7 +116,7 @@ impl ChatMessage {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ChatRequest {
     pub model: String,
     pub messages: Vec<ChatMessage>,
@@ -125,6 +125,14 @@ pub struct ChatRequest {
     pub tools: Option<Vec<ToolDef>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<serde_json::Value>,
+    /// Sampling parameters from the model card (ADR 0015). `None` = the
+    /// endpoint's defaults; a set card value rides on every request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub temperature: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_tokens: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub top_p: Option<f64>,
 }
 
 /// Always serializes as `true`: buran only speaks streaming chat.
@@ -145,8 +153,29 @@ impl ChatRequest {
             stream: BoolTrue,
             tools: None,
             tool_choice: None,
+            temperature: None,
+            max_tokens: None,
+            top_p: None,
         }
     }
+
+    /// Applies the model card's sampling parameters (ADR 0015), setting
+    /// only what the card configures — `None` keeps the endpoint default.
+    pub fn with_params(mut self, p: RequestParams) -> Self {
+        self.temperature = p.temperature;
+        self.max_tokens = p.max_tokens;
+        self.top_p = p.top_p;
+        self
+    }
+}
+
+/// Sampling parameters of a model card (ADR 0015): only what the card
+/// configures is set; `None` fields leave the endpoint's default.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct RequestParams {
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u32>,
+    pub top_p: Option<f64>,
 }
 
 /// Why the model stopped generating.

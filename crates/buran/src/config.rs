@@ -74,15 +74,43 @@ impl ApiKey {
     }
 }
 
+/// `[providers.<name>]` — a connection point only (ADR 0015): base_url,
+/// credentials, and a reserved future `module` field for transport
+/// modules. Nothing model-shaped lives here.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
 #[serde(default)]
 pub struct ProviderToml {
-    pub name: Option<String>,
     pub base_url: Option<String>,
     pub api_key: Option<String>,
     pub api_key_env: Option<String>,
-    pub model: Option<String>,
-    pub context_window: Option<usize>,
+    /// Reserved for future transport/connector module identifiers; parsed
+    /// but unused (ADR 0015 out-of-scope note).
+    pub module: Option<String>,
+}
+
+/// `[models."<provider>/<model>"]` — a model card: per-model parameters
+/// layered onto the provider connection. Fixed key set (unknown keys are a
+/// parse error, not silently ignored).
+#[derive(Debug, Clone, PartialEq, Deserialize, Default)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelCardToml {
+    /// Context window, `"128k"`/`"1m"`-style.
+    pub context: Option<String>,
+    pub temperature: Option<f64>,
+    pub max_tokens: Option<u32>,
+    pub top_p: Option<f64>,
+}
+
+/// `[roles]` — string references into the registry
+/// (`"<provider>/<model>"`). `session` selects the LLM-loop model; the
+/// utility roles are optional (unset = feature off).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Default)]
+#[serde(default)]
+pub struct RolesToml {
+    pub session: Option<String>,
+    pub title: Option<String>,
+    pub summarizer: Option<String>,
+    pub command_guard: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -98,7 +126,8 @@ pub struct ProviderConfig {
 
 /// `[compaction]` settings (ADR 0006 trigger policy). Defaults keep
 /// auto-compaction ON: real work should not think about context growth.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// The summarizer provider moved to `[roles] summarizer` (ADR 0015).
+#[derive(Debug, Clone, PartialEq)]
 pub struct CompactionConfig {
     /// Compact automatically after a turn when the window estimate
     /// crosses the threshold.
@@ -107,20 +136,6 @@ pub struct CompactionConfig {
     /// and tool traffic; auto-compact triggers above
     /// `context_window − reserve`.
     pub reserve: usize,
-    /// Inline provider for summaries (ADR 0006, the Aider use case:
-    /// summarize with a cheaper model). `None` = summaries use the
-    /// session provider. Inline, not a provider registry — one use case
-    /// does not justify a subsystem.
-    pub summarizer: Option<SummarizerProvider>,
-}
-
-/// `[compaction.summarizer]`: the minimal OpenAI-compatible provider
-/// shape a summary call needs.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
-pub struct SummarizerProvider {
-    pub base_url: String,
-    pub model: String,
-    pub api_key_env: String,
 }
 
 impl Default for CompactionConfig {
@@ -128,7 +143,6 @@ impl Default for CompactionConfig {
         Self {
             auto: true,
             reserve: 8192,
-            summarizer: None,
         }
     }
 }
@@ -202,9 +216,41 @@ impl PermissionPolicy {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// A fully resolved registry entry (ADR 0015): provider connection +
+/// model card parameters merged. Roles hold these, already resolved at
+/// config load; consumers never re-resolve.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ResolvedModel {
+    pub provider: String,
+    pub model: String,
+    pub base_url: String,
+    pub api_key: ApiKey,
+    pub context_window: Option<usize>,
+    /// Model-card sampling parameters (ADR 0015); `None` fields leave the
+    /// endpoint defaults.
+    pub params: crate::llm::RequestParams,
+}
+
+/// Resolved `[roles]`: each set role points at a full model. `session`
+/// drives the LLM loop; utility roles are feature-off when `None`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct RolesConfig {
+    pub session: Option<ResolvedModel>,
+    pub title: Option<ResolvedModel>,
+    pub summarizer: Option<ResolvedModel>,
+    pub command_guard: Option<ResolvedModel>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub struct Config {
+    /// The session role flattened into the legacy single-provider shape —
+    /// the LLM loop's client is built from it. `None` = no session role
+    /// configured (serve has no LLM).
     pub provider: Option<ProviderConfig>,
+    /// The registry (ADR 0015): all configured providers by name.
+    pub providers: BTreeMap<String, ProviderConfig>,
+    /// All roles, resolved at load time.
+    pub roles: RolesConfig,
     pub mcp_servers: Vec<McpServerConfig>,
     pub skills_dirs: Vec<PathBuf>,
     pub permission: PermissionPolicy,
@@ -299,11 +345,12 @@ impl Default for HooksConfig {
 /// `[subagents]`: the delegation server's knobs. Disabled by default —
 /// the user opts in by adding the section and registering the server in
 /// `.mcp.json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SubagentsConfig {
     pub enabled: bool,
-    /// Child provider override; `None` = children inherit the parent's.
-    pub provider: Option<SummarizerProvider>,
+    /// Child model reference into the registry (ADR 0015); `None` =
+    /// children inherit the session role.
+    pub model: Option<ResolvedModel>,
     /// Hard cap of live child agents.
     pub max_children: usize,
     /// Default child wall-clock, seconds.
@@ -314,7 +361,7 @@ impl Default for SubagentsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
-            provider: None,
+            model: None,
             max_children: 4,
             timeout_secs: 600,
         }
@@ -346,11 +393,42 @@ struct TuiToml {
     theme: Option<String>,
 }
 
-/// Serialized `[provider]` / top-level shape of a config file.
+/// Serialized top-level shape of a config file (ADR 0015 registry form).
+/// Registry parse error for legacy keys: the ADR 0015 migration is manual,
+/// so the old sections must fail loudly and point at the README section.
+fn legacy_key_error(key: &str) -> ConfigError {
+    ConfigError::Parse {
+        path: PathBuf::from("<config>"),
+        source: format!(
+            "`{key}` was replaced by the provider/model registry in ADR 0015 — see README \"Migrating to the registry\""
+        )
+        .into(),
+    }
+}
+
+/// Parses a `"128k"`/`"1m"`-style context string into a token count.
+/// Plain digits are tokens as-is; anything else is None (callers decide
+/// whether that is a config error).
+pub fn parse_context(s: &str) -> Option<usize> {
+    let trimmed = s.trim();
+    if let Some(num) = trimmed.strip_suffix(['k', 'K']) {
+        num.trim().parse::<usize>().ok().map(|n| n * 1024)
+    } else if let Some(num) = trimmed.strip_suffix(['m', 'M']) {
+        num.trim().parse::<usize>().ok().map(|n| n * 1024 * 1024)
+    } else {
+        trimmed.parse::<usize>().ok()
+    }
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(default)]
 struct ConfigFile {
-    provider: ProviderToml,
+    /// Legacy `[provider]` — ADR 0015 removed it; presence is a targeted
+    /// error (manual migration), not a silent ignore.
+    provider: Option<toml::Value>,
+    providers: Option<BTreeMap<String, ProviderToml>>,
+    models: Option<BTreeMap<String, ModelCardToml>>,
+    roles: Option<RolesToml>,
     mcp_servers: Vec<McpServerToml>,
     skills_dirs: Vec<String>,
     permissions: Option<PermissionsToml>,
@@ -386,7 +464,12 @@ struct HooksToml {
 #[serde(default)]
 struct SubagentsToml {
     enabled: Option<bool>,
-    provider: Option<SummarizerProvider>,
+    /// Legacy inline `[subagents.provider]` — ADR 0015 removed it
+    /// (`[subagents] model` replaces it); presence is a targeted error.
+    provider: Option<toml::Value>,
+    /// Child model reference, `"<provider>/<model>"` into the registry
+    /// (`None` = children inherit the session role).
+    model: Option<String>,
     max_children: Option<usize>,
     timeout_secs: Option<u64>,
 }
@@ -396,7 +479,9 @@ struct SubagentsToml {
 struct CompactionToml {
     auto: Option<bool>,
     reserve: Option<usize>,
-    summarizer: Option<SummarizerProvider>,
+    /// Legacy inline `[compaction.summarizer]` — ADR 0015 removed it
+    /// (`[roles] summarizer` replaces it); presence is a targeted error.
+    summarizer: Option<toml::Value>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -422,7 +507,11 @@ impl Config {
     ) -> Result<Self, ConfigError> {
         let home = home_reader("HOME");
 
-        let mut provider_toml = ProviderToml::default();
+        // Registry merge (ADR 0015): providers/models merge per-key
+        // (project wins the whole entry), roles merge per-field.
+        let mut providers: BTreeMap<String, ProviderToml> = BTreeMap::new();
+        let mut models: BTreeMap<String, ModelCardToml> = BTreeMap::new();
+        let mut roles = RolesToml::default();
         let mut mcp_servers: Vec<McpServerConfig> = Vec::new();
         let mut skills_dirs: Vec<PathBuf> = Vec::new();
         let mut permission = PermissionPolicy::Ask;
@@ -431,21 +520,26 @@ impl Config {
         let mut compaction = CompactionConfig::default();
         let mut compaction_auto: Option<bool> = None;
         let mut compaction_reserve: Option<usize> = None;
-        let mut compaction_summarizer: Option<SummarizerProvider> = None;
         let mut subagents = SubagentsConfig::default();
+        let mut subagents_model: Option<String> = None;
         let mut hooks = HooksConfig::default();
         let mut agentsmd_files: Option<Vec<String>> = None;
         let mut diff_enabled = DiffConfig::default().enabled;
         let mut tui_theme: Option<String> = None;
-        let mut seen_provider = false;
         let home_str = home.as_deref();
 
         if let Some(home) = home_str {
             let global = Path::new(home).join(".config/buran/config.toml");
             if global.is_file() {
                 let file = read_config_file(&global)?;
-                provider_toml = file.provider;
-                seen_provider = provider_toml.base_url.is_some() || provider_toml.model.is_some();
+                merge_registry(
+                    &mut providers,
+                    &mut models,
+                    &mut roles,
+                    file.providers,
+                    file.models,
+                    file.roles,
+                );
                 mcp_servers.extend(file.mcp_servers.into_iter().map(|mut s| {
                     s.source = global.clone();
                     s.into()
@@ -463,7 +557,6 @@ impl Config {
                 if let Some(c) = &file.compaction {
                     compaction_auto = c.auto;
                     compaction_reserve = c.reserve;
-                    compaction_summarizer = c.summarizer.clone();
                 }
                 if let Some(a) = &file.agentsmd
                     && a.files.is_some()
@@ -500,8 +593,8 @@ impl Config {
                     if let Some(enabled) = s.enabled {
                         subagents.enabled = enabled;
                     }
-                    if s.provider.is_some() {
-                        subagents.provider = s.provider.clone();
+                    if s.model.is_some() {
+                        subagents_model = s.model.clone();
                     }
                     if let Some(max_children) = s.max_children {
                         subagents.max_children = max_children;
@@ -517,10 +610,15 @@ impl Config {
             let project_config = project_dir.join("buran.config.toml");
             if project_config.is_file() {
                 let file = read_config_file(&project_config)?;
-                // Project provider fields override; unspecified fall back to global.
-                merge_provider(&mut provider_toml, file.provider);
-                seen_provider = seen_provider
-                    || (provider_toml.base_url.is_some() && provider_toml.model.is_some());
+                // Project registry entries override; unspecified fall back to global.
+                merge_registry(
+                    &mut providers,
+                    &mut models,
+                    &mut roles,
+                    file.providers,
+                    file.models,
+                    file.roles,
+                );
                 skills_dirs.extend(
                     file.skills_dirs
                         .iter()
@@ -538,9 +636,6 @@ impl Config {
                     if c.reserve.is_some() {
                         compaction_reserve = c.reserve;
                     }
-                    if c.summarizer.is_some() {
-                        compaction_summarizer = c.summarizer.clone();
-                    }
                 }
                 if let Some(a) = &file.agentsmd
                     && a.files.is_some()
@@ -577,8 +672,8 @@ impl Config {
                     if let Some(enabled) = s.enabled {
                         subagents.enabled = enabled;
                     }
-                    if s.provider.is_some() {
-                        subagents.provider = s.provider.clone();
+                    if s.model.is_some() {
+                        subagents_model = s.model.clone();
                     }
                     if let Some(max_children) = s.max_children {
                         subagents.max_children = max_children;
@@ -628,21 +723,61 @@ impl Config {
             }
         }
 
-        let provider = seen_provider.then(|| ProviderConfig {
-            name: provider_toml.name.unwrap_or_else(|| "default".into()),
-            base_url: provider_toml.base_url.unwrap_or_default(),
-            model: provider_toml.model.unwrap_or_default(),
-            api_key: if api_key_env.get("BURAN_API_KEY").is_some() {
-                ApiKey::FromEnv("BURAN_API_KEY".into())
-            } else if let Some(key) = provider_toml.api_key {
-                ApiKey::Explicit(key)
-            } else if let Some(var) = provider_toml.api_key_env {
-                ApiKey::FromEnv(var)
-            } else {
-                ApiKey::FromEnv("BURAN_API_KEY".into())
-            },
-            context_window: provider_toml.context_window,
-        });
+        // Registry resolution (ADR 0015): every configured role resolves to
+        // a full model at load time; consumers never re-resolve. The
+        // session role carries the LLM loop; unset roles mean feature-off.
+        let provider_config_from = |name: &str, provider: &ProviderToml| -> ProviderConfig {
+            ProviderConfig {
+                name: name.to_string(),
+                base_url: provider.base_url.clone().unwrap_or_default(),
+                model: String::new(),
+                api_key: if api_key_env.get("BURAN_API_KEY").is_some() {
+                    ApiKey::FromEnv("BURAN_API_KEY".into())
+                } else if let Some(key) = &provider.api_key {
+                    ApiKey::Explicit(key.clone())
+                } else if let Some(var) = &provider.api_key_env {
+                    ApiKey::FromEnv(var.clone())
+                } else {
+                    ApiKey::FromEnv("BURAN_API_KEY".into())
+                },
+                context_window: None,
+            }
+        };
+        let resolve_role =
+            |role_key: &'static str, role_ref: &str| -> Result<ResolvedModel, ConfigError> {
+                resolve_role_ref(
+                    role_key,
+                    role_ref,
+                    &providers,
+                    &models,
+                    provider_config_from,
+                )
+            };
+        let resolved_session = match &roles.session {
+            Some(r) => Some(resolve_role("session", r)?),
+            None => None,
+        };
+        let resolved_title = match &roles.title {
+            Some(r) => Some(resolve_role("title", r)?),
+            None => None,
+        };
+        let resolved_summarizer = match &roles.summarizer {
+            Some(r) => Some(resolve_role("summarizer", r)?),
+            None => None,
+        };
+        let resolved_guard = match &roles.command_guard {
+            Some(r) => Some(resolve_role("command_guard", r)?),
+            None => None,
+        };
+        let resolved_subagents_model = match &subagents_model {
+            Some(r) => Some(resolve_role("subagents.model", r)?),
+            None => None,
+        };
+
+        let all_providers: BTreeMap<String, ProviderConfig> = providers
+            .iter()
+            .map(|(name, p)| (name.clone(), provider_config_from(name, p)))
+            .collect();
 
         if let Some(auto) = compaction_auto {
             compaction.auto = auto;
@@ -650,7 +785,6 @@ impl Config {
         if let Some(reserve) = compaction_reserve {
             compaction.reserve = reserve;
         }
-        compaction.summarizer = compaction_summarizer;
 
         // Default skill directory: `~/.agents/skills`, the cross-harness
         // convention (same location other agents read). Explicit
@@ -660,8 +794,23 @@ impl Config {
             skills_dirs.push(expand_skills_dir("~/.agents/skills", home_str));
         }
 
+        subagents.model = resolved_subagents_model;
+
         Ok(Self {
-            provider,
+            provider: resolved_session.as_ref().map(|m| ProviderConfig {
+                name: format!("{}/{}", m.provider, m.model),
+                base_url: m.base_url.clone(),
+                model: m.model.clone(),
+                api_key: m.api_key.clone(),
+                context_window: m.context_window,
+            }),
+            providers: all_providers,
+            roles: RolesConfig {
+                session: resolved_session,
+                title: resolved_title,
+                summarizer: resolved_summarizer,
+                command_guard: resolved_guard,
+            },
             mcp_servers,
             skills_dirs,
             permission,
@@ -687,6 +836,81 @@ impl Config {
     }
 }
 
+/// Merges one file's registry tables into the accumulator (ADR 0015 /
+/// ADR 0003): providers and models merge per-key — the project entry
+/// replaces the global one wholesale; roles merge per-field — a project
+/// `Some` overrides, `None` keeps the global value.
+fn merge_registry(
+    providers: &mut BTreeMap<String, ProviderToml>,
+    models: &mut BTreeMap<String, ModelCardToml>,
+    roles: &mut RolesToml,
+    file_providers: Option<BTreeMap<String, ProviderToml>>,
+    file_models: Option<BTreeMap<String, ModelCardToml>>,
+    file_roles: Option<RolesToml>,
+) {
+    for (name, p) in file_providers.into_iter().flatten() {
+        providers.insert(name, p);
+    }
+    for (name, m) in file_models.into_iter().flatten() {
+        models.insert(name, m);
+    }
+    if let Some(r) = file_roles {
+        if r.session.is_some() {
+            roles.session = r.session;
+        }
+        if r.title.is_some() {
+            roles.title = r.title;
+        }
+        if r.summarizer.is_some() {
+            roles.summarizer = r.summarizer;
+        }
+        if r.command_guard.is_some() {
+            roles.command_guard = r.command_guard;
+        }
+    }
+}
+
+/// Resolves one `[roles]` reference `"<provider>/<model>"` into a full
+/// model: the provider must exist (loud startup error naming the role —
+/// a typo must not wait for the first LLM call), the model card is
+/// optional (it only adds parameters).
+fn resolve_role_ref(
+    role_key: &str,
+    role_ref: &str,
+    providers: &BTreeMap<String, ProviderToml>,
+    models: &BTreeMap<String, ModelCardToml>,
+    provider_config_from: impl Fn(&str, &ProviderToml) -> ProviderConfig,
+) -> Result<ResolvedModel, ConfigError> {
+    let (provider_name, model_name) =
+        role_ref.split_once('/').ok_or_else(|| ConfigError::Parse {
+            path: PathBuf::from("<config>"),
+            source: format!("roles.{role_key}: `{role_ref}` is not `<provider>/<model>`").into(),
+        })?;
+    let provider = providers.get(provider_name).ok_or_else(|| ConfigError::Parse {
+        path: PathBuf::from("<config>"),
+        source: format!(
+            "roles.{role_key}: provider `{provider_name}` not found in [providers] — fix the reference or add the provider"
+        )
+        .into(),
+    })?;
+    let base = provider_config_from(provider_name, provider);
+    let card = models.get(role_ref);
+    Ok(ResolvedModel {
+        provider: provider_name.to_string(),
+        model: model_name.to_string(),
+        base_url: base.base_url,
+        api_key: base.api_key,
+        context_window: card
+            .and_then(|c| c.context.as_deref())
+            .and_then(parse_context),
+        params: crate::llm::RequestParams {
+            temperature: card.and_then(|c| c.temperature),
+            max_tokens: card.and_then(|c| c.max_tokens),
+            top_p: card.and_then(|c| c.top_p),
+        },
+    })
+}
+
 /// Expands a configured skills directory: `$VAR`/`${VAR}` via shellexpand
 /// (real process env), then a leading `~` against the *loaded* HOME (the
 /// `home_reader`, not `dirs::home_dir` — the loader's HOME is injectable
@@ -709,36 +933,45 @@ fn expand_skills_dir(raw: &str, home: Option<&str>) -> PathBuf {
     PathBuf::from(expanded)
 }
 
-fn merge_provider(base: &mut ProviderToml, over: ProviderToml) {
-    if over.name.is_some() {
-        base.name = over.name;
-    }
-    if over.base_url.is_some() {
-        base.base_url = over.base_url;
-    }
-    if over.api_key.is_some() {
-        base.api_key = over.api_key;
-    }
-    if over.api_key_env.is_some() {
-        base.api_key_env = over.api_key_env;
-    }
-    if over.model.is_some() {
-        base.model = over.model;
-    }
-    if over.context_window.is_some() {
-        base.context_window = over.context_window;
-    }
-}
-
 fn read_config_file(path: &Path) -> Result<ConfigFile, ConfigError> {
     let text = std::fs::read_to_string(path).map_err(|source| ConfigError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    toml::from_str(&text).map_err(|source| ConfigError::Parse {
-        path: path.to_path_buf(),
-        source: Box::new(source),
+    parse_config_str(&text).map_err(|mut e| {
+        if let ConfigError::Parse { path: p, .. } = &mut e {
+            *p = path.to_path_buf();
+        }
+        e
     })
+}
+
+/// Parses a config file's text, rejecting ADR 0015's removed legacy
+/// sections with the targeted migration error (manual migration — the
+/// old shapes must not parse).
+fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
+    let file: ConfigFile = toml::from_str(text).map_err(|source| ConfigError::Parse {
+        path: PathBuf::from("<config>"),
+        source: Box::new(source),
+    })?;
+    if file.provider.is_some() {
+        return Err(legacy_key_error("[provider]"));
+    }
+    if file
+        .compaction
+        .as_ref()
+        .is_some_and(|c| c.summarizer.is_some())
+    {
+        return Err(legacy_key_error("[compaction.summarizer]"));
+    }
+    if file
+        .subagents
+        .as_ref()
+        .is_some_and(|s| s.provider.is_some())
+    {
+        return Err(legacy_key_error("[subagents.provider]"));
+    }
+    Ok(file)
 }
 
 // ---------------------------------------------------------------------------
@@ -889,6 +1122,127 @@ mod mcp_json_tests {
         let (servers, skipped) = read_mcp_json_with_report(&path).unwrap();
         assert_eq!(servers.len(), 1);
         assert_eq!(skipped[0].name, "mdn");
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn registry_parses_full_shape() {
+        let cfg: ConfigFile = toml::from_str(
+            r#"
+[providers.a]
+base_url = "https://a.example/v1"
+api_key_env = "A_KEY"
+
+[providers.b]
+base_url = "https://b.example/v1"
+api_key = "sk-b"
+
+[models."a/x"]
+context = "128k"
+
+[models."b/y"]
+context = "1m"
+temperature = 0.2
+max_tokens = 8192
+top_p = 0.9
+
+[roles]
+session = "a/x"
+title = "a/x"
+summarizer = "b/y"
+command_guard = "a/x"
+"#,
+        )
+        .unwrap();
+        let providers = cfg.providers.unwrap();
+        assert_eq!(providers.len(), 2);
+        assert_eq!(
+            providers["a"].base_url.as_deref(),
+            Some("https://a.example/v1")
+        );
+        let models = cfg.models.unwrap();
+        assert_eq!(models.len(), 2);
+        assert_eq!(models["a/x"].context.as_deref(), Some("128k"));
+        assert_eq!(models["b/y"].temperature, Some(0.2));
+        let roles = cfg.roles.unwrap();
+        assert_eq!(roles.session.as_deref(), Some("a/x"));
+        assert_eq!(roles.summarizer.as_deref(), Some("b/y"));
+        assert_eq!(roles.command_guard.as_deref(), Some("a/x"));
+    }
+
+    #[test]
+    fn parse_context_units() {
+        assert_eq!(parse_context("128k"), Some(131_072));
+        assert_eq!(parse_context("1m"), Some(1_048_576));
+        assert_eq!(parse_context("200000"), Some(200_000));
+        assert_eq!(parse_context("abc"), None);
+        assert_eq!(parse_context(""), None);
+    }
+
+    #[test]
+    fn model_card_unknown_key_is_parse_error() {
+        let err = toml::from_str::<ConfigFile>(
+            r#"
+[providers.a]
+base_url = "https://a"
+[models."a/x"]
+foo = 1
+"#,
+        );
+        assert!(err.is_err(), "unknown card key must fail parsing");
+    }
+
+    #[test]
+    fn legacy_provider_key_is_targeted_error() {
+        let err = parse_config_str(
+            r#"
+[provider]
+base_url = "https://x"
+model = "m"
+"#,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ADR 0015"), "{msg}");
+        assert!(msg.contains("Migrating to the registry"), "{msg}");
+    }
+
+    #[test]
+    fn legacy_inline_summarizer_is_targeted_error() {
+        let err = parse_config_str(
+            r#"
+[providers.a]
+base_url = "https://a"
+[roles]
+session = "a/x"
+[compaction.summarizer]
+base_url = "https://a"
+model = "m"
+api_key_env = "K"
+"#,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ADR 0015"), "{msg}");
+    }
+
+    #[test]
+    fn legacy_subagents_provider_is_targeted_error() {
+        let err = parse_config_str(
+            r#"
+[subagents.provider]
+base_url = "https://a"
+model = "m"
+api_key_env = "K"
+"#,
+        )
+        .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("ADR 0015"), "{msg}");
     }
 }
 

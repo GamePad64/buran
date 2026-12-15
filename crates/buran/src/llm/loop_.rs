@@ -248,6 +248,8 @@ pub struct AgentLoop {
     /// consecutive rounds requesting the identical tool-call set, the turn
     /// is cut with `FinishReason::LoopGuard`. `None` disables the guard.
     same_tool_streak_guard: Option<u32>,
+    /// Model-card sampling parameters (ADR 0015) riding on every request.
+    request_params: Option<crate::llm::RequestParams>,
     /// Scanned skill descriptions; `<skill>Name</skill>` at the head of
     /// the turn's first assistant message loads the matching body
     /// (ADR 0004 — zero tools, the model just writes the tag).
@@ -274,11 +276,19 @@ pub struct AgentLoop {
 pub use crate::llm::diff_watch::FileDiff;
 
 impl AgentLoop {
+    /// Sampling parameters from the model card (ADR 0015): they ride on
+    /// every request this loop makes. `None` = endpoint defaults.
+    pub fn with_request_params(mut self, params: crate::llm::RequestParams) -> Self {
+        self.request_params = Some(params);
+        self
+    }
+
     pub fn new(llm: LlmClient, tools: Arc<dyn ToolCaller>, system: String) -> Self {
         Self {
             llm,
             tools,
             system,
+            request_params: None,
             post_tool_use: None,
             on_turn_end: None,
             hook_timeout_secs: 10,
@@ -493,6 +503,10 @@ impl AgentLoop {
             // definition on SessionState — replay and tests read it too.
             messages.extend(session.window());
             let req = ChatRequest::new(self.llm.model_name().to_string(), messages);
+            let req = match &self.request_params {
+                Some(p) => req.with_params(*p),
+                None => req,
+            };
             let req = if self.tool_defs.is_empty() {
                 req
             } else {

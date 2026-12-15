@@ -55,6 +55,8 @@ fn hello_body() -> String {
 fn test_config() -> buran::config::Config {
     buran::config::Config {
         provider: Some(provider()),
+        providers: Default::default(),
+        roles: Default::default(),
         mcp_servers: Vec::new(),
         skills_dirs: Vec::new(),
         permission: buran::config::PermissionPolicy::Ask,

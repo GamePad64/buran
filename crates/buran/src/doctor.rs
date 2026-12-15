@@ -44,6 +44,9 @@ pub struct DoctorReport {
     /// No MCP servers are configured (and the config is parseable), so the
     /// doctor suggests ACT.
     pub act_offer: bool,
+    /// Configured utility roles (ADR 0015), `role -> "provider/model"`;
+    /// only roles the user set appear here.
+    pub roles: Vec<(String, String)>,
 }
 
 /// ACT's `.mcp.json` snippet: a config suggestion printed as text, not a
@@ -101,12 +104,24 @@ pub async fn run_doctor(
         .map(|s| s.name)
         .collect();
 
+    let mut roles = Vec::new();
+    for (role, model) in [
+        ("title", config.roles.title.as_ref()),
+        ("summarizer", config.roles.summarizer.as_ref()),
+        ("command_guard", config.roles.command_guard.as_ref()),
+    ] {
+        if let Some(m) = model {
+            roles.push((role.to_string(), format!("{}/{}", m.provider, m.model)));
+        }
+    }
+
     let mut report = DoctorReport {
         config_errors: Vec::new(),
         provider,
         servers: Vec::new(),
         skills,
         act_offer: false,
+        roles,
     };
 
     if config.mcp_servers.is_empty() {
@@ -185,7 +200,18 @@ pub fn render_report(report: &DoctorReport) -> String {
                 }
             ));
         }
-        None => out.push_str("  not configured (set [provider] in ~/.config/buran/config.toml)\n"),
+        None => out.push_str(
+            "  not configured (set [providers.<name>] + [roles] session in ~/.config/buran/config.toml)\n",
+        ),
+    }
+
+    if report.roles.is_empty() {
+        out.push_str("  none set (optional: [roles] title / summarizer / command_guard)\n");
+    } else {
+        out.push_str("  utility roles:\n");
+        for (role, model) in &report.roles {
+            out.push_str(&format!("    {role} -> {model}\n"));
+        }
     }
 
     out.push_str("\nskills:\n");
