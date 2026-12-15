@@ -1,4 +1,4 @@
-//! ACP-over-HTTP client transport for the multi-session hub (ADR 0015).
+//! ACP-over-HTTP client transport for the multi-session hub (ADR 0016).
 //!
 //! Wire facts proven by the Task 1 spike (`tests/acp_http_spike.rs`):
 //!

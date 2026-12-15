@@ -1,4 +1,4 @@
-//! Multi-session mode (plan Task 7, ADR 0015): the second event loop
+//! Multi-session mode (plan Task 7, ADR 0016): the second event loop
 //! behind `--multi`. Spawns the TUI-owned hub, runs N session actors
 //! over it, renders the two screens (Overview / Session) with the tab
 //! bar, and enforces the single-modal permission policy (Review Focus

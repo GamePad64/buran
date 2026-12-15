@@ -42,7 +42,7 @@
 - [ ] **Step 2: Write the spike test** — spawn `cargo run -p buran -- serve --listen 127.0.0.1:0` as a child... note `--listen` takes an explicit `SocketAddr`; pick a free port first with `std::net::TcpListener::bind("127.0.0.1:0")`, read its port, drop the listener, then spawn. Then over hclient: `GET /health` (expect 200), `POST /acp` with the `initialize` JSON-RPC request (read response envelope), open the SSE stream, `POST` `session/new`, assert a `session/update`-capable connection exists by sending `prompt` with a trivial message and asserting **either** an SSE notification arrives or that the response envelope documents where notifications go. Use `hclient::sse::{SseStream, SseEvent}` for the GET stream — no hand-rolled parsing.
 
 ```rust
-// Header comment MUST say: "Spike (ADR 0015 gate) — throwaway probe;
+// Header comment MUST say: "Spike (ADR 0016 gate) — throwaway probe;
 // if Task 1 passes, this file graduates into transport tests in Task 2."
 #[tokio::test]
 #[ignore = "spike: needs a built buran binary; run with `cargo test -p buran-tui --test acp_http_spike -- --ignored`"]
@@ -63,7 +63,7 @@ async fn full_acp_round_trip_over_hclient() {
 
 - [ ] **Step 3: Run it** — `cargo test -p buran-tui --test acp_http_spike -- --ignored --nocapture`.
 - [ ] **Step 4: Write the verdict** at the top of the file: format observed, what hclient could and could not express, and the `ClientCore` seam shape Task 2 should use (e.g. "one SSE GET per connection carries all notifications; POST responses carry responses only").
-- [ ] **Step 5: Commit** — `git commit -m "chore(tui): wire-format spike for hclient ACP-over-HTTP (ADR 0015 gate)"`.
+- [ ] **Step 5: Commit** — `git commit -m "chore(tui): wire-format spike for hclient ACP-over-HTTP (ADR 0016 gate)"`.
 
 ---
 
@@ -273,7 +273,7 @@ pub fn render_overview(f: &mut ratatui::Frame, area: ratatui::Rect, rows: &[Over
 
 **Files:**
 - Modify: `README.md` (multi-session section: `buran-tui --multi`, keymap table, hub lifecycle note)
-- Modify: `docs/adr/0015-tui-multi-session-hub.md` — append "Implemented: <date>, PR/branch" when merged.
+- Modify: `docs/adr/0016-tui-multi-session-hub.md` — append "Implemented: <date>, PR/branch" when merged.
 
 - [ ] **Step 1: Write docs. Step 2: `cargo fmt --check`. Step 3: Commit** — `docs: multi-session TUI usage`.
 

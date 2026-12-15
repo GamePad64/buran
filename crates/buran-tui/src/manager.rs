@@ -65,7 +65,7 @@ pub struct SessionManager {
     /// and `hub_base` is set, start_session dials the hub instead.
     pending_transports: Vec<Arc<HttpAcpTransport>>,
     /// Production: the hub base URL; `start_session` dials it per
-    /// session (one connection per session, ADR 0015).
+    /// session (one connection per session, ADR 0016).
     hub_base: Option<String>,
     /// Production: the hub (killed on `shutdown`/drop). Tests have none.
     hub: Option<HubProcess>,
@@ -119,7 +119,7 @@ impl SessionManager {
     }
 
     /// Production dial: start_session creates its own connection to the
-    /// hub (per-session isolation, ADR 0015). Tests inject transports
+    /// hub (per-session isolation, ADR 0016). Tests inject transports
     /// instead and never call this.
     pub fn set_hub_base(&mut self, base: String) {
         self.hub_base = Some(base);

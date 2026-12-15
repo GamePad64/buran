@@ -1,4 +1,4 @@
-# ADR 0015: buran-tui multi-session mode — one TUI-owned hub, one actor per session
+# ADR 0016: buran-tui multi-session mode — one TUI-owned hub, one actor per session
 
 - Status: accepted — implemented 2026-12-14 (branch worktree-multi-session-design)
 - Date: 2026-12-14

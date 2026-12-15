@@ -1,4 +1,4 @@
-//! Spike (ADR 0015 gate) — throwaway probe; if Task 1 passes, this file
+//! Spike (ADR 0016 gate) — throwaway probe; if Task 1 passes, this file
 //! graduates into transport tests in Task 2.
 //!
 //! Observed wire format (agent-client-protocol-http 5.3.0, server side):
@@ -118,7 +118,7 @@ async fn full_acp_round_trip_over_hclient() {
     std::fs::create_dir_all(&cfg_dir).expect("cfg dir");
     std::fs::write(
         cfg_dir.join("config.toml"),
-        "[provider]\nname = \"test\"\nbase_url = \"http://127.0.0.1:9\"\napi_key = \"k\"\nmodel = \"m\"\n",
+        "[providers.main]\nbase_url = \"http://127.0.0.1:9\"\napi_key = \"k\"\n\n[roles]\nsession = \"main/test-model\"\n",
     )
     .expect("write config");
     let hub = Command::new(&hub_bin)

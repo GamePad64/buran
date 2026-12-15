@@ -51,7 +51,7 @@ struct Cli {
     /// Conflicts with `--resume`.
     #[arg(long, conflicts_with = "resume")]
     fork: Option<String>,
-    /// Multi-session mode (ADR 0015): TUI-owned hub, parallel sessions,
+    /// Multi-session mode (ADR 0016): TUI-owned hub, parallel sessions,
     /// Overview screen.
     #[arg(long)]
     multi: bool,

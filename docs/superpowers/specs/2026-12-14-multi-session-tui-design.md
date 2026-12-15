@@ -1,7 +1,7 @@
 # Multi-session mode for buran-tui — design spec
 
 - Date: 2026-12-14
-- Status: approved design (chat review 2026-12-14); ADR 0015 records the decision
+- Status: approved design (chat review 2026-12-14); ADR 0016 records the decision
 - Owner: @GamePad64 (Alexander)
 
 ## Goal

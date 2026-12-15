@@ -26,7 +26,7 @@ ratatui = "0.30"
 crossterm = "0.29"
 ratcn = { version = "=0.2.0", features = ["crossterm"] }
 similar = "2.7"
-# Multi-session mode (ADR 0015): TUI-owned hub over ACP-over-HTTP.
+# Multi-session mode (ADR 0016): TUI-owned hub over ACP-over-HTTP.
 # SSE decode ships in the default build (used by buran's LLM client too).
 hclient = { version = "0.1.0-alpha.20", features = ["default-transport", "json"] }
 tokio-stream = "0.1.19"
