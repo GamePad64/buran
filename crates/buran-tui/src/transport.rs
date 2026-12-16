@@ -182,7 +182,6 @@ impl HttpAcpTransport {
         let id = serde_json::json!(self.next_id.fetch_add(1, Ordering::Relaxed));
         let conn_id = self.connection_id();
         anyhow::ensure!(!conn_id.is_empty(), "not initialized: no connection id");
-
         let (tx, rx) = oneshot::channel();
         self.pending
             .lock()
@@ -273,7 +272,6 @@ impl HttpAcpTransport {
     /// lesson of the hung-mock bug: a spawned GET raced the POST for the
     /// queue head and lost silently.
     async fn ensure_session_stream(&self, session_id: &str) -> anyhow::Result<()> {
-        eprintln!("ENSURE SESSION {session_id}");
         let already = self
             .session_streams
             .lock()
@@ -292,7 +290,6 @@ impl HttpAcpTransport {
     /// Same-before-the-POST rule for the connection stream. Tracked by a
     /// sentinel key (empty string is never a session id).
     async fn ensure_connection_stream(&self) -> anyhow::Result<()> {
-        eprintln!("ENSURE CONN");
         let already = self
             .session_streams
             .lock()
@@ -407,7 +404,6 @@ fn dispatch_frame(t: &HttpAcpTransport, msg: serde_json::Value) {
 /// announces the death as a session-scoped transport error (the actor
 /// maps this to exactly one Failed).
 fn session_transport_error(t: &HttpAcpTransport, why: &str) {
-    eprintln!("SESSION TRANSPORT ERROR: {why}");
     let _ = t.notifications.send(serde_json::json!({
         "buranTransportError": why,
         "buranSessionScoped": true

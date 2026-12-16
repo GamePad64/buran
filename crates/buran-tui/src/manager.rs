@@ -232,9 +232,7 @@ impl SessionManager {
     /// as the prompt's response frame, which the actor forwards as a
     /// `TurnEnded` event.
     pub fn prompt(&self, index: usize, text: &str) {
-        eprintln!("MANAGER PROMPT idx={index}");
         if let Some(Some(handle)) = self.slots.get(index).map(|s| s.handle.as_ref()) {
-            eprintln!("HANDLE SEND");
             handle.send(crate::session_actor::SessionCommand::Prompt(
                 text.to_string(),
             ));
