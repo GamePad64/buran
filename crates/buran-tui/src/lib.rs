@@ -7,6 +7,7 @@ pub mod acp_client;
 pub mod diff;
 pub mod hub;
 pub mod manager;
+pub mod markdown;
 pub mod multi;
 pub mod overview;
 pub mod session_actor;

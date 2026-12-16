@@ -10,6 +10,7 @@
 
 mod acp_client;
 mod diff;
+mod markdown;
 mod sessions;
 mod theme;
 mod ui;

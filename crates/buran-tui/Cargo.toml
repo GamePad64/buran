@@ -30,6 +30,7 @@ similar = "2.7"
 # SSE decode ships in the default build (used by buran's LLM client too).
 hclient = { version = "0.1.0-alpha.20", features = ["default-transport", "json"] }
 tokio-stream = "0.1.19"
+tui-markdown = "0.3.15"
 
 [dev-dependencies]
 tempfile = "3"
