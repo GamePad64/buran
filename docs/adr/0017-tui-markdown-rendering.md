@@ -24,6 +24,13 @@ Rules:
 - Table rendering in `tui-markdown` uses Unicode box-drawing borders, terminal display widths (CJK-safe), and alignment from the delimiter row.
 - Code block syntax highlighting, if added later, should come via `ratatui-syntect` on top of the same pipeline.
 
+## Addendum: OSC 8 hyperlinks (2026-12-16)
+
+- `tui-markdown` renders links as plain `label (url)` spans; it does not emit OSC 8, and ratatui cannot carry escape sequences in `Span`.
+- **Decision:** post-process the rendered `Text` — for each span whose content is a link destination, embed the OSC 8 sequence into buffer cell symbols in 2-character chunks, per the official ratatui `hyperlink` example (workaround for ratatui #902).
+- **Scope limit:** this cell-symbol hack is valid only for content-anchored sequences (in practice, OSC 8 only). All other OSC sequences (OSC 52 clipboard, OSC 9 notifications, title changes) must be written directly to stdout outside `terminal.draw()` — embedding them in the buffer would cause re-sends on every diff render and loss on cell clear.
+- Known limitation: a wrapped/resize-split URL span breaks the hyperlink for that line (graceful — the URL text remains visible; OSC 8 is supported by iTerm2, kitty, WezTerm, recent GNOME Terminal, Windows Terminal, and ignored elsewhere).
+
 ## Open questions
 
 - None.
