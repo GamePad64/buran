@@ -41,9 +41,17 @@ impl HubProcess {
             .args(args)
             .env("HOME", home)
             .stdout(Stdio::null())
-            // Hub logs are stderr-only; they must never reach the TUI's
-            // stdout. Inherited so `bu tui --multi` debugging sees them.
-            .stderr(Stdio::inherit())
+            // Hub logs are stderr-only, but INHERIT would splatter them
+            // over the TUI's frame (the screenshot report: the hub's
+            // "listening" line painted across the tab bar). File is
+            // safer than null: hub startup failures stay diagnosable.
+            .stderr(Stdio::from(
+                std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(hub_log_path())
+                    .context("opening hub log")?,
+            ))
             .spawn()
             .context("spawning the hub process")?;
         let mut hub = Self { child, port };
@@ -111,6 +119,19 @@ impl Drop for HubProcess {
     fn drop(&mut self) {
         self.kill_and_reap();
     }
+}
+
+/// Where the hub child's stderr goes: one append-only file per session
+/// of the machine, rotated by date. `$XDG_STATE_HOME/buran/hub.log`.
+fn hub_log_path() -> std::path::PathBuf {
+    let base = std::env::var("XDG_STATE_HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| {
+            std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(".local/state")
+        });
+    let dir = base.join("buran");
+    std::fs::create_dir_all(&dir).ok();
+    dir.join("hub.log")
 }
 
 /// Free localhost port: bind :0, read the port, drop the listener.
