@@ -57,6 +57,9 @@ struct MultiApp {
     rename_input: Option<RenameInput>,
     /// A confirmed kill deferred to the loop (async).
     pending_kill: Option<usize>,
+    /// The Session view's single-line input (the focused session's
+    /// prompt). Cleared on submit.
+    input: String,
 }
 
 /// The `n` overlay: project path + optional initial prompt.
@@ -141,6 +144,7 @@ pub async fn run_multi(
         confirm_kill: None,
         rename_input: None,
         pending_kill: None,
+        input: String::new(),
     };
     let (key_tx, mut key_rx) = mpsc::channel::<Event>(32);
     spawn_key_reader(key_tx);
@@ -156,7 +160,15 @@ pub async fn run_multi(
         let tabs: Vec<TabInfo> = entries
             .iter()
             .map(|e| TabInfo {
-                label: e.title.clone().unwrap_or_else(|| "(starting)".into()),
+                // Title, then the hub-minted id — never a static
+                // "(starting)": a titleless session must not render a
+                // label that looks permanently stuck (the exact report
+                // that opened this fix).
+                label: e
+                    .title
+                    .clone()
+                    .or_else(|| e.id.clone())
+                    .unwrap_or_else(|| "(starting)".into()),
                 status: e.status.clone(),
                 kind: TabKind::Session,
             })
@@ -239,6 +251,35 @@ pub async fn run_multi(
                             OverlayAction::Edit => {}
                         }
                         MultiStep::Continue
+                    } else if let Screen::Session(i) = app.screen {
+                        // Session view: the input line owns typing; Enter
+                        // submits the turn, Esc/F2 still leave.
+                        match key.code {
+                            KeyCode::Esc => {
+                                app.screen = Screen::Overview;
+                                MultiStep::Continue
+                            }
+                            KeyCode::F(2) => {
+                                app.screen = Screen::Overview;
+                                MultiStep::Continue
+                            }
+                            KeyCode::Enter => {
+                                let text = std::mem::take(&mut app.input);
+                                if !text.is_empty() {
+                                    manager.prompt(i, &text);
+                                }
+                                MultiStep::Continue
+                            }
+                            KeyCode::Backspace => {
+                                app.input.pop();
+                                MultiStep::Continue
+                            }
+                            KeyCode::Char(c) => {
+                                app.input.push(c);
+                                MultiStep::Continue
+                            }
+                            _ => MultiStep::Continue,
+                        }
                     } else {
                         on_key(&mut app, &mut manager, key)
                     }
@@ -297,6 +338,16 @@ fn render_session_view(
         lines.push(ratatui::text::Line::from(status_line));
     }
     frame.render_widget(ratatui::widgets::Paragraph::new(lines), area);
+    // Input line pinned to the bottom row: type a prompt, Enter sends.
+    let input_area = ratatui::layout::Rect {
+        y: area.bottom().saturating_sub(1),
+        height: 1,
+        ..area
+    };
+    frame.render_widget(
+        ratatui::widgets::Paragraph::new(format!("❯ {}", app.input)),
+        input_area,
+    );
 }
 
 /// Ingests one client event: text buffers to the per-session transcript.
