@@ -1007,7 +1007,7 @@ fn declare_menu(ctx: &mut DeclareCtx<'_, App, Msg>, theme: &Theme) {
 }
 
 fn render_transcript(frame: &mut Frame, app: &mut App, area: Rect) {
-    let logical = transcript_lines(app);
+    let logical = transcript_lines(app, area.width);
     // Hard-wrap BEFORE rendering: the scroll offset counts VISUAL rows, and
     // the widget's own word-wrap would produce more rows than we count —
     // follow mode would stop short of the true bottom and the newest line
@@ -1111,7 +1111,7 @@ fn wrap_lines(lines: Vec<Line<'static>>, width: u16) -> Vec<Line<'static>> {
     out
 }
 
-fn transcript_lines(app: &App) -> Vec<Line<'static>> {
+fn transcript_lines(app: &App, width_hint: u16) -> Vec<Line<'static>> {
     let mut lines = Vec::new();
     for entry in &app.entries {
         match entry {
@@ -1120,9 +1120,7 @@ fn transcript_lines(app: &App) -> Vec<Line<'static>> {
                 Style::default().fg(Color::Cyan),
             ))),
             Entry::Assistant(text) => {
-                for line in text.lines() {
-                    lines.push(Line::from(Span::raw(line.to_string())));
-                }
+                lines.extend(super::markdown::assistant_lines(text, width_hint));
             }
             Entry::ToolCall {
                 title,

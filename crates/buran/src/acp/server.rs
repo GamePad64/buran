@@ -227,6 +227,10 @@ fn command_registry() -> Vec<AvailableCommand> {
             "dump-system-prompt",
             "Print the system prompt assembled for this session",
         ),
+        AvailableCommand::new(
+            "continue",
+            "Continue the previous turn without adding a new message",
+        ),
     ]
 }
 
@@ -951,6 +955,39 @@ async fn run_prompt_turn(
     // All-or-nothing — a Summarizer failure surfaces as a message chunk,
     // the conversation continues on the old window. The compaction is
     // harness-initiated and deliberately bypasses the permission gate.
+    // `/continue`: resume the previous turn WITHOUT a new user message.
+    // Unlike the introspection commands this RUNS an LLM round, but over
+    // the existing window — no user text is pushed, so the transcript
+    // stays free of literal "continue" lines and the tokens stay in the
+    // context the window already carries. Falls through to the ordinary
+    // turn machinery with an empty text and `continue_turn` set; `/compact`
+    // and the introspection prefixes cannot match an empty text.
+    let continue_turn = text
+        .strip_prefix("/continue")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    if continue_turn {
+        let empty = {
+            let sessions = state.sessions.lock().expect("sessions lock");
+            sessions
+                .get(&req.session_id)
+                .map(|h| h.session.history.is_empty())
+                .ok_or_else(|| PromptError::Rejected(anyhow::anyhow!("unknown session")))?
+        };
+        if empty {
+            // Nothing to continue: tell the user, no LLM round, clean EndTurn.
+            let _ = conn.send_notification(SessionNotification::new(
+                req.session_id.clone(),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(
+                        "[nothing to continue: the session history is empty]".to_string(),
+                    ),
+                ))),
+            ));
+            return Ok(StopReason::EndTurn);
+        }
+        text = String::new();
+    }
+
     if let Some(args) = text.strip_prefix("/compact") {
         return run_compact_command(state, provider, &req.session_id, conn, args.trim_start())
             .await;
@@ -1018,6 +1055,7 @@ async fn run_prompt_turn(
     // the closure form keeps the unlock and the store on one path.
     let turn = TurnContext {
         text,
+        continue_turn,
         session,
         system_prompt,
         skills,
@@ -1281,6 +1319,10 @@ async fn run_auto_compact(
 /// lock and handed back after the turn resolves.
 struct TurnContext {
     text: String,
+    /// `/continue`: run the turn WITHOUT pushing `text` as a new user
+    /// message — the window already holds the context; a literal
+    /// "continue" line would restate it and spend tokens.
+    continue_turn: bool,
     session: SessionState,
     system_prompt: String,
     skills: Vec<crate::skills::SkillDescription>,
@@ -1303,6 +1345,7 @@ fn build_turn_context(
         .ok_or_else(|| anyhow::anyhow!("unknown session {}", session_id.0))?;
     Ok(TurnContext {
         text,
+        continue_turn: false,
         session: std::mem::take(&mut handle.session),
         system_prompt: handle.system_prompt.clone(),
         skills: handle.skills.clone(),
@@ -1322,6 +1365,7 @@ async fn run_prompt_turn_inner(
 ) -> anyhow::Result<(StopReason, Option<TurnSummary>)> {
     let TurnContext {
         text,
+        continue_turn,
         mut session,
         system_prompt,
         skills,
@@ -1482,9 +1526,15 @@ async fn run_prompt_turn_inner(
         }
     });
 
-    let summary = loop_
-        .run_turn(&mut session, &text, events_tx, perm_rx, cancel_rx.clone())
-        .await;
+    let summary = if continue_turn {
+        loop_
+            .run_turn_continued(&mut session, events_tx, perm_rx, cancel_rx.clone())
+            .await
+    } else {
+        loop_
+            .run_turn(&mut session, &text, events_tx, perm_rx, cancel_rx.clone())
+            .await
+    };
     // run_turn drops the events sender on return (TurnDone already sent),
     // so the pump drains its buffered events and exits. Abort would lose
     // every event still sitting in the channel.

@@ -2415,6 +2415,156 @@ async fn dump_system_prompt_command_prints_session_prompt_without_llm_round() {
         .expect("ACP connection failed");
 }
 
+/// `/continue` resumes the previous turn WITHOUT pushing a new user
+/// message: the follow-up LLM request must NOT contain a literal
+/// "continue" user line — the window already holds the context.
+#[tokio::test(flavor = "current_thread")]
+async fn continue_command_resumes_without_user_message() {
+    let m = MockTransport::new();
+    // Turn 1: assistant says part one. Turn 2 (/continue): assistant
+    // continues — the request body must carry no new user message.
+    let t1 = format!("data: {}\n\n{}", text_chunk("part one"), stop_and_done());
+    let t2 = format!("data: {}\n\n{}", text_chunk(" part two"), stop_and_done());
+    m.push_response_frames(sse(vec![Box::leak(t1.into_boxed_str())]));
+    m.push_response_frames(sse(vec![Box::leak(t2.into_boxed_str())]));
+
+    let m2 = m.clone();
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        session.send_prompt("count to two")?;
+        let _ = session.read_to_string().await?;
+
+        session.send_prompt("/continue")?;
+        let text = session.read_to_string().await?;
+        assert_eq!(text, " part two");
+
+        // The /continue request must not append a NEW user line: the
+        // original prompt appears exactly once (turn 1's history), not
+        // twice.
+        let requests = m.requests();
+        assert_eq!(requests.len(), 2, "two LLM rounds");
+        let body = requests[1].body.text().unwrap();
+        assert_eq!(
+            body.matches("count to two").count(),
+            1,
+            "/continue request must not duplicate the original user prompt"
+        );
+        assert!(
+            !body.contains("/continue"),
+            "the command text itself must not reach the model"
+        );
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// `/continue` on an empty history is a no-op: a message chunk explains,
+/// and no LLM round runs.
+#[tokio::test(flavor = "current_thread")]
+async fn continue_command_on_empty_history_is_noop() {
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        panic!("`/continue` with empty history must not call the LLM");
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        session.send_prompt("/continue")?;
+        let mut text = String::new();
+        loop {
+            let message = session.read_update().await?;
+            match message {
+                SessionMessage::PromptResponse(_) => break,
+                other => {
+                    if let Some(n) = as_notification(other)
+                        && let SessionUpdate::AgentMessageChunk(chunk) = n.update
+                        && let ContentBlock::Text(t) = &chunk.content
+                    {
+                        text.push_str(&t.text);
+                    }
+                }
+            }
+        }
+        assert!(
+            text.contains("nothing to continue"),
+            "empty-history /continue must say so: {text}"
+        );
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// The slash registry announces /continue so clients render it in menus.
+#[tokio::test(flavor = "current_thread")]
+async fn new_session_announces_continue_command() {
+    let m = MockTransport::new();
+    let turn1 = format!("data: {}\n\n{}", text_chunk("x"), stop_and_done());
+    m.push_response_frames(sse(vec![Box::leak(turn1.into_boxed_str())]));
+
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        session.send_prompt("hi")?;
+        let mut saw_continue = false;
+        loop {
+            let message = session.read_update().await?;
+            if let SessionMessage::PromptResponse(_) = message {
+                break;
+            }
+            if let Some(n) = as_notification(message)
+                && let SessionUpdate::AvailableCommandsUpdate(update) = n.update
+            {
+                saw_continue = update
+                    .available_commands
+                    .iter()
+                    .any(|c| c.name == "continue");
+            }
+        }
+        assert!(saw_continue, "AvailableCommandsUpdate must list /continue");
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
 /// The slash registry announces /dump-system-prompt so clients can render
 /// it in their completion menus.
 #[tokio::test(flavor = "current_thread")]
