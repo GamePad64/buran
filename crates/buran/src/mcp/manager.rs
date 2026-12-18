@@ -126,7 +126,10 @@ const RESTART_CAP: u32 = 3;
 
 impl McpManager {
     /// Spawns every server and performs the MCP handshake, each bounded by
-    /// `timeout`. Broken servers land in `failures()` as `(name, reason)`.
+    /// `timeout`. Spawns run CONCURRENTLY (`join_all`): a slow server must
+    /// not serialze the startup of the rest — startup cost is the max of
+    /// the handshakes, not their sum. Broken servers land in `failures()`
+    /// as `(name, reason)`.
     pub async fn start(configs: &[McpServerConfig], timeout: Duration) -> Result<Self, McpError> {
         let progress = ProgressDispatcher::new();
         let mut clients = BTreeMap::new();

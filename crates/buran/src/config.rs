@@ -528,6 +528,10 @@ impl Config {
         let mut tui_theme: Option<String> = None;
         let home_str = home.as_deref();
 
+        // Keep the `$HOME`-relative XDG shape on every platform: the
+        // injected `home_reader` is the test seam, and a `dirs` call
+        // here would ignore it (tests fixturing a fake HOME would
+        // silently read the real one).
         if let Some(home) = home_str {
             let global = Path::new(home).join(".config/buran/config.toml");
             if global.is_file() {
