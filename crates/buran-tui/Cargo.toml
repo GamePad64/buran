@@ -7,6 +7,11 @@ repository.workspace = true
 description = "TUI client for buran over ACP stdio"
 
 [dependencies]
+# The config loader (global + project merge) lives in the `buran` crate;
+# the TUI consumes only its `[tui]` section, not the harness runtime.
+buran = { path = "../buran" }
+buran-core = { path = "../buran-core" }
+jiff.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,14 +34,26 @@ connectome = ["dep:buran-connectome"]
 [dependencies.ratatui]
 version = "0.30"
 # TestBackend (render tests) ships unconditionally in 0.30 via ratatui-core.
-
-[dependencies.crossterm]
-version = "0.29"
+ratatui = "0.30"
+crossterm = "0.29"
+ratcn = { version = "=0.2.0", features = ["crossterm"] }
+similar = "2.7"
+# Multi-session mode (ADR 0016): TUI-owned hub over ACP-over-HTTP.
+# SSE decode ships in the default build (used by buran's LLM client too).
+hclient = { version = "0.1.0-alpha.20", features = ["default-transport", "json"] }
+tokio-stream = "0.1.19"
+dirs.workspace = true
+tui-markdown = "0.3.15"
 
 [dev-dependencies]
 tempfile = "3"
+http = "1"
 serde_json.workspace = true
 # default-features = false: default-on here would force the sibling connectome
 # deps to compile under `cargo test --workspace --no-default-features`,
 # defeating the no-sibling CI path (ADR 0016).
 buran-hub = { path = "../buran-hub", default-features = false }
+# hclient's in-crate mock transport (`hclient::mock`) lives behind
+# `test-util` (same ruling as crates/buran: dev-only features unify
+# into the same crate for tests, prod builds never enable them).
+hclient = { version = "0.1.0-alpha.20", features = ["test-util", "json"] }

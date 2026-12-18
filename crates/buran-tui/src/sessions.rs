@@ -11,11 +11,7 @@
 
 use std::path::{Path, PathBuf};
 
-/// Longest title, matching `buran::store::TITLE_MAX_CHARS`. The two copies
-/// exist because this crate must not depend on that one; the cap is part
-/// of the displayed contract, so a drift shows up as a truncated title,
-/// not a crash.
-const TITLE_MAX_CHARS: usize = 80;
+use buran_core::session::{TITLE_MAX_CHARS, session_title};
 
 /// One catalog row the picker can render.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,8 +20,9 @@ pub struct SessionRow {
     /// First user message, whitespace-collapsed and ellipsis-capped.
     /// `None` while the session has no user message.
     pub title: Option<String>,
-    /// RFC 3339 from the transcript head.
-    pub started_at: String,
+    /// Session start instant, typed (jiff serde parses any RFC 3339 form
+    /// the store may have written).
+    pub started_at: jiff::Timestamp,
     pub cwd: PathBuf,
 }
 
@@ -61,7 +58,7 @@ pub fn hub_catalog(
             loadable.push(SessionRow {
                 id: row.id.clone(),
                 title: None,
-                started_at: String::new(),
+                started_at: jiff::Timestamp::MIN,
                 cwd,
             });
         } else {
@@ -71,28 +68,14 @@ pub fn hub_catalog(
     (loadable, hidden)
 }
 
-/// First user message, one line, ellipsis-capped. Same rule as
-/// `buran::store::session_title`.
-pub fn session_title(raw: &str, max: usize) -> String {
-    let one_line = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if one_line.chars().count() <= max {
-        return one_line;
-    }
-    let cut: String = one_line.chars().take(max - 1).collect();
-    format!("{cut}…")
-}
+// The title rule (`session_title` + `TITLE_MAX_CHARS`) is shared through
+// `buran-core`, so the picker and the store cannot drift apart.
 
 /// "12m", "3h", "2d", "4w" — coarse on purpose: the picker is for
-/// recognition, not timestamps. Future or unparseable stamps render as
-/// the raw string rather than a wrong age.
-pub fn relative_age(started_at: &str, now_unix: u64) -> String {
-    let Some(then) = parse_rfc3339(started_at) else {
-        return started_at.to_string();
-    };
-    if then > now_unix {
-        return started_at.to_string();
-    }
-    let secs = now_unix - then;
+/// recognition, not timestamps. A future stamp (clock skew) renders as
+/// "0s" rather than a negative age.
+pub fn relative_age(started_at: jiff::Timestamp, now: jiff::Timestamp) -> String {
+    let secs = (now - started_at).as_secs().max(0) as u64;
     let (n, unit) = if secs < 60 {
         (secs, "s")
     } else if secs < 3600 {
@@ -125,7 +108,7 @@ pub fn catalog(root: &Path, here: &Path) -> PickerCatalog {
         .flatten()
         .filter_map(|entry| {
             let name = entry.file_name().to_string_lossy().into_owned();
-            let id = name.strip_suffix(".jsonl")?.to_string();
+            let id = name.strip_suffix(".atif-e.jsonl")?.to_string();
             read_row(&entry.path(), id)
         })
         .collect();
@@ -149,8 +132,13 @@ pub fn catalog(root: &Path, here: &Path) -> PickerCatalog {
 /// function is duplicated here because `main.rs`'s module tree is the
 /// binary's, and the picker is driven from there).
 pub fn store_root() -> std::path::PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    std::path::Path::new(&home).join(".local/state/buran/sessions")
+    dirs::state_dir()
+        .or_else(dirs::data_dir)
+        .unwrap_or_else(|| {
+            let home = std::env::var("HOME").unwrap_or_default();
+            std::path::Path::new(&home).join(".local/state")
+        })
+        .join("buran/sessions")
 }
 
 /// Head metadata plus the first user message, scanning at most a few
@@ -177,22 +165,47 @@ fn read_row(path: &Path, id: String) -> Option<SessionRow> {
             break;
         };
         if i == 0 {
-            if value.get("type").and_then(|t| t.as_str()) != Some("metadata") {
+            // Line 1: ATIF meta header.
+            if value.get("type").and_then(|t| t.as_str()) != Some("meta") {
                 return None;
             }
+        } else if started_at.is_none() {
+            // Line 2: the head trajectory patch carries the identity.
+            let patch = value.get("event").and_then(|e| e.get("trajectory"))?;
             started_at = value
-                .get("started_at")
+                .get("event")
+                .and_then(|e| e.get("timestamp"))
                 .and_then(|v| v.as_str())
-                .map(str::to_owned);
-            cwd = value.get("cwd").and_then(|v| v.as_str()).map(PathBuf::from);
-        } else if title.is_none()
-            && value.get("type").and_then(|t| t.as_str()) == Some("message")
-            && value.get("role").and_then(|r| r.as_str()) == Some("user")
-            && let Some(content) = value.get("content").and_then(|c| c.as_str())
-            && content.split_whitespace().next().is_some()
-        {
-            title = Some(session_title(content, TITLE_MAX_CHARS));
-            break;
+                .and_then(|s| s.parse().ok());
+            cwd = patch
+                .get("environments")
+                .and_then(|e| e.get(0))
+                .and_then(|e| e.get("cwd"))
+                .and_then(|v| v.as_str())
+                .map(PathBuf::from);
+        } else if title.is_none() {
+            // A user step: {"type":"event","event":{"step":{"source":"user",...}}}
+            let Some(step) = value.get("event").and_then(|e| e.get("step")) else {
+                continue;
+            };
+            if step.get("source").and_then(|s| s.as_str()) != Some("user") {
+                continue;
+            }
+            let text: String = step
+                .get("content")
+                .and_then(|c| c.as_array())
+                .map(|parts| {
+                    parts
+                        .iter()
+                        .filter_map(|p| p.get("text").and_then(|t| t.as_str()))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                })
+                .unwrap_or_default();
+            if text.split_whitespace().next().is_some() {
+                title = Some(session_title(&text, TITLE_MAX_CHARS));
+                break;
+            }
         }
     }
     Some(SessionRow {
@@ -203,51 +216,38 @@ fn read_row(path: &Path, id: String) -> Option<SessionRow> {
     })
 }
 
-/// The timestamp shape buran writes (`YYYY-MM-DDTHH:MM:SSZ`), nothing else.
-fn parse_rfc3339(s: &str) -> Option<u64> {
-    if s.len() != 20 || !s.ends_with('Z') {
-        return None;
-    }
-    let b = s.as_bytes();
-    let year: i64 = std::str::from_utf8(&b[0..4]).ok()?.parse().ok()?;
-    let month: u32 = std::str::from_utf8(&b[5..7]).ok()?.parse().ok()?;
-    let day: u32 = std::str::from_utf8(&b[8..10]).ok()?.parse().ok()?;
-    let hour: u64 = std::str::from_utf8(&b[11..13]).ok()?.parse().ok()?;
-    let min: u64 = std::str::from_utf8(&b[14..16]).ok()?.parse().ok()?;
-    let sec: u64 = std::str::from_utf8(&b[17..19]).ok()?.parse().ok()?;
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 60 {
-        return None;
-    }
-    // Days from civil (Howard Hinnant), inverse of `rfc3339_now`.
-    let y = if month <= 2 { year - 1 } else { year };
-    let era = y.div_euclid(400);
-    let yoe = (y - era * 400) as u64;
-    let mp = if month > 2 { month - 3 } else { month + 9 };
-    let doy = (153 * mp + 2) / 5 + day - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy as u64;
-    let days = (era * 146_097 + doe as i64 - 719_468) as u64;
-    Some(days * 86_400 + hour * 3600 + min * 60 + sec)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn write_session(dir: &Path, id: &str, cwd: &str, ask: Option<&str>) {
         let mut body = format!(
-            "{}\n",
+            "{}\n{}\n",
             serde_json::json!({
-                "type": "metadata", "model": "m", "provider": "p",
-                "started_at": "2026-11-12T00:00:00Z", "cwd": cwd
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}
+            }),
+            serde_json::json!({
+                "type": "event", "event": {
+                    "event_id": "head", "timestamp": "2026-11-12T00:00:00Z",
+                    "trajectory": {
+                        "status": "running",
+                        "agent": {"name": "buran", "model": {"name": "m", "provider": "p"}},
+                        "environments": [{"cwd": cwd}]
+                    }
+                }
             })
         );
         if let Some(ask) = ask {
             body.push_str(&format!(
                 "{}\n",
-                serde_json::json!({"type": "message", "role": "user", "content": ask})
+                serde_json::json!({
+                    "type": "event", "event": {"event_id": "e1", "timestamp": "2026-11-12T00:00:01Z",
+                        "step": {"source": "user", "content": [{"type": "text", "text": ask}]}}
+                })
             ));
         }
-        std::fs::write(dir.join(format!("{id}.jsonl")), body).unwrap();
+        std::fs::write(dir.join(format!("{id}.atif-e.jsonl")), body).unwrap();
     }
 
     #[test]
@@ -303,10 +303,11 @@ mod tests {
     #[test]
     fn relative_age_buckets() {
         // 2026-11-12T00:00:00Z == a fixed instant; ages measured from it.
-        let t = parse_rfc3339("2026-11-12T00:00:00Z").unwrap();
-        assert_eq!(relative_age("2026-11-12T00:00:00Z", t + 90), "1m");
-        assert_eq!(relative_age("2026-11-12T00:00:00Z", t + 3 * 3600), "3h");
-        assert_eq!(relative_age("2026-11-12T00:00:00Z", t + 2 * 86_400), "2d");
-        assert_eq!(relative_age("not a date", t), "not a date");
+        let t: jiff::Timestamp = "2026-11-12T00:00:00Z".parse().unwrap();
+        let at = |secs: i64| t + jiff::Span::new().seconds(secs);
+        assert_eq!(relative_age(t, at(90)), "1m");
+        assert_eq!(relative_age(t, at(3 * 3600)), "3h");
+        assert_eq!(relative_age(t, at(2 * 86_400)), "2d");
+        assert_eq!(relative_age(t, at(-5)), "0s", "future stamp, not negative");
     }
 }

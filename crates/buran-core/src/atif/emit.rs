@@ -3,8 +3,13 @@
 //! action output updates, metrics-only steps, compaction steps.
 
 use crate::atif::{Action, AtifRecord, ContentPart, Source, Step, TrajectoryEvent};
+<<<<<<< HEAD:crates/buran-core/src/atif/emit.rs
 use crate::llm::{ChatMessage, Role, Usage};
 use crate::store::rfc3339_now;
+=======
+use crate::llm::types::{ChatMessage, Role, Usage};
+use crate::store::timestamp_now;
+>>>>>>> main:crates/buran/src/atif/emit.rs
 
 /// Monotonic event id within this process (per-session id space —
 /// event ids only need uniqueness within one trajectory; the counter is
@@ -45,7 +50,7 @@ pub fn message_event(session: &str, message: &ChatMessage) -> AtifRecord {
             session,
             TrajectoryEvent {
                 event_id: next_event_id(session),
-                timestamp: rfc3339_now(),
+                timestamp: timestamp_now(),
                 response_id: None,
                 branch: None,
                 trajectory: None,
@@ -59,7 +64,7 @@ pub fn message_event(session: &str, message: &ChatMessage) -> AtifRecord {
                     errored: None,
                     approval: None,
                     start_time: None,
-                    end_time: Some(rfc3339_now()),
+                    end_time: Some(timestamp_now()),
                     canonical: None,
                 }),
             },
@@ -89,7 +94,7 @@ pub fn message_event(session: &str, message: &ChatMessage) -> AtifRecord {
         session,
         TrajectoryEvent {
             event_id: next_event_id(session),
-            timestamp: rfc3339_now(),
+            timestamp: timestamp_now(),
             response_id: None,
             branch: None,
             trajectory: None,
@@ -116,7 +121,7 @@ pub fn usage_event(session: &str, usage: &Usage) -> AtifRecord {
         session,
         TrajectoryEvent {
             event_id: next_event_id(session),
-            timestamp: rfc3339_now(),
+            timestamp: timestamp_now(),
             response_id: None,
             branch: None,
             trajectory: None,
@@ -156,7 +161,7 @@ pub fn compaction_event(
         session,
         TrajectoryEvent {
             event_id: next_event_id(session),
-            timestamp: rfc3339_now(),
+            timestamp: timestamp_now(),
             response_id: None,
             branch: None,
             trajectory: None,

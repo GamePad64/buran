@@ -80,15 +80,18 @@ impl SubagentsServer {
         // race: a concurrently created session mislabels the marker —
         // catalog cosmetics, not execution.
         let parent_id = latest_session_id(&self.config).ok();
-        // The `[subagents].provider` override rides as a pipe triple
-        // (base_url|model|api_key_env) — the child rewrites its provider
-        // from it (ADR 0011: the cheaper child model).
-        let provider_spec = self
-            .config
-            .subagents
-            .provider
-            .as_ref()
-            .map(|p| format!("{}|{}|{}", p.base_url, p.model, p.api_key_env));
+        // The `[subagents] model` override (ADR 0015) rides as a pipe
+        // triple (base_url|model|api_key_env) — the child rewrites its
+        // provider from it (ADR 0011: the cheaper child model). api_key
+        // renders only as its env-var name; an explicit key string must
+        // not cross the process boundary on argv.
+        let provider_spec = self.config.subagents.model.as_ref().map(|m| {
+            let key_part = match &m.api_key {
+                crate::config::ApiKey::FromEnv(var) => var.clone(),
+                crate::config::ApiKey::Explicit(_) => "BURAN_API_KEY".to_string(),
+            };
+            format!("{}|{}|{}", m.base_url, m.model, key_part)
+        });
         let (result_tx, result_rx) = tokio::sync::watch::channel(None);
         tokio::spawn(run_child_turn(
             prompt,

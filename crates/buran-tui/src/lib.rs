@@ -4,5 +4,13 @@
 //! rendering on ratatui's offscreen backend, both without a terminal.
 
 pub mod acp_client;
+pub mod diff;
+pub mod hub;
+pub mod manager;
+pub mod markdown;
+pub mod multi;
+pub mod overview;
+pub mod session_actor;
 pub mod sessions;
+pub mod transport;
 pub mod ui;

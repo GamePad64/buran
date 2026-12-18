@@ -111,7 +111,7 @@ fn spawn_returns_an_agent_id_for_a_lifecycle_child() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"unused\"\napi_key = \"x\"\n",
+        "[providers.p]\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"x\"\n[roles]\nsession = \"p/unused\"\n",
     )
     .unwrap();
 
@@ -161,7 +161,7 @@ fn wait_unknown_id_errors_and_wait_timeout_reports_status() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(
         dir.path().join("buran.config.toml"),
-        "[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"unused\"\napi_key = \"x\"\n",
+        "[providers.p]\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"x\"\n[roles]\nsession = \"p/unused\"\n",
     )
     .unwrap();
     let resp = proc.request(
@@ -247,7 +247,7 @@ fn e2e_spawn_wait_returns_the_child_final_text_and_marks_the_transcript() {
     std::fs::write(
         home.path().join(".config/buran/config.toml"),
         format!(
-            "[subagents]\nenabled = true\n\n[provider]\nbase_url = \"http://{addr}/v1\"\nmodel = \"stub-model\"\napi_key = \"x\"\n"
+            "[subagents]\nenabled = true\n\n[providers.p]\nbase_url = \"http://{addr}/v1\"\napi_key = \"x\"\n[roles]\nsession = \"p/stub-model\"\n"
         ),
     )
     .unwrap();
@@ -259,14 +259,24 @@ fn e2e_spawn_wait_returns_the_child_final_text_and_marks_the_transcript() {
     let sessions_root = home_path.join(".local/state/buran/sessions");
     std::fs::create_dir_all(&sessions_root).unwrap();
     std::fs::write(
-        sessions_root.join("01940000-0000-7000-8000-000000000042.jsonl"),
+        sessions_root.join("01940000-0000-7000-8000-000000000042.atif-e.jsonl"),
         format!(
-            "{}\n",
+            "{}\n{}\n",
             serde_json::json!({
-                "type": "metadata", "model": "stub-model", "provider": "p",
-                "started_at": "2026-11-18T00:00:00Z", "ended_at": null,
-                "cwd": dir.path()
-            })
+                "type": "meta",
+                "meta": {"schema_version": "ATIF-v2.0", "document_type": "events"}
+            }),
+            serde_json::json!({
+                "type": "event", "event": {
+                    "event_id": "head", "timestamp": "2026-11-18T00:00:00Z",
+                    "trajectory": {
+                        "status": "running",
+                        "agent": {"name": "buran",
+                            "model": {"name": "stub-model", "provider": "p"}},
+                        "environments": [{"cwd": dir.path().to_string_lossy()}]
+                    }
+                }
+            }),
         ),
     )
     .unwrap();
@@ -332,7 +342,7 @@ fn spawn_enforces_max_children() {
     std::fs::create_dir_all(home.path().join(".config/buran")).unwrap();
     std::fs::write(
         home.path().join(".config/buran/config.toml"),
-        "[subagents]\nenabled = true\nmax_children = 2\n\n[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"unused\"\napi_key = \"x\"\n",
+        "[subagents]\nenabled = true\nmax_children = 2\n\n[providers.p]\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"x\"\n[roles]\nsession = \"p/unused\"\n",
     )
     .unwrap();
 
@@ -378,7 +388,7 @@ fn cap_frees_slots_when_children_finish_and_crash_reports_promptly() {
     std::fs::create_dir_all(home.path().join(".config/buran")).unwrap();
     std::fs::write(
         home.path().join(".config/buran/config.toml"),
-        "[subagents]\nenabled = true\nmax_children = 1\n\n[provider]\nbase_url = \"http://127.0.0.1:9/v1\"\nmodel = \"unused\"\napi_key = \"x\"\n",
+        "[subagents]\nenabled = true\nmax_children = 1\n\n[providers.p]\nbase_url = \"http://127.0.0.1:9/v1\"\napi_key = \"x\"\n[roles]\nsession = \"p/unused\"\n",
     )
     .unwrap();
     let home_path = home.path().to_path_buf();

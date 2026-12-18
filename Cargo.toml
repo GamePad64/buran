@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/buran", "crates/buran-core", "crates/buran-tui", "crates/buran-hub-client", "crates/buran-hub", "crates/buran-webui", "crates/buran-connectome"]
+members = ["crates/buran-core", "crates/buran", "crates/buran-tui", "crates/shell-mcp", "crates/buran-hub-client", "crates/buran-hub", "crates/buran-webui", "crates/buran-connectome"]
 
 [workspace.package]
 version = "1.11.0"
@@ -9,7 +9,7 @@ license = "MIT"
 repository = "https://github.com/GamePad64/buran"
 
 [workspace.dependencies]
-tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal", "net", "io-std"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal", "net", "io-std", "fs"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 anyhow = "1"
@@ -19,6 +19,18 @@ toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1", features = ["v7"] }
+dirs = "6"
+itertools = "0.15.0"
+futures = "0.3"
+toml_edit = "0.23"
+tokio-util = { version = "0.7", features = ["io"] }
+tracing-appender = "0.2"
+assert_cmd = "2"
+predicates = "3"
+jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
+# rmcp tool schemas (declare-tool macros) generate JSON Schema via schemars.
+rmcp = { version = "3.12", features = ["server", "transport-io", "macros"] }
+schemars = "1"
 agent-client-protocol-http = { version = "5", default-features = false, features = ["server"] }
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 

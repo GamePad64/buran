@@ -52,7 +52,21 @@ pub struct PermissionQuestion {
 }
 
 impl PermissionQuestion {
-    fn new(request_id: i64, request: serde_json::Value, reply: ReplySink) -> Self {
+    /// The hub-wide request id and the raw question payload travel with
+    /// the question; `reply` forwards the UI's choice to the shared
+    /// connection's reply worker (`mpsc`, not `oneshot`: the worker
+    /// holds the connection lock and serializes replies itself).
+    /// A question for rendering tests: the answer channel goes nowhere.
+    /// Doc-hidden so it never surfaces as real API (the only legitimate
+    /// producer is the client's own question handling).
+    #[doc(hidden)]
+    #[allow(dead_code)]
+    pub fn for_render_test(title: &str) -> Self {
+        let (tx, _rx) = tokio::sync::mpsc::channel(1);
+        Self::new(1, serde_json::json!({ "title": title }), tx)
+    }
+
+    pub(crate) fn new(request_id: i64, request: serde_json::Value, reply: ReplySink) -> Self {
         Self {
             request_id,
             request,
@@ -116,8 +130,19 @@ pub enum ClientEvent {
     /// A tool call started (name = display title): visibility for
     /// `allow_all` policies where no permission modal asks.
     ToolCallStarted { title: String },
-    /// A tool call resolved: status is "completed" or "failed".
-    ToolCallFinished { call_id: String, status: String },
+    /// A tool call resolved: status is "completed" or "failed"; `diff`
+    /// carries a prepared diff view when the call changed a file.
+    ToolCallFinished {
+        call_id: String,
+        status: String,
+        diff: Option<crate::diff::DiffView>,
+    },
+    /// A chunk of live tool output (an MCP progress message forwarded by
+    /// the agent as flat text content on a status-less ToolCallUpdate).
+    ToolCallOutput { text: String },
+    /// Context window usage after a completed turn (the agent's
+    /// `UsageUpdate`): tokens in context and window size.
+    Usage { used: u64, size: u64 },
 }
 
 /// One row of the hub's session catalog (a `_buran/hubListSessions` entry).
@@ -194,17 +219,59 @@ fn update_to_events(update: &HubUpdate, reply_tx: &ReplySink) -> Vec<ClientEvent
                     });
                 }
                 Some("tool_call_update") => {
-                    out.push(ClientEvent::ToolCallFinished {
-                        call_id: inner
-                            .get("toolCallId")
-                            .and_then(|i| i.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
-                        status: inner
-                            .get("status")
-                            .and_then(|s| s.as_str())
-                            .unwrap_or_default()
-                            .to_string(),
+                    // A status-less update carries flat text content: an
+                    // MCP progress message forwarded by the agent.
+                    let status = inner.get("status").and_then(|s| s.as_str());
+                    match (status, inner.get("content")) {
+                        (None, Some(content)) => {
+                            if let Some(text) = content
+                                .as_array()
+                                .and_then(|rows| rows.first())
+                                .and_then(|row| row.get("text"))
+                                .and_then(|t| t.as_str())
+                            {
+                                out.push(ClientEvent::ToolCallOutput {
+                                    text: text.to_string(),
+                                });
+                            }
+                        }
+                        _ => {
+                            // The agent computed the file diff once on
+                            // arrival (its ToolCallContent::Diff); the
+                            // raw content block travels here verbatim.
+                            // The agent's diff content is a JSON object
+                            // ({path, oldText, newText}) serialized into
+                            // the content text; parse it back into a view.
+                            let diff = inner
+                                .get("content")
+                                .and_then(|c| c.get("text"))
+                                .and_then(|t| t.as_str())
+                                .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok())
+                                .and_then(|v| {
+                                    let old = v.get("oldText").and_then(|o| o.as_str());
+                                    let new = v.get("newText").and_then(|n| n.as_str())?;
+                                    let path = v
+                                        .get("path")
+                                        .and_then(|p| p.as_str())
+                                        .unwrap_or("file");
+                                    Some(crate::diff::diff_lines(path, old, new))
+                                });
+                            out.push(ClientEvent::ToolCallFinished {
+                                call_id: inner
+                                    .get("toolCallId")
+                                    .and_then(|i| i.as_str())
+                                    .unwrap_or_default()
+                                    .to_string(),
+                                status: status.unwrap_or_default().to_string(),
+                                diff,
+                            });
+                        }
+                    }
+                }
+                Some("usage_update") => {
+                    out.push(ClientEvent::Usage {
+                        used: inner.get("used").and_then(|v| v.as_u64()).unwrap_or(0),
+                        size: inner.get("size").and_then(|v| v.as_u64()).unwrap_or(0),
                     });
                 }
                 _ => {}
@@ -389,6 +456,24 @@ impl AcpClient {
             let _ = stop_tx.send(result);
         });
         TurnHandle { stop_rx }
+    }
+
+    /// Cancels the in-flight turn on the CURRENT session: a fire-and-forget
+    /// hub `session/cancel` request. The turn's `TurnHandle` still resolves
+    /// (the agent answers the prompt with a `cancelled` stop reason), so
+    /// the UI just sends this and keeps rendering.
+    pub fn cancel(&self) {
+        let conn = Arc::clone(&self.conn);
+        let session_id = self.session_id.lock().unwrap().clone();
+        tokio::spawn(async move {
+            let _ = conn
+                .lock()
+                .await
+                .send(HubRequest::Cancel {
+                    session_id,
+                })
+                .await;
+        });
     }
 
     /// Attaches to an already-stored session on the live connection and

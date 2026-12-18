@@ -8,3 +8,4 @@ pub mod llm;
 pub mod mcp;
 pub mod run;
 pub mod subagents;
+pub mod title;

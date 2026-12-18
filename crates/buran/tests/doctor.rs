@@ -62,7 +62,7 @@ async fn act_offer_absent_when_config_lists_a_server() {
     // A provider (so the doctor reports one) and one MCP server.
     std::fs::write(
         config_dir.join("config.toml"),
-        "[provider]\nbase_url = \"http://localhost:8000/v1\"\nmodel = \"test-model\"\n\n[[mcp_servers]]\nname = \"tools\"\ncommand = \"cat\"\n",
+        "[providers.p]\nbase_url = \"http://localhost:8000/v1\"\n[roles]\nsession = \"p/test-model\"\n\n[[mcp_servers]]\nname = \"tools\"\ncommand = \"cat\"\n",
     )
     .unwrap();
 

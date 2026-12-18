@@ -9,7 +9,7 @@ fn meta() -> SessionHead {
     SessionHead {
         model: "test-model".into(),
         provider: "test".into(),
-        started_at: "2026-11-12T00:00:00Z".into(),
+        started_at: "2026-11-12T00:00:00Z".parse().unwrap(),
         cwd: std::path::PathBuf::from("/tmp/proj"),
         forked_from: None,
         subagent_of: None,
@@ -92,7 +92,10 @@ async fn acked_append_resolves_ok() {
 fn regex_free_normalize(line: String) -> String {
     // Normalize "-ev-<n>" event ids: the emitter's counter is
     // process-global, so sequence-identical files in one process hold
-    // different numbers. Everything else must match byte-for-byte.
+    // different numbers. Also normalize RFC 3339 timestamps: the two
+    // files are written at different real instants, and typed
+    // `Timestamp` fields carry nanosecond precision. Everything else
+    // must match byte-for-byte.
     let mut out = String::with_capacity(line.len());
     let mut rest = line.as_str();
     while let Some(pos) = rest.find("-ev-") {
@@ -100,6 +103,16 @@ fn regex_free_normalize(line: String) -> String {
         rest = &rest[pos + 4..];
         let digits = rest.chars().take_while(char::is_ascii_digit).count();
         rest = &rest[digits..];
+    }
+    // "timestamp":"<instant>" → "timestamp":"T"
+    const TS_KEY: &str = "\"timestamp\":\"";
+    if let Some(start) = rest.find(TS_KEY)
+        && let Some(len) = rest[start + TS_KEY.len()..].find('"')
+    {
+        let value_end = start + TS_KEY.len() + len;
+        out.push_str(&rest[..start + TS_KEY.len()]);
+        out.push('T');
+        rest = &rest[value_end..];
     }
     out.push_str(rest);
     out

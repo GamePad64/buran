@@ -3,16 +3,39 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
+use futures::StreamExt as _;
+use rmcp::ClientHandler;
 use rmcp::ServiceExt;
-use rmcp::model::CallToolRequestParams;
-use rmcp::service::{RoleClient, RunningService};
+use rmcp::handler::client::progress::ProgressDispatcher;
+use rmcp::model::{CallToolRequestParams, ProgressNotificationParam};
+use rmcp::service::{NotificationContext, RoleClient, RunningService};
 use rmcp::transport::TokioChildProcess;
 
 use super::registry::{ToolCatalog, ToolEntry};
 use buran_core::config::McpServerConfig;
 
-/// One rmcp client session with a spawned MCP server process.
-pub type McpClient = RunningService<RoleClient, ()>;
+/// One rmcp client session with a spawned MCP server process. The handler
+/// routes `notifications/progress` into the manager's shared dispatcher.
+pub type McpClient = RunningService<RoleClient, ProgressRoutingHandler>;
+
+/// A client handler that forwards every server progress notification into a
+/// shared [`ProgressDispatcher`], keyed by the notification's progress token.
+/// Subscribers (one per in-flight `tools/call`) receive their deltas from
+/// there; notifications for unknown tokens are dropped by the dispatcher.
+#[derive(Clone)]
+pub struct ProgressRoutingHandler {
+    dispatcher: ProgressDispatcher,
+}
+
+impl ClientHandler for ProgressRoutingHandler {
+    async fn on_progress(
+        &self,
+        params: ProgressNotificationParam,
+        _context: NotificationContext<RoleClient>,
+    ) {
+        self.dispatcher.handle_notification(params).await;
+    }
+}
 
 /// The source of a `tools/call` failure: an rmcp service error, or the
 /// manager's own request timeout.
@@ -76,6 +99,10 @@ const CALL_TIMEOUT: Duration = Duration::from_secs(60);
 /// respawned lazily on the next call; a server that exhausts the restart cap
 /// is parked in `failures` for the rest of the process.
 pub struct McpManager {
+    /// Progress notifications from all servers, routed here by every
+    /// client's [`ProgressRoutingHandler`]. `call_with_progress` subscribes
+    /// per call token.
+    progress: ProgressDispatcher,
     /// Original spawn configs: the restart source of truth. A dead
     /// transport is respawned from the config it was started with.
     configs: Vec<McpServerConfig>,
@@ -99,14 +126,18 @@ const RESTART_CAP: u32 = 3;
 
 impl McpManager {
     /// Spawns every server and performs the MCP handshake, each bounded by
-    /// `timeout`. Broken servers land in `failures()` as `(name, reason)`.
+    /// `timeout`. Spawns run CONCURRENTLY (`join_all`): a slow server must
+    /// not serialze the startup of the rest — startup cost is the max of
+    /// the handshakes, not their sum. Broken servers land in `failures()`
+    /// as `(name, reason)`.
     pub async fn start(configs: &[McpServerConfig], timeout: Duration) -> Result<Self, McpError> {
+        let progress = ProgressDispatcher::new();
         let mut clients = BTreeMap::new();
         let mut failures = Vec::new();
 
         for config in configs {
             let name = config.name.clone();
-            match start_one(config, timeout).await {
+            match start_one(config, timeout, &progress).await {
                 Ok(client) => {
                     clients.insert(name, client);
                 }
@@ -118,6 +149,7 @@ impl McpManager {
         }
 
         Ok(Self {
+            progress,
             configs: configs.to_vec(),
             clients: tokio::sync::Mutex::new(clients),
             failures: tokio::sync::Mutex::new(failures),
@@ -200,12 +232,36 @@ impl McpManager {
         qualified: &str,
         arguments: serde_json::Value,
     ) -> Result<ToolOutput, McpError> {
+        self.call_with_progress(qualified, arguments, |_| Box::pin(async {}))
+            .await
+    }
+
+    /// Like [`Self::call`], but every `notifications/progress` message that
+    /// arrives while the call is in flight is passed to `on_message`
+    /// (async, spawned-free: awaited inline between request send and
+    /// response). Deltas let callers stream tool output (e.g. shell
+    /// command output) to the ACP client as it lands.
+    pub async fn call_with_progress<'f>(
+        &self,
+        qualified: &str,
+        arguments: serde_json::Value,
+        on_message: impl Fn(
+            String,
+        )
+            -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'f>>
+        + Send
+        + Sync
+        + 'f,
+    ) -> Result<ToolOutput, McpError> {
         let (server, tool_name) =
             split_qualified(qualified).ok_or_else(|| McpError::UnknownTool {
                 name: qualified.to_string(),
             })?;
 
-        match self.try_call(server, tool_name, arguments.clone()).await {
+        match self
+            .try_call(server, tool_name, arguments.clone(), &on_message)
+            .await
+        {
             Ok(out) => Ok(out),
             Err(McpError::Call {
                 server,
@@ -214,18 +270,27 @@ impl McpManager {
                 // The transport died mid-call: respawn from the stored
                 // config and retry the original operation once.
                 self.restart(&server).await?;
-                self.try_call(&server, tool_name, arguments).await
+                self.try_call(&server, tool_name, arguments, &on_message)
+                    .await
             }
             Err(e) => Err(e),
         }
     }
 
     /// One bounded call attempt against the currently registered client.
-    async fn try_call(
+    /// Progress notifications matching the call's token are forwarded to
+    /// `on_message` while the request is in flight.
+    async fn try_call<'f>(
         &self,
         server: &str,
         tool_name: &str,
         arguments: serde_json::Value,
+        on_message: &(
+             impl Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send + 'f>>
+             + Send
+             + Sync
+             + 'f
+         ),
     ) -> Result<ToolOutput, McpError> {
         let clients = self.clients.lock().await;
         let client = clients.get(server).ok_or_else(|| McpError::UnknownTool {
@@ -236,10 +301,45 @@ impl McpManager {
             serde_json::Value::Object(map) => map,
             _ => Default::default(),
         };
-        let call = client
-            .call_tool(CallToolRequestParams::new(tool_name.to_string()).with_arguments(arguments));
-        let result = tokio::time::timeout(CALL_TIMEOUT, call)
+        // Send through the peer so the RequestHandle exposes the progress
+        // token rmcp assigned: the service overwrites any token set in the
+        // request params with its own (service.rs send_request_with_option).
+        let params = CallToolRequestParams::new(tool_name.to_string()).with_arguments(arguments);
+        let request =
+            rmcp::model::ClientRequest::CallToolRequest(rmcp::model::CallToolRequest::new(params));
+        let handle = client
+            .peer()
+            .send_request_with_option(request, rmcp::service::PeerRequestOptions::no_options())
             .await
+            .map_err(|source| McpError::Call {
+                server: server.to_string(),
+                source: CallErrorSource::Service(Box::new(source)),
+            })?;
+        let mut subscriber = self.progress.subscribe(handle.progress_token.clone()).await;
+
+        // Forward notifications until the call settles. The subscriber
+        // drains its mpsc channel, so polling alongside the call (instead
+        // of awaiting stream end, which only happens on drop) avoids a
+        // deadlock; channel capacity 16 briefly back-pressures a flood of
+        // notifications, which the dispatcher tolerates.
+        let call = tokio::time::timeout(CALL_TIMEOUT, handle.await_response());
+        tokio::pin!(call);
+        let result = loop {
+            tokio::select! {
+                biased;
+                notification = subscriber.next() => {
+                    if let Some(notification) = notification
+                        && let Some(ref message) = notification.message
+                    {
+                        on_message(message.clone()).await;
+                    }
+                }
+                result = &mut call => break result,
+            }
+        };
+        drop(subscriber);
+
+        let result = result
             .map_err(|_| McpError::Call {
                 server: server.to_string(),
                 source: CallErrorSource::TimedOut,
@@ -249,7 +349,17 @@ impl McpManager {
                 source: CallErrorSource::Service(Box::new(source)),
             })?;
 
-        let text = result
+        // await_response yields the raw ServerResult; extract the
+        // CallToolResult the same way rmcp's call_tool_once does. Anything
+        // else becomes an error output rather than a hard failure.
+        let call_result = match result {
+            rmcp::model::ServerResult::CallToolResult(r) => r,
+            other => rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::Text(
+                rmcp::model::TextContent::new(format!("unexpected tool response: {other:?}")),
+            )]),
+        };
+
+        let text = call_result
             .content
             .iter()
             .filter_map(|block| block.as_text().map(|t| t.text.clone()))
@@ -257,7 +367,7 @@ impl McpManager {
             .join("\n");
         Ok(ToolOutput {
             text,
-            is_error: result.is_error == Some(true),
+            is_error: call_result.is_error == Some(true),
         })
     }
 
@@ -304,7 +414,7 @@ impl McpManager {
             .ok_or_else(|| McpError::UnknownTool {
                 name: server.to_string(),
             })?;
-        match start_one(config, self.spawn_timeout).await {
+        match start_one(config, self.spawn_timeout, &self.progress).await {
             Ok(client) => {
                 tracing::info!(server = %server, "respawned MCP server");
                 self.clients.lock().await.insert(server.to_string(), client);
@@ -370,7 +480,11 @@ fn split_qualified(qualified: &str) -> Option<(&str, &str)> {
 #[cfg(test)]
 mod tests;
 
-async fn start_one(config: &McpServerConfig, timeout: Duration) -> Result<McpClient, String> {
+async fn start_one(
+    config: &McpServerConfig,
+    timeout: Duration,
+    progress: &ProgressDispatcher,
+) -> Result<McpClient, String> {
     let mut command = tokio::process::Command::new(&config.command);
     command.args(&config.args).envs(&config.env);
 
@@ -387,7 +501,10 @@ async fn start_one(config: &McpServerConfig, timeout: Duration) -> Result<McpCli
         .0;
 
     let name = config.name.clone();
-    match tokio::time::timeout(timeout, ().serve(transport)).await {
+    let handler = ProgressRoutingHandler {
+        dispatcher: progress.clone(),
+    };
+    match tokio::time::timeout(timeout, handler.serve(transport)).await {
         Err(_) => Err(McpError::Timeout { server: name }.to_string()),
         Ok(Err(source)) => Err(McpError::Handshake {
             server: name,

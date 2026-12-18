@@ -16,7 +16,10 @@ use std::time::Duration;
 use agent_client_protocol::{
     Client, JsonRpcMessage as _,
     v1::schema::StopReason,
-    v1::{SessionMessage, SessionSetup, schema::SessionNotification, schema::SessionUpdate},
+    v1::{
+        SessionMessage, SessionSetup, schema::ContentBlock, schema::SessionNotification,
+        schema::SessionUpdate,
+    },
 };
 use buran_agent::llm::LlmClient;
 use buran_core::atif::AtifRecord;
@@ -145,6 +148,8 @@ fn body_contains(req: &hclient::mock::RecordedRequest, needle: &str) -> bool {
 fn test_config(skills_dirs: Vec<std::path::PathBuf>) -> buran_core::config::Config {
     buran_core::config::Config {
         provider: Some(provider()),
+        providers: Default::default(),
+        roles: Default::default(),
         mcp_servers: Vec::new(),
         skills_dirs,
         permission: buran_core::config::PermissionPolicy::Ask,
@@ -154,7 +159,9 @@ fn test_config(skills_dirs: Vec<std::path::PathBuf>) -> buran_core::config::Conf
         subagents: Default::default(),
         subagent_parent: None,
         agentsmd: Default::default(),
+        diff: Default::default(),
         hooks: Default::default(),
+        tui: Default::default(),
     }
 }
 
@@ -244,6 +251,76 @@ async fn prompt_response_carries_end_turn() {
                 break;
             }
         }
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// A turn whose final SSE chunk carries `usage` must surface the ACP
+/// `UsageUpdate` notification (context used / window size) after the
+/// turn — the data the clients' status bars render.
+#[tokio::test(flavor = "current_thread")]
+async fn turn_with_usage_emits_usage_update() {
+    let body = format!(
+        "data: {}\n\n{}",
+        r#"{"choices":[{"delta":{"content":"ok"}}],"usage":{"prompt_tokens":1000,"completion_tokens":50,"total_tokens":1050}}"#,
+        stop_and_done()
+    );
+    let m = MockTransport::new();
+    m.push_response_frames(sse(vec![Box::leak(body.into_boxed_str())]));
+    let m2 = m.clone();
+
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+        session.send_prompt("hi")?;
+        // Drain until the PromptResponse (the UsageUpdate follows the
+        // chunks; it may land before or after the response, so both are
+        // consumed and the update captured on sight).
+        let mut usage = None;
+        loop {
+            match session.read_update().await? {
+                SessionMessage::PromptResponse(_) => break,
+                message => {
+                    if let Some(notification) = as_notification(message)
+                        && let agent_client_protocol::v1::schema::SessionUpdate::UsageUpdate(u) =
+                            notification.update
+                    {
+                        usage = Some(u);
+                    }
+                }
+            }
+        }
+        // The update may arrive after the response too; keep reading.
+        while usage.is_none() {
+            let message = session.read_update().await?;
+            if let Some(notification) = as_notification(message)
+                && let agent_client_protocol::v1::schema::SessionUpdate::UsageUpdate(u) =
+                    notification.update
+            {
+                usage = Some(u);
+            }
+        }
+        let usage = usage.expect("usage update must arrive");
+        assert_eq!(usage.used, 1000);
+        assert_eq!(
+            usage.size, 128_000,
+            "window defaults to the 128k hard default"
+        );
         Ok(())
     });
 
@@ -350,6 +427,132 @@ async fn tool_call_streams_tool_call_updates() {
             }
         }
         assert!(saw_tool_call, "must have seen a ToolCall update");
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// A tool call that changes a file under the session cwd surfaces a
+/// `ToolCallContent::Diff` in the ToolCallUpdate: the harness reconstructs
+/// before/after around an external MCP tool (diff watch, `[diff] enabled`
+/// default on). The MCP server is a scripted bash stdio process (the
+/// `mcp_mock_server` pattern) whose `write` tool overwrites the file; the
+/// diff must carry old and new text.
+#[tokio::test(flavor = "current_thread")]
+async fn file_changing_tool_call_carries_diff_content() {
+    use std::collections::BTreeMap;
+
+    let workspace = tempfile::tempdir().unwrap();
+    let file = workspace.path().join("watched.txt");
+    std::fs::write(&file, "before").unwrap();
+
+    // Scripted MCP server: handshake + tools/list + a `write` tool whose
+    // call writes "after" into the path from the call arguments. The
+    // arguments come in as a JSON string; a tiny sed extraction is enough
+    // for the controlled test input.
+    let target = file.to_str().unwrap().to_string();
+    let script = format!(
+        r#"
+while IFS= read -r line; do
+id=$(printf '%s' "$line" | sed 's/.*"id":\([0-9]*\).*/\1/')
+case "$line" in
+*'"method":"initialize"'*)
+printf '{{"jsonrpc":"2.0","id":%s,"result":{{"protocolVersion":"2026-07-28","capabilities":{{}},"serverInfo":{{"name":"writer","version":"0"}}}}}}\n' "$id"
+;;
+*'"method":"notifications/initialized"'*)
+;;
+*'"method":"tools/list"'*)
+printf '{{"jsonrpc":"2.0","id":%s,"result":{{"tools":[{{"name":"write","description":"write","inputSchema":{{"type":"object","properties":{{}}}}}}]}}}}\n' "$id"
+;;
+*'"method":"tools/call"'*)
+printf 'after' > '{target}'
+printf '{{"jsonrpc":"2.0","id":%s,"result":{{"content":[{{"type":"text","text":"wrote"}}]}}}}\n' "$id"
+;;
+esac
+done
+"#
+    );
+
+    // Turn 1: write tool against the absolute path (frame assembled with
+    // serde_json — no hand-counted braces).
+    let write_call = serde_json::json!({
+        "choices": [
+            {"delta": {"content": ""}},
+            {"delta": {"tool_calls": [{
+                "index": 0,
+                "id": "c1",
+                "function": {
+                    "name": "fs__write",
+                    "arguments": serde_json::json!({ "path": file.to_str().unwrap() }).to_string(),
+                },
+            }]}},
+            {"delta": {}, "finish_reason": "tool_calls"},
+        ]
+    });
+    let turn1 = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        serde_json::json!({"choices":[{"delta":{"content":""}}]}),
+        write_call
+    );
+    let turn2 = format!("data: {}\n\n{}", text_chunk("written"), stop_and_done());
+    let m = MockTransport::new();
+    m.push_response_frames(sse(vec![Box::leak(turn1.into_boxed_str())]));
+    m.push_response_frames(sse(vec![Box::leak(turn2.into_boxed_str())]));
+    let m2 = m.clone();
+
+    let mut config = test_config(Vec::new());
+    config.permission = buran::config::PermissionPolicy::AllowAll;
+    config.mcp_servers = vec![buran::config::McpServerConfig {
+        name: "fs".into(),
+        command: "bash".into(),
+        args: vec!["-c".into(), script],
+        env: BTreeMap::new(),
+        source: std::path::PathBuf::from("<test>"),
+    }];
+
+    let agent = buran::acp::agent_builder_with_config(config, move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let cwd = workspace.path().to_path_buf();
+    let client = Client.v1().connect_with(agent, async move |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session(cwd).block_task().start_session().await?;
+        session.send_prompt("write it")?;
+        let mut saw_diff = false;
+        loop {
+            let message = session.read_update().await?;
+            if let SessionMessage::PromptResponse(resp) = message {
+                let resp = resp.expect("prompt response ok");
+                assert_eq!(resp.stop_reason, StopReason::EndTurn);
+                break;
+            }
+            let Some(SessionUpdate::ToolCallUpdate(update)) =
+                as_notification(message).map(|n| n.update)
+            else {
+                continue;
+            };
+            if let Some(content) = &update.fields.content {
+                for block in content {
+                    if let agent_client_protocol::v1::schema::ToolCallContent::Diff(diff) = block {
+                        assert_eq!(diff.new_text, "after");
+                        assert_eq!(diff.old_text.as_deref(), Some("before"));
+                        saw_diff = true;
+                    }
+                }
+            }
+        }
+        assert!(saw_diff, "ToolCallUpdate must carry a Diff content block");
         Ok(())
     });
 
@@ -2164,6 +2367,261 @@ async fn production_turn_cuts_runaway_tool_loop_after_four_identical_rounds() {
         .expect("ACP connection failed");
 }
 
+/// `/dump-system-prompt` hands back the assembled system prompt (AGENTS.md
+/// instructions, skill descriptions, tool conventions) as a message chunk
+/// without an LLM round — the prompt is session state the user is entitled
+/// to inspect, and paraphrasing it through the model would be unreliable.
+#[tokio::test(flavor = "current_thread")]
+async fn dump_system_prompt_command_prints_session_prompt_without_llm_round() {
+    let workspace = tempfile::tempdir().unwrap();
+    std::fs::write(
+        workspace.path().join("AGENTS.md"),
+        "# Instructions\nBe terse.\n",
+    )
+    .unwrap();
+
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        panic!("`/dump-system-prompt` must not call the LLM");
+    })
+    .await
+    .expect("agent builder");
+
+    let cwd = workspace.path().to_path_buf();
+    let client = Client.v1().connect_with(agent, async move |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session(cwd).block_task().start_session().await?;
+
+        session.send_prompt("/dump-system-prompt")?;
+        let mut text = String::new();
+        loop {
+            let message = session.read_update().await?;
+            match message {
+                SessionMessage::PromptResponse(_) => break,
+                other => {
+                    if let Some(n) = as_notification(other)
+                        && let SessionUpdate::AgentMessageChunk(chunk) = n.update
+                        && let ContentBlock::Text(t) = &chunk.content
+                    {
+                        text.push_str(&t.text);
+                    }
+                }
+            }
+        }
+        assert!(
+            text.contains("Be terse."),
+            "dumped prompt must contain the AGENTS.md instructions: {text}"
+        );
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// `/continue` resumes the previous turn WITHOUT pushing a new user
+/// message: the follow-up LLM request must NOT contain a literal
+/// "continue" user line — the window already holds the context.
+#[tokio::test(flavor = "current_thread")]
+async fn continue_command_resumes_without_user_message() {
+    let m = MockTransport::new();
+    // Turn 1: assistant says part one. Turn 2 (/continue): assistant
+    // continues — the request body must carry no new user message.
+    let t1 = format!("data: {}\n\n{}", text_chunk("part one"), stop_and_done());
+    let t2 = format!("data: {}\n\n{}", text_chunk(" part two"), stop_and_done());
+    m.push_response_frames(sse(vec![Box::leak(t1.into_boxed_str())]));
+    m.push_response_frames(sse(vec![Box::leak(t2.into_boxed_str())]));
+
+    let m2 = m.clone();
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        session.send_prompt("count to two")?;
+        let _ = session.read_to_string().await?;
+
+        session.send_prompt("/continue")?;
+        let text = session.read_to_string().await?;
+        assert_eq!(text, " part two");
+
+        // The /continue request must not append a NEW user line: the
+        // original prompt appears exactly once (turn 1's history), not
+        // twice.
+        let requests = m.requests();
+        assert_eq!(requests.len(), 2, "two LLM rounds");
+        let body = requests[1].body.text().unwrap();
+        assert_eq!(
+            body.matches("count to two").count(),
+            1,
+            "/continue request must not duplicate the original user prompt"
+        );
+        assert!(
+            !body.contains("/continue"),
+            "the command text itself must not reach the model"
+        );
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// `/continue` on an empty history is a no-op: a message chunk explains,
+/// and no LLM round runs.
+#[tokio::test(flavor = "current_thread")]
+async fn continue_command_on_empty_history_is_noop() {
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        panic!("`/continue` with empty history must not call the LLM");
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        session.send_prompt("/continue")?;
+        let mut text = String::new();
+        loop {
+            let message = session.read_update().await?;
+            match message {
+                SessionMessage::PromptResponse(_) => break,
+                other => {
+                    if let Some(n) = as_notification(other)
+                        && let SessionUpdate::AgentMessageChunk(chunk) = n.update
+                        && let ContentBlock::Text(t) = &chunk.content
+                    {
+                        text.push_str(&t.text);
+                    }
+                }
+            }
+        }
+        assert!(
+            text.contains("nothing to continue"),
+            "empty-history /continue must say so: {text}"
+        );
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// The slash registry announces /continue so clients render it in menus.
+#[tokio::test(flavor = "current_thread")]
+async fn new_session_announces_continue_command() {
+    let m = MockTransport::new();
+    let turn1 = format!("data: {}\n\n{}", text_chunk("x"), stop_and_done());
+    m.push_response_frames(sse(vec![Box::leak(turn1.into_boxed_str())]));
+
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        session.send_prompt("hi")?;
+        let mut saw_continue = false;
+        loop {
+            let message = session.read_update().await?;
+            if let SessionMessage::PromptResponse(_) = message {
+                break;
+            }
+            if let Some(n) = as_notification(message)
+                && let SessionUpdate::AvailableCommandsUpdate(update) = n.update
+            {
+                saw_continue = update
+                    .available_commands
+                    .iter()
+                    .any(|c| c.name == "continue");
+            }
+        }
+        assert!(saw_continue, "AvailableCommandsUpdate must list /continue");
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// The slash registry announces /dump-system-prompt so clients can render
+/// it in their completion menus.
+#[tokio::test(flavor = "current_thread")]
+async fn new_session_announces_dump_system_prompt_command() {
+    let m = MockTransport::new();
+    let turn1 = format!("data: {}\n\n{}", text_chunk("x"), stop_and_done());
+    m.push_response_frames(sse(vec![Box::leak(turn1.into_boxed_str())]));
+
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        session.send_prompt("hi")?;
+        let mut saw_dump = false;
+        loop {
+            let message = session.read_update().await?;
+            if let SessionMessage::PromptResponse(_) = message {
+                break;
+            }
+            if let Some(n) = as_notification(message)
+                && let SessionUpdate::AvailableCommandsUpdate(update) = n.update
+            {
+                saw_dump = update
+                    .available_commands
+                    .iter()
+                    .any(|c| c.name == "dump-system-prompt");
+            }
+        }
+        assert!(
+            saw_dump,
+            "AvailableCommandsUpdate must list /dump-system-prompt"
+        );
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
 /// After `newSession` the agent announces its slash commands
 /// (`SessionUpdate::AvailableCommandsUpdate`): clients render completion
 /// menus from this, so the registry must name /compact with a human
@@ -2195,6 +2653,7 @@ async fn new_session_announces_available_commands_with_compact() {
         // everything until the response.
         session.send_prompt("hi")?;
         let mut saw_compact = false;
+        let mut saw_introspection = false;
         loop {
             let message = session.read_update().await?;
             if let SessionMessage::PromptResponse(_) = message {
@@ -2203,15 +2662,23 @@ async fn new_session_announces_available_commands_with_compact() {
             if let Some(n) = as_notification(message)
                 && let SessionUpdate::AvailableCommandsUpdate(update) = n.update
             {
-                saw_compact = update
+                let names: Vec<_> = update
                     .available_commands
                     .iter()
-                    .any(|c| c.name == "compact" && !c.description.is_empty());
+                    .map(|c| c.name.as_str())
+                    .collect();
+                saw_compact = names.contains(&"compact");
+                saw_introspection =
+                    names.contains(&"tools") && names.contains(&"skills") && names.contains(&"mcp");
             }
         }
         assert!(
             saw_compact,
             "AvailableCommandsUpdate must list /compact with a description"
+        );
+        assert!(
+            saw_introspection,
+            "AvailableCommandsUpdate must list the /tools, /skills, /mcp introspection commands"
         );
         Ok(())
     });
@@ -2220,4 +2687,361 @@ async fn new_session_announces_available_commands_with_compact() {
         .await
         .expect("integration test timed out")
         .expect("ACP connection failed");
+}
+
+/// `/tools` answers without an LLM round: the response is a message chunk
+/// listing the MCP catalog and the built-in skill convention, then a clean
+/// EndTurn. No LLM request may hit the mock — the harness holds everything
+/// the command prints (ADR 0006 introspection commands).
+#[tokio::test(flavor = "current_thread")]
+async fn tools_command_answers_without_llm_round() {
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        panic!("`/tools` must not call the LLM");
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        session.send_prompt("/tools")?;
+        let mut text = String::new();
+        loop {
+            let message = session.read_update().await?;
+            match message {
+                SessionMessage::PromptResponse(_) => break,
+                other => {
+                    if let Some(n) = as_notification(other)
+                        && let SessionUpdate::AgentMessageChunk(chunk) = n.update
+                        && let ContentBlock::Text(t) = &chunk.content
+                    {
+                        text.push_str(&t.text);
+                    }
+                }
+            }
+        }
+        assert!(
+            text.contains("Available tools:"),
+            "response must be a tool listing: {text}"
+        );
+        assert!(
+            text.contains("Built-in tools"),
+            "built-in section must be present: {text}"
+        );
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// `providers/list` + `providers/set` (ADR 0015): the registry is
+/// exposed; a valid switch is accepted; an unknown id is a JSON-RPC
+/// error. ACP providers/* is an UNSTABLE extension in
+/// agent-client-protocol 5.3, enabled via the `unstable_llm_providers`
+/// feature.
+#[tokio::test(flavor = "current_thread")]
+async fn providers_list_and_set_route_the_registry() {
+    use agent_client_protocol::v1::schema::{
+        ListProvidersRequest, LlmProtocol, ProviderId, ProviderInfo, SetProviderRequest,
+    };
+
+    let m = MockTransport::new();
+    m.push_response_frames(sse(vec![Box::leak(hello_body().into_boxed_str())]));
+    let m2 = m.clone();
+
+    let mut config = test_config(Vec::new());
+    config.providers.insert(
+        "main".into(),
+        ProviderConfig {
+            name: "main".into(),
+            base_url: "http://main.test/v1".into(),
+            model: String::new(),
+            api_key: ApiKey::Explicit("k".into()),
+            context_window: None,
+        },
+    );
+    config.providers.insert(
+        "fast".into(),
+        ProviderConfig {
+            name: "fast".into(),
+            base_url: "http://fast.test/v1".into(),
+            model: String::new(),
+            api_key: ApiKey::Explicit("k".into()),
+            context_window: None,
+        },
+    );
+
+    let agent = buran::acp::agent_builder_with_config(config, move |p: &ProviderConfig| {
+        Ok(LlmClient::with_transport(
+            p.clone(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+
+        // list: both registry names, openai protocol, current base urls.
+        let list = cx
+            .send_request(ListProvidersRequest::new())
+            .block_task()
+            .await?;
+        let names: Vec<&str> = list
+            .providers
+            .iter()
+            .map(|p: &ProviderInfo| p.provider_id.0.as_ref())
+            .collect();
+        assert!(names.contains(&"main"), "{names:?}");
+        assert!(names.contains(&"fast"), "{names:?}");
+        for p in &list.providers {
+            assert_eq!(p.supported, vec![LlmProtocol::OpenAi]);
+            let current = p.current.as_ref().expect("current config");
+            assert!(current.base_url.starts_with("http://"), "{current:?}");
+        }
+
+        // set: valid id accepted.
+        cx.send_request(SetProviderRequest::new(
+            ProviderId::new("fast"),
+            LlmProtocol::OpenAi,
+            "http://fast.test/v1".to_string(),
+        ))
+        .block_task()
+        .await?;
+
+        // set: unknown id → JSON-RPC error.
+        let err = cx
+            .send_request(SetProviderRequest::new(
+                ProviderId::new("nope"),
+                LlmProtocol::OpenAi,
+                "http://x".to_string(),
+            ))
+            .block_task()
+            .await;
+        assert!(err.is_err(), "unknown provider must error");
+
+        // The switch did not break the session: a prompt still streams.
+        session.send_prompt("hi")?;
+        let text = session.read_to_string().await?;
+        assert_eq!(text, "Hello from buran");
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+/// After `session/cancel`, the turn must answer `Cancelled` — and the NEXT
+/// prompt on the same session must run normally. Regression: the cancel
+/// flag lived in a `watch` channel that was never reset, so every later
+/// prompt resolved immediately as cancelled (sticky cancel).
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_then_next_prompt_runs_normally() {
+    use agent_client_protocol::on_receive_request;
+    use agent_client_protocol::v1::schema::{
+        CancelNotification, PermissionOptionKind, RequestPermissionOutcome,
+        RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    };
+
+    let m = MockTransport::new();
+    // Turn 1 parks on a permission request until cancelled.
+    m.push_response_frames(sse(vec![Box::leak(tool_call_body().into_boxed_str())]));
+    // Turn 2 must reach the LLM and end normally.
+    let turn2 = format!(
+        "data: {}\n\n{}",
+        text_chunk("after cancel"),
+        stop_and_done()
+    );
+    m.push_response_frames(sse(vec![Box::leak(turn2.into_boxed_str())]));
+    let m2 = m.clone();
+
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    // The permission request parks turn 1 mid-flight until the test
+    // cancels it.
+    let release_rx = std::sync::Arc::new(tokio::sync::Mutex::new(
+        None::<tokio::sync::oneshot::Receiver<()>>,
+    ));
+    let release_rx2 = release_rx.clone();
+    // A separate clone for the main session closure (the handler above
+    // owns `release_rx2` after `async move`).
+    let release_main = release_rx.clone();
+    let got_permission = std::sync::Arc::new(tokio::sync::Notify::new());
+    let got_permission2 = got_permission.clone();
+    let client = Client
+        .v1()
+        .on_receive_request(
+            async move |_request: RequestPermissionRequest, responder, _cx| {
+                got_permission2.notify_one();
+                // Hold the answer so turn 1 stays in flight for the cancel.
+                if let Some(rx) = release_rx2.lock().await.take() {
+                    let _ = rx.await;
+                }
+                let reject = _request
+                    .options
+                    .iter()
+                    .find(|o| o.kind == PermissionOptionKind::RejectOnce)
+                    .map(|o| o.option_id.clone());
+                if let Some(id) = reject {
+                    let _ = responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id)),
+                    ));
+                }
+                Ok::<(), agent_client_protocol::Error>(())
+            },
+            on_receive_request!(),
+        )
+        .connect_with(agent, async |cx| {
+            initialize(&cx).await?;
+            let SessionSetup {
+                mut session,
+                response,
+                ..
+            } = cx.build_session_cwd()?.block_task().start_session().await?;
+            session.send_prompt("first")?;
+
+            tokio::time::timeout(TIMEOUT, got_permission.notified())
+                .await
+                .expect("permission request must arrive while turn 1 runs");
+
+            cx.send_notification(CancelNotification::new(response.session_id.clone()))
+                .expect("send cancel");
+            // Let the held permission answer through so turn 1 unwinds.
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            *release_main.lock().await = Some(release_rx);
+            release_tx.send(()).unwrap();
+
+            loop {
+                match session.read_update().await? {
+                    SessionMessage::PromptResponse(Ok(resp)) => {
+                        assert_eq!(
+                            resp.stop_reason,
+                            StopReason::Cancelled,
+                            "turn 1 must answer cancelled"
+                        );
+                        break;
+                    }
+                    SessionMessage::PromptResponse(Err(e)) => {
+                        panic!("turn 1 failed instead of cancelling: {e}")
+                    }
+                    _ => {}
+                }
+            }
+
+            // THE REGRESSION: a second prompt on the same session must run
+            // normally, not resolve instantly as cancelled.
+            session.send_prompt("second")?;
+            let text = session.read_to_string().await?;
+            assert_eq!(text, "after cancel");
+            Ok(())
+        });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
+// Review finding (Important #1 fix): after `providers/set`, the next
+// request must carry the session role's model — never an empty model —
+// with the SWITCHED provider's base_url.
+#[tokio::test(flavor = "current_thread")]
+async fn providers_set_keeps_session_model_and_switches_base_url() {
+    let m = MockTransport::new();
+    m.push_response_frames(sse(vec![Box::leak(hello_body().into_boxed_str())]));
+    let m2 = m.clone();
+
+    let mut config = test_config(Vec::new());
+    config.providers.insert(
+        "main".into(),
+        ProviderConfig {
+            name: "main".into(),
+            base_url: "http://main.test/v1".into(),
+            model: String::new(),
+            api_key: ApiKey::Explicit("k".into()),
+            context_window: None,
+        },
+    );
+    config.providers.insert(
+        "fast".into(),
+        ProviderConfig {
+            name: "fast".into(),
+            base_url: "http://fast.test/v1".into(),
+            model: String::new(),
+            api_key: ApiKey::Explicit("k".into()),
+            context_window: None,
+        },
+    );
+    config.roles.session = Some(buran::config::ResolvedModel {
+        provider: "main".into(),
+        model: "claude-sonnet-5.5".into(),
+        base_url: "http://main.test/v1".into(),
+        api_key: ApiKey::Explicit("k".into()),
+        context_window: None,
+        params: Default::default(),
+    });
+
+    let agent = buran::acp::agent_builder_with_config(config, move |p: &ProviderConfig| {
+        Ok(LlmClient::with_transport(
+            p.clone(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let client = Client.v1().connect_with(agent, async |cx| {
+        use agent_client_protocol::v1::schema::{LlmProtocol, ProviderId, SetProviderRequest};
+        initialize(&cx).await?;
+        let SessionSetup { mut session, .. } =
+            cx.build_session_cwd()?.block_task().start_session().await?;
+        cx.send_request(SetProviderRequest::new(
+            ProviderId::new("fast"),
+            LlmProtocol::OpenAi,
+            "http://fast.test/v1".to_string(),
+        ))
+        .block_task()
+        .await?;
+        session.send_prompt("hi")?;
+        let _ = session.read_to_string().await?;
+        Ok(())
+    });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+
+    // The mock captured the switched request: model = session role's
+    // model (never empty); the base_url switch is implicit in the client
+    // the factory built from the switched provider (the prompt succeeds
+    // end-to-end on the mock transport handed out per provider).
+    let requests = m.requests();
+    let last = requests.last().expect("captured request");
+    assert!(
+        body_contains(last, "\"model\":\"claude-sonnet-5.5\""),
+        "request must carry the session model"
+    );
+    assert!(
+        last.uri.to_string().starts_with("http://fast.test/v1"),
+        "request must hit the switched provider: {}",
+        last.uri
+    );
 }

@@ -32,15 +32,53 @@ buran-tui
 
 ## Configuration
 
-Global config at `~/.config/buran/config.toml`; project-level `buran.config.toml` layers on top (lists concatenate, `provider` merges field-wise). `BURAN_API_KEY` overrides any configured API key.
+Global config at `~/.config/buran/config.toml`; project-level `buran.config.toml` layers on top (lists concatenate; `[providers]`/`[models]` entries and `[roles]` fields are overridden per-key by the project file, ADR 0015). `BURAN_API_KEY` overrides any configured API key.
+
+### Providers, models, roles (ADR 0015)
+
+The LLM is configured as a small registry: **providers** are connection points, **models** are per-model parameter cards, **roles** pick which model serves which job. All endpoints are OpenAI-compatible.
+
+```toml
+# Connection points. A future `module` field will name a transport module.
+[providers.main]
+base_url = "https://openrouter.ai/api/v1"
+api_key_env = "OPENROUTER_API_KEY"     # or api_key = "sk-..."
+
+[providers.local]
+base_url = "http://localhost:11434/v1"
+api_key = "ollama"
+
+# Model cards (optional — a card only adds parameters).
+# Key is "<provider>/<model>"; unknown keys are a parse error.
+[models."main/anthropic/claude-sonnet-5.5"]
+context = "200k"                        # "128k"/"1m"/plain tokens
+temperature = 0.2
+max_tokens = 8192
+
+[models."local/qwen3:0.6b"]
+context = "32k"
+
+# Roles. `session` is required for `buran serve`; utility roles are
+# optional (unset = feature off, with the documented fallback).
+[roles]
+session       = "main/anthropic/claude-sonnet-5.5"
+title         = "local/qwen3:0.6b"      # session titles; falls back to first-message truncation
+summarizer    = "local/qwen3:0.6b"      # /compact summaries; falls back to the session model
+command_guard = "local/qwen3guard"      # reserved: config surface only in v1
+```
+
+Clients can switch the session provider at runtime over ACP `providers/set` (UNSTABLE extension in agent-client-protocol 5.3); `providers/list` exposes the registry.
+
+### Migrating to the registry (ADR 0015)
+
+The single-`[provider]` shape and the inline `[compaction.summarizer]` / `[subagents.provider]` tables were removed. A config that still contains them fails to parse with an error pointing here. Port by hand:
+
+- `[provider]` → `[providers.<name>]` (drop `name` and `model`; `context_window` becomes a `[models."<name>/<old-model>"]` card with `context`) plus `[roles] session = "<name>/<old-model>"`.
+- `[compaction.summarizer]` → add its endpoint as a provider if new, then `[roles] summarizer = "<provider>/<model>"`.
+- `[subagents.provider]` → `[subagents] model = "<provider>/<model>"`.
 
 ```toml
 # ~/.config/buran/config.toml
-[provider]
-base_url = "https://api.openai.com/v1"   # any OpenAI-compatible endpoint
-api_key = "sk-..."                        # or leave unset and export BURAN_API_KEY
-model = "gpt-4o-mini"
-context_window = 128000                   # optional: tokens; auto-compact threshold
 
 # Optional: permission policy for MCP tool calls (default "ask")
 [permissions]
@@ -55,6 +93,13 @@ reserve = 8192       # tokens kept under the window for replies + tools
 
 # Optional: extra skill directories
 skills_dirs = ["~/.buran/skills"]
+
+# Optional: TUI appearance. `theme` is the slug of a ratcn preset name
+# (lowercase, spaces/hyphens folded to underscores, e.g. `tokyo_night`,
+# `catppuccin_mocha`); an unknown name is a startup error listing every
+# valid slug. Unset selects the dark default.
+[tui]
+theme = "tokyo_night"
 ```
 
 ### MCP servers — `.mcp.json`
@@ -165,6 +210,8 @@ buran sessions export <id> [out]    # consolidated .atif.jsonl (trajectories doc
 
 Switching sessions live: **Ctrl-R** in buran-tui opens the session picker — sessions created in the current directory, newest first, titled by their first user message. `Enter` attaches via `loadSession`; the conversation replays into the view. Sessions from other directories are counted, not listed (they cannot be loaded here). A session's title is its first user message, whitespace-collapsed, capped at 80 characters.
 
+Input keys: `Enter` submits; `Alt+Enter` inserts a newline (multi-line prompts). Word editing follows readline: `Ctrl+W`, `Alt+Backspace`, and `Ctrl+Backspace` kill the previous word; `Ctrl+K` kills to the end of the line. Type `/` for the slash-command menu.
+
 Resume semantics: `serve` validates the id before the ACP channel opens; a client then attaches to the stored conversation via `session/loadSession` (cwd must match the session's recorded cwd), and the agent replays the stored conversation to the client as `session/update` notifications before the load response. A torn final line (crash mid-append) replays up to the last good line; unknown record types are skipped for forward compatibility.
 
 Compaction: `/compact [instructions]` summarizes the older half of the conversation into a summary; the LLM window becomes summary + kept tail instead of the full history. **Auto-compaction is on by default** (ADR 0006): after a turn, when the window estimate crosses `context_window − reserve` (default window 128k, reserve 8k), the same compaction runs silently and the client sees a `[auto-compacted N messages]` note. Set `[compaction] auto = false` to require the manual command.
@@ -179,6 +226,32 @@ api_key_env = "CHEAP_KEY"
 ```
 
 When a turn is cut by the provider's context limit (`finish_reason: length` with no tool calls — the model truncated mid-prose), buran recovers: one aggressive compaction (keeping 25% of the window) and one retry of the same prompt. A second cut is final — no recovery loops.
+
+## Multi-session mode (opt-in)
+
+```sh
+buran-tui --multi
+```
+
+`--multi` runs many parallel sessions in one TUI (ADR 0015, FleetView style). The TUI spawns **one** `buran serve --listen 127.0.0.1:<port>` hub; every session is a new ACP connection to it (per-connection MCP isolation preserved). The hub lives and dies with the TUI — close the TUI, the hub and all sessions go with it. Single-session mode (no flag) is unchanged.
+
+Two screens, switched by the top tab bar (`F2`) or `Esc`:
+
+- **Overview** — all live sessions grouped by project (the directory each session runs in). Rows carry status badges: `●` streaming, `⏸` permission pending, `✓` turn done, `…` starting, `!` error.
+- **Session** — the focused session's transcript; background text keeps buffering while you are elsewhere.
+
+Keymap (Overview):
+
+| Key | Action |
+|---|---|
+| `n` | New session: project path (prefilled with the TUI's cwd) + optional initial prompt; it starts in the background and Overview stays |
+| `↑`/`↓` or `k`/`j` | move the cursor |
+| `Space`/`Enter` | collapse/expand a project; Enter on a session focuses it |
+| `r` | rename the session (Enter commits, Esc cancels) |
+| `d` / `Del` | kill the session (Enter confirms, Esc cancels) |
+| `q` / `F10` | quit |
+
+Background sessions that ask for permission get the `⏸` badge — Enter the session to review the request. A hub-side rejection (e.g. an unwritable cwd) surfaces as an `!` error row, not a dropped attempt.
 
 ## ACP contract
 
@@ -265,6 +338,18 @@ Zed's `initialize` capabilities flow through the bridge into the hub's delegator
 ## HTTP: hclient
 
 All outbound HTTP goes through [hclient](https://github.com/GamePad64/hclient) — sans-io at the core, native transport (tokio + rustls), its own SSE decoding for streaming responses, and `hclient-mock` for tests. No reqwest, no hand-rolled SSE, no provider SDKs. The `--listen` server side is the official ACP HTTP transport crate, not a buran-built stack.
+
+## Shell tools: shell-mcp
+
+For shell execution, the recommended tool layer is [shell-mcp](crates/shell-mcp/README.md) — an external MCP server (like every buran tool) with four tools: `run_command`, `write_stdin`, `check_status`, `kill`. It keeps long-running commands queryable and applies no sandboxing; the perimeter stays client-side, so pair it with `[permissions] policy`:
+
+```json
+{
+  "mcpServers": {
+    "shell": { "command": "shell-mcp" }
+  }
+}
+```
 
 ## License
 

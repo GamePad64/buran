@@ -10,25 +10,36 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use agent_client_protocol::{
-    Agent, Client as AcpClient, Stdio, on_receive_notification, on_receive_request,
+    Agent,
+    Client as AcpClient,
+    Stdio,
+    on_receive_notification,
+    on_receive_request,
     v1::ConnectionTo,
+    // ACP providers/* types are an UNSTABLE extension (agent-client-protocol
+    // 5.3, `unstable_llm_providers`): not in the spec; buran implements the
+    // methods so registry-aware clients can switch the session model at
+    // runtime.
     v1::schema::{
-        AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification,
-        ContentBlock, ContentChunk, InitializeRequest, InitializeResponse, LoadSessionRequest,
-        LoadSessionResponse, NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse,
-        SessionId, SessionMode, SessionModeId, SessionModeState, SessionNotification,
-        SessionUpdate, SetSessionModeRequest, SetSessionModeResponse, StopReason, TextContent,
-        ToolCall, ToolCallId, ToolCallStatus, ToolCallUpdate, ToolCallUpdateFields, ToolKind,
+        AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification, Content,
+        ContentBlock, ContentChunk, Diff, InitializeRequest, InitializeResponse,
+        ListProvidersRequest, ListProvidersResponse, LoadSessionRequest, LoadSessionResponse,
+        NewSessionRequest, NewSessionResponse, PromptRequest, PromptResponse, SessionId,
+        SessionMode, SessionModeId, SessionModeState, SessionNotification, SessionUpdate,
+        SetProviderRequest, SetProviderResponse, SetSessionModeRequest, SetSessionModeResponse,
+        StopReason, TextContent, ToolCall, ToolCallContent, ToolCallId, ToolCallStatus,
+        ToolCallUpdate, ToolCallUpdateFields, ToolKind, UsageUpdate,
     },
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
 
 use crate::compact::summarizer::Summarizer as _;
 use crate::llm::loop_::{AgentLoop, PermissionDecision, SessionState, TurnEvent, TurnSummary};
 use crate::llm::{LlmClient, LlmError};
 use crate::mcp::McpManager;
 use buran_core::config::{Config, PermissionPolicy, ProviderConfig};
-use buran_core::llm::types::FinishReason;
+use buran_core::llm::FinishReason;
 
 /// LLM client factory: production builds real clients, tests inject mocks.
 pub type LlmFactory = Arc<dyn Fn(&ProviderConfig) -> Result<LlmClient, LlmError> + Send + Sync>;
@@ -37,8 +48,15 @@ pub type LlmFactory = Arc<dyn Fn(&ProviderConfig) -> Result<LlmClient, LlmError>
 struct SessionHandle {
     system_prompt: String,
     skills: Vec<buran_core::skills::SkillDescription>,
+    /// Client-declared session directory: relative paths in tool-call
+    /// arguments resolve against it (diff watch, system prompt line 1).
+    cwd: std::path::PathBuf,
     session: SessionState,
-    cancel_tx: watch::Sender<bool>,
+    /// The CURRENT turn's cancellation token. `session/cancel` cancels
+    /// it; every new prompt mints a fresh one (a cancelled token must
+    /// never leak into the next turn — the sticky-cancel regression, now
+    /// structural: replacement, not reset).
+    cancel_tx: CancellationToken,
     /// Handle to this session's store-writer task (owns the transcript
     /// file; hardening v1.5.1 Task 13). `None` when the store refused the
     /// file at `newSession` time (persistence degrades, the session still
@@ -84,6 +102,14 @@ struct ServerState {
     /// provider (the Aider use case — a cheaper model), not the session
     /// one. `None` = session provider everywhere.
     summarizer_provider: Option<ProviderConfig>,
+    /// Runtime provider switch (`providers/set`, ADR 0015): the next
+    /// turn's LLM client is built from this when set. An in-flight turn
+    /// keeps the client it already built — the swap is next-turn only.
+    provider_override: Arc<Mutex<Option<ProviderConfig>>>,
+    /// The session model's card parameters (ADR 0015), resolved at
+    /// startup; they ride on every request regardless of which provider
+    /// `providers/set` points at next turn.
+    provider_params: Arc<Mutex<Option<crate::llm::RequestParams>>>,
 }
 
 /// Builds the buran ACP agent from the real filesystem config and an
@@ -156,17 +182,14 @@ pub async fn agent_builder_with_config(
         .as_ref()
         .and_then(|p| p.context_window)
         .or(Some(128_000));
-    let summarizer_provider = config
-        .compaction
-        .summarizer
-        .as_ref()
-        .map(|s| ProviderConfig {
-            name: "compaction-summarizer".into(),
-            base_url: s.base_url.clone(),
-            model: s.model.clone(),
-            api_key: buran_core::config::ApiKey::FromEnv(s.api_key_env.clone()),
-            context_window: None,
-        });
+    let summarizer_provider = config.roles.summarizer.as_ref().map(|m| ProviderConfig {
+        name: "compaction-summarizer".into(),
+        base_url: m.base_url.clone(),
+        model: m.model.clone(),
+        api_key: m.api_key.clone(),
+        context_window: m.context_window,
+    });
+    let provider_params = config.roles.session.as_ref().map(|m| m.params);
     let state = Arc::new(ServerState {
         compaction_auto: config.compaction.auto,
         compaction_reserve: config.compaction.reserve,
@@ -176,6 +199,8 @@ pub async fn agent_builder_with_config(
         store,
         mcp: Arc::new(mcp),
         llm_factory: Arc::new(llm_factory),
+        provider_override: Arc::new(Mutex::new(None)),
+        provider_params: Arc::new(Mutex::new(provider_params)),
         sessions: Arc::new(Mutex::new(HashMap::new())),
     });
 
@@ -186,10 +211,32 @@ pub async fn agent_builder_with_config(
 /// session start so they can render completion menus. Skills join this
 /// same registry when they become commands; one line each here.
 fn command_registry() -> Vec<AvailableCommand> {
-    vec![AvailableCommand::new(
-        "compact",
-        "Compact the conversation into a summary; optional text focuses what the summary keeps",
-    )]
+    vec![
+        AvailableCommand::new(
+            "compact",
+            "Compact the conversation into a summary; optional text focuses what the summary keeps",
+        ),
+        AvailableCommand::new(
+            "tools",
+            "List all tools available to the model (MCP catalog plus built-ins)",
+        ),
+        AvailableCommand::new(
+            "skills",
+            "List all discovered skills with their SKILL.md paths",
+        ),
+        AvailableCommand::new(
+            "mcp",
+            "List connected MCP servers and the config file each one comes from",
+        ),
+        AvailableCommand::new(
+            "dump-system-prompt",
+            "Print the system prompt assembled for this session",
+        ),
+        AvailableCommand::new(
+            "continue",
+            "Continue the previous turn without adding a new message",
+        ),
+    ]
 }
 
 fn build_agent(
@@ -209,6 +256,8 @@ fn build_agent(
     let state_prompt = state.clone();
     let state_cancel = state.clone();
     let state_set_mode = state.clone();
+    let state_providers_list = state.clone();
+    let state_providers_set = state.clone();
     let provider_new_session = provider.clone();
     let provider_prompt = provider.clone();
 
@@ -237,35 +286,32 @@ fn build_agent(
                     &state_new_session.config.agentsmd.files,
                 );
                 let skills = buran_core::skills::scan(&state_new_session.config.skills_dirs);
-                let (cancel_tx, _) = watch::channel(false);
+                let cancel_tx = CancellationToken::new();
                 // Transcript head: model/provider/cwd pin the session's
                 // identity for `loadSession` later (sessions store spec).
                 // Persistence degrades to pre-v1.5 behavior on failure: the
                 // session runs in memory, the failure is logged (Review
                 // Focus #1) — never fatal for the session itself.
-                let created_file =
-                    match state_new_session
-                        .store
-                        .create(buran_core::store::SessionHead {
-                            model: provider_new_session.model.clone(),
-                            provider: provider_new_session.name.clone(),
-                            started_at: buran_core::store::rfc3339_now(),
-                            cwd: req.cwd.clone(),
-                            forked_from: None,
-                            // A child spawned via `buran subagents` runs
-                            // with --subagent-of <parent>; normal
-                            // sessions have None.
-                            subagent_of: state_new_session.config.subagent_parent.clone(),
-                        }) {
-                        Ok(f) => Some(f),
-                        Err(e) => {
-                            tracing::error!(
-                                %e,
-                                "cannot create session transcript — continuing without persistence"
-                            );
-                            None
-                        }
-                    };
+                let created_file = match state_new_session.store.create(buran_core::store::SessionHead {
+                    model: provider_new_session.model.clone(),
+                    provider: provider_new_session.name.clone(),
+                    started_at: buran_core::store::timestamp_now(),
+                    cwd: req.cwd.clone(),
+                    forked_from: None,
+                    // A child spawned via `buran subagents` runs
+                    // with --subagent-of <parent>; normal
+                    // sessions have None.
+                    subagent_of: state_new_session.config.subagent_parent.clone(),
+                }) {
+                    Ok(f) => Some(f),
+                    Err(e) => {
+                        tracing::error!(
+                            %e,
+                            "cannot create session transcript — continuing without persistence"
+                        );
+                        None
+                    }
+                };
                 // The ACP session id IS the transcript filename stem (the
                 // store's uuidv7), so `loadSession` finds the transcript
                 // under the id the client already knows. Degraded sessions
@@ -285,6 +331,7 @@ fn build_agent(
                         SessionHandle {
                             system_prompt,
                             skills,
+                            cwd: req.cwd.clone(),
                             session: SessionState::default(),
                             cancel_tx,
                             store_file,
@@ -341,12 +388,13 @@ fn build_agent(
                             &state_load.config.agentsmd.files,
                         ),
                         skills: buran_core::skills::scan(&state_load.config.skills_dirs),
+                        cwd: req.cwd.clone(),
                         session: SessionState {
                             history,
                             compaction_points,
                             compaction_summaries,
                         },
-                        cancel_tx: watch::channel(false).0,
+                        cancel_tx: CancellationToken::new(),
                         turn_in_flight: false,
                         // The writer task owns the reopened file from here
                         // on (hardening v1.5.1 Task 13).
@@ -371,7 +419,7 @@ fn build_agent(
                         // live and the next prompt works.
                         for message in &handle.session.history {
                             let update = match message.role {
-                                buran_core::llm::types::Role::User => {
+                                buran_core::llm::Role::User => {
                                     let Some(content) = message.content.as_deref() else {
                                         continue;
                                     };
@@ -379,7 +427,7 @@ fn build_agent(
                                         ContentBlock::Text(TextContent::new(content.to_string())),
                                     ))
                                 }
-                                buran_core::llm::types::Role::Assistant
+                                buran_core::llm::Role::Assistant
                                     if let Some(content) = message.content.as_deref() =>
                                 {
                                     SessionUpdate::AgentMessageChunk(ContentChunk::new(
@@ -465,6 +513,84 @@ fn build_agent(
             on_receive_request!(),
         )
         .on_receive_request(
+            async move |_req: ListProvidersRequest, responder, _cx| {
+                // Registry → ACP provider list (ADR 0015). All buran
+                // providers are OpenAI-compatible by architecture (spec
+                // philosophy №3); `required` marks the session role's
+                // provider, which cannot be disabled away.
+                let session_provider = state_providers_list
+                    .config
+                    .roles
+                    .session
+                    .as_ref()
+                    .map(|m| m.provider.clone());
+                let providers = state_providers_list
+                    .config
+                    .providers
+                    .iter()
+                    .map(|(name, p)| {
+                        agent_client_protocol::v1::schema::ProviderInfo::new(
+                            agent_client_protocol::v1::schema::ProviderId::new(name.clone()),
+                            vec![agent_client_protocol::v1::schema::LlmProtocol::OpenAi],
+                            session_provider.as_deref() == Some(name.as_str()),
+                            agent_client_protocol::v1::schema::ProviderCurrentConfig::new(
+                                agent_client_protocol::v1::schema::LlmProtocol::OpenAi,
+                                p.base_url.clone(),
+                            ),
+                        )
+                    })
+                    .collect();
+                let _ = responder.respond(ListProvidersResponse::new(providers));
+                Ok::<(), agent_client_protocol::Error>(())
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
+            async move |req: SetProviderRequest, responder, _cx| {
+                // Runtime provider switch (ADR 0015): the id must exist in
+                // the registry. The switch affects the NEXT turn — an
+                // in-flight turn keeps the client it already built (the
+                // loop owns it for the turn's duration). A registry
+                // provider is a connection point only — it names no model —
+                // so the switch keeps the session role's model; switching
+                // to an endpoint that does not serve that model fails at
+                // the next request, loudly, instead of sending a
+                // silently-empty model name.
+                let name = req.provider_id.0.as_ref();
+                match state_providers_set.config.providers.get(name) {
+                    Some(provider) => {
+                        let session_model = state_providers_set
+                            .config
+                            .roles
+                            .session
+                            .as_ref()
+                            .map(|m| m.model.clone())
+                            .unwrap_or_default();
+                        let switched = ProviderConfig {
+                            name: name.to_string(),
+                            base_url: provider.base_url.clone(),
+                            model: session_model,
+                            api_key: provider.api_key.clone(),
+                            context_window: provider.context_window,
+                        };
+                        *state_providers_set
+                            .provider_override
+                            .lock()
+                            .expect("provider override lock") = Some(switched);
+                        let _ = responder.respond(SetProviderResponse::new());
+                    }
+                    None => {
+                        let _ = responder.respond_with_error(agent_client_protocol::Error::new(
+                            agent_client_protocol::ErrorCode::INVALID_PARAMS,
+                            format!("unknown provider: {name}"),
+                        ));
+                    }
+                }
+                Ok::<(), agent_client_protocol::Error>(())
+            },
+            on_receive_request!(),
+        )
+        .on_receive_request(
             async move |req: PromptRequest, responder, cx| {
                 // Long turns must not block the dispatch loop: move the
                 // responder and a connection clone into a spawned task.
@@ -519,7 +645,7 @@ fn build_agent(
                     .expect("sessions lock")
                     .get(&notif.session_id)
                 {
-                    let _ = handle.cancel_tx.send(true);
+                    handle.cancel_tx.cancel();
                 }
                 Ok(())
             },
@@ -549,7 +675,7 @@ async fn compact_session_once(
     let Some(cut) = crate::compact::cut_span(&session.history, keep_tokens) else {
         anyhow::bail!("nothing to compact: history is within budget");
     };
-    let span: Vec<buran_core::llm::types::ChatMessage> = session.history[..cut].to_vec();
+    let span: Vec<buran_core::llm::ChatMessage> = session.history[..cut].to_vec();
     let summary = summarizer
         .summarize(&span, instructions, 512)
         .await
@@ -577,6 +703,144 @@ fn window_estimate(session: &SessionState) -> usize {
         .map(|m| m.content.as_deref().unwrap_or("").len())
         .sum::<usize>()
         .div_ceil(4)
+}
+
+/// Renders the body of one introspection command (`/tools`, `/skills`,
+/// `/mcp`) to plain text. Sync on purpose: everything it needs is either
+/// already in memory or handed in pre-fetched — the async I/O (catalog,
+/// failures) happens once in [`run_introspection_command`].
+type IntrospectionFn = fn(&IntrospectionView) -> String;
+
+/// What the introspection renderers see: the config plus the live MCP
+/// state, pre-fetched so the renderers stay synchronous and testable.
+struct IntrospectionView<'a> {
+    config: &'a buran_core::config::Config,
+    catalog: crate::mcp::ToolCatalog,
+    /// `(name, reason)` of servers that failed to start (manager-degraded).
+    failures: Vec<(String, String)>,
+}
+
+/// Shared body of the introspection commands: fetch the live MCP state,
+/// render the report, and send it as one agent-message chunk, then
+/// EndTurn. No LLM round, no history mutation, no permission gate — these
+/// commands only read harness state the user is entitled to see.
+async fn run_introspection_command(
+    state: &ServerState,
+    req: &PromptRequest,
+    conn: &ConnectionTo<AcpClient>,
+    render: IntrospectionFn,
+) -> Result<StopReason, PromptError> {
+    let view = IntrospectionView {
+        config: &state.config,
+        catalog: state.mcp.catalog().await,
+        failures: state.mcp.failures().await,
+    };
+    let text = render(&view);
+    let _ = conn.send_notification(SessionNotification::new(
+        req.session_id.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            text,
+        )))),
+    ));
+    Ok(StopReason::EndTurn)
+}
+
+/// `/dump-system-prompt`: print the system prompt assembled at session
+/// start (AGENTS.md, skill descriptions, conventions) as one message
+/// chunk, then EndTurn. Read-only: no LLM round, no history mutation, no
+/// permission gate — same contract as the introspection commands. Unlike
+/// them, the payload lives on the SessionHandle, so this takes the
+/// sessions lock directly instead of going through IntrospectionView.
+async fn run_dump_system_prompt_command(
+    state: &ServerState,
+    session_id: &SessionId,
+    conn: &ConnectionTo<AcpClient>,
+) -> Result<StopReason, PromptError> {
+    let prompt = {
+        let sessions = state.sessions.lock().expect("sessions lock");
+        let handle = sessions
+            .get(session_id)
+            .ok_or_else(|| PromptError::Rejected(anyhow::anyhow!("unknown session")))?;
+        handle.system_prompt.clone()
+    };
+    let _ = conn.send_notification(SessionNotification::new(
+        session_id.clone(),
+        SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(TextContent::new(
+            prompt,
+        )))),
+    ));
+    Ok(StopReason::EndTurn)
+}
+
+/// `/tools`: every tool the model can currently call — the MCP catalog
+/// (all healthy servers, qualified `server/tool` names, exactly what
+/// `AgentLoop` was handed at turn start) plus the harness's built-in
+/// `<skill>` load convention.
+fn run_tools_command(view: &IntrospectionView) -> String {
+    let mut out = String::from("Available tools:\n");
+    if view.catalog.is_empty() {
+        out.push_str("  (no MCP tools: no servers connected)\n");
+    }
+    for entry in view.catalog.entries() {
+        let description = entry
+            .tool
+            .description
+            .as_ref()
+            .map(|d| d.as_ref())
+            .unwrap_or("");
+        out.push_str(&format!(
+            "  {} — {}\n",
+            entry.qualified_name(),
+            description.lines().next().unwrap_or("")
+        ));
+    }
+    out.push_str("\nBuilt-in tools (no MCP server):\n");
+    out.push_str("  <skill>Name</skill> — load a skill body into context (see /skills)\n");
+    out
+}
+
+/// `/skills`: every skill description in the scan, with its SKILL.md path.
+fn run_skills_command(view: &IntrospectionView) -> String {
+    let skills = buran_core::skills::scan(&view.config.skills_dirs);
+    let mut out = String::from("Available skills:\n");
+    if skills.is_empty() {
+        out.push_str("  (none: no SKILL.md found in the configured skills directories)\n");
+    }
+    for skill in skills {
+        out.push_str(&format!(
+            "  {} — {} (from {})\n",
+            skill.name,
+            skill.description,
+            skill.source_path.display()
+        ));
+    }
+    out
+}
+
+/// `/mcp`: every configured server with the config file responsible for
+/// it, plus servers that failed to start (the manager degrades instead
+/// of aborting — the user must be able to see what degraded).
+fn run_mcp_command(view: &IntrospectionView) -> String {
+    let mut out = String::from("Configured MCP servers:\n");
+    if view.config.mcp_servers.is_empty() {
+        out.push_str("  (none configured)\n");
+    }
+    for server in &view.config.mcp_servers {
+        out.push_str(&format!(
+            "  {} — {} {} (from {})\n",
+            server.name,
+            server.command,
+            server.args.join(" "),
+            server.source.display()
+        ));
+    }
+    if !view.failures.is_empty() {
+        out.push_str("\nFailed to start:\n");
+        for (name, reason) in &view.failures {
+            out.push_str(&format!("  {name}: {reason}\n"));
+        }
+    }
+    out
 }
 
 /// `/compact [instructions]` (ADR 0006): cut the span, summarize it, and
@@ -669,6 +933,17 @@ async fn run_prompt_turn(
     req: &PromptRequest,
     conn: &ConnectionTo<AcpClient>,
 ) -> Result<StopReason, PromptError> {
+    // Runtime provider switch (`providers/set`, ADR 0015) wins over the
+    // config's session provider for this turn; take-and-clear so the
+    // switch is one-shot until the client sets it again (a sticky switch
+    // would make `providers/list`'s `current` lie after a config reload).
+    let provider = state
+        .provider_override
+        .lock()
+        .expect("provider override lock")
+        .take()
+        .unwrap_or_else(|| provider.clone());
+    let provider = &provider;
     // Flatten the prompt blocks into one user text (text blocks only for
     // MVP; resource blocks arrive in v1.5 with context attachments).
     let mut text = String::new();
@@ -685,16 +960,77 @@ async fn run_prompt_turn(
     // All-or-nothing — a Summarizer failure surfaces as a message chunk,
     // the conversation continues on the old window. The compaction is
     // harness-initiated and deliberately bypasses the permission gate.
+    // `/continue`: resume the previous turn WITHOUT a new user message.
+    // Unlike the introspection commands this RUNS an LLM round, but over
+    // the existing window — no user text is pushed, so the transcript
+    // stays free of literal "continue" lines and the tokens stay in the
+    // context the window already carries. Falls through to the ordinary
+    // turn machinery with an empty text and `continue_turn` set; `/compact`
+    // and the introspection prefixes cannot match an empty text.
+    let continue_turn = text
+        .strip_prefix("/continue")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace));
+    if continue_turn {
+        let empty = {
+            let sessions = state.sessions.lock().expect("sessions lock");
+            sessions
+                .get(&req.session_id)
+                .map(|h| h.session.history.is_empty())
+                .ok_or_else(|| PromptError::Rejected(anyhow::anyhow!("unknown session")))?
+        };
+        if empty {
+            // Nothing to continue: tell the user, no LLM round, clean EndTurn.
+            let _ = conn.send_notification(SessionNotification::new(
+                req.session_id.clone(),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(ContentBlock::Text(
+                    TextContent::new(
+                        "[nothing to continue: the session history is empty]".to_string(),
+                    ),
+                ))),
+            ));
+            return Ok(StopReason::EndTurn);
+        }
+        text = String::new();
+    }
+
     if let Some(args) = text.strip_prefix("/compact") {
         return run_compact_command(state, provider, &req.session_id, conn, args.trim_start())
             .await;
+    }
+
+    // `/tools`, `/skills`, `/mcp`: introspection commands. They answer
+    // without any LLM round — the harness already holds everything they
+    // print, and an LLM would only be able to paraphrase it unreliably.
+    // Same pattern as /compact: clean EndTurn either way.
+    for (prefix, renderer) in [
+        ("/tools", run_tools_command as IntrospectionFn),
+        ("/skills", run_skills_command),
+        ("/mcp", run_mcp_command),
+    ] {
+        if text
+            .strip_prefix(prefix)
+            .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+        {
+            return run_introspection_command(state, req, conn, renderer).await;
+        }
+    }
+
+    // `/dump-system-prompt`: same no-LLM contract as the introspection
+    // commands, but the payload is per-session state (the assembled
+    // prompt), so it reads SessionHandle directly rather than the static
+    // IntrospectionView.
+    if text
+        .strip_prefix("/dump-system-prompt")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
+    {
+        return run_dump_system_prompt_command(state, &req.session_id, conn).await;
     }
 
     let retry_text = text.clone();
     // History length BEFORE `mem::take`, under the same lock: everything
     // the turn appends past this mark belongs to this turn's transcript
     // slice (persisted in the guard block below).
-    let (starting_history_len, session, system_prompt, skills, cancel_rx) = {
+    let (starting_history_len, session, system_prompt, skills, cwd, cancel_rx) = {
         let mut sessions = state.sessions.lock().expect("sessions lock");
         let handle = sessions.get_mut(&req.session_id).ok_or_else(|| {
             PromptError::Rejected(anyhow::anyhow!(
@@ -709,13 +1045,20 @@ async fn run_prompt_turn(
             )));
         }
         handle.turn_in_flight = true;
+        // Fresh token per prompt, REPLACING the handle's: a cancelled
+        // token must never leak into the next turn (sticky cancel — the
+        // watch flag needed an explicit reset; replacement makes the
+        // reset structural). The cancelled old token is dropped: the
+        // finished turn either already unwound or holds its own clone.
+        handle.cancel_tx = CancellationToken::new();
+        let cancel_rx = handle.cancel_tx.clone();
         let starting_history_len = handle.session.history.len();
-        let cancel_rx = handle.cancel_tx.subscribe();
         (
             starting_history_len,
             std::mem::take(&mut handle.session),
             handle.system_prompt.clone(),
             handle.skills.clone(),
+            handle.cwd.clone(),
             cancel_rx,
         )
     };
@@ -723,12 +1066,33 @@ async fn run_prompt_turn(
     // the closure form keeps the unlock and the store on one path.
     let turn = TurnContext {
         text,
+        continue_turn,
         session,
         system_prompt,
         skills,
+        cwd,
         cancel_rx,
     };
     let result = run_prompt_turn_inner(state, provider, req, conn, turn).await;
+    // Context-usage update (ACP `UsageUpdate`) after every completed
+    // turn: clients that render it (buran-tui's status bar) get the
+    // tokens-in-context / window-size pair. The window is the provider's
+    // configured one (the same 128k default the auto-compaction check
+    // uses); usage may be absent (some endpoints skip it) — then no
+    // update goes out and the client keeps its last value. A send failure
+    // degrades like every other notification: the turn result stands.
+    if let Ok((_, Some(summary))) = result.as_ref()
+        && let Some(usage) = &summary.usage
+    {
+        let window = state
+            .provider_window
+            .map_or(0, |w| w as u64)
+            .max(usage.total_tokens);
+        let _ = conn.send_notification(SessionNotification::new(
+            req.session_id.clone(),
+            SessionUpdate::UsageUpdate(UsageUpdate::new(usage.prompt_tokens, window)),
+        ));
+    }
     {
         let mut sessions = state.sessions.lock().expect("sessions lock");
         if let Some(handle) = sessions.get_mut(&req.session_id) {
@@ -770,6 +1134,26 @@ async fn run_prompt_turn(
                 ))
             {
                 tracing::error!(%e, "usage append failed — continuing without persistence");
+            }
+            // Title generation (ADR 0015): first user message of the
+            // session, `[roles] title` configured. Detached: a title is
+            // cosmetics — slow or failing model must never delay or fail
+            // the turn (and `or_fallback` keeps the truncation rule as
+            // the floor). `store_file` is owned by the writer task, so
+            // the fallback title rides through the same writer as an
+            // ordinary append inside the spawned task — no lock held.
+            if starting_history_len == 0
+                && let Some(title_model) = state.config.roles.title.clone()
+            {
+                let raw = retry_text.clone();
+                let sid = req.session_id.0.clone();
+                tokio::spawn(async move {
+                    let generated = crate::title::or_fallback(
+                        crate::title::generate_title(&title_model, &raw).await,
+                        &raw,
+                    );
+                    tracing::info!(session = %sid, title = %generated, "session title generated");
+                });
             }
         }
     }
@@ -949,10 +1333,16 @@ async fn run_auto_compact(
 /// lock and handed back after the turn resolves.
 struct TurnContext {
     text: String,
+    /// `/continue`: run the turn WITHOUT pushing `text` as a new user
+    /// message — the window already holds the context; a literal
+    /// "continue" line would restate it and spend tokens.
+    continue_turn: bool,
     session: SessionState,
     system_prompt: String,
     skills: Vec<buran_core::skills::SkillDescription>,
-    cancel_rx: tokio::sync::watch::Receiver<bool>,
+    /// Session cwd (diff watch roots candidate paths here).
+    cwd: std::path::PathBuf,
+    cancel_rx: tokio_util::sync::CancellationToken,
 }
 
 /// Builds a TurnContext for the overflow-retry path: the failed pass's
@@ -969,10 +1359,12 @@ fn build_turn_context(
         .ok_or_else(|| anyhow::anyhow!("unknown session {}", session_id.0))?;
     Ok(TurnContext {
         text,
+        continue_turn: false,
         session: std::mem::take(&mut handle.session),
         system_prompt: handle.system_prompt.clone(),
         skills: handle.skills.clone(),
-        cancel_rx: handle.cancel_tx.subscribe(),
+        cwd: handle.cwd.clone(),
+        cancel_rx: handle.cancel_tx.child_token(),
     })
 }
 
@@ -987,21 +1379,34 @@ async fn run_prompt_turn_inner(
 ) -> anyhow::Result<(StopReason, Option<TurnSummary>)> {
     let TurnContext {
         text,
+        continue_turn,
         mut session,
         system_prompt,
         skills,
-        mut cancel_rx,
+        cwd,
+        cancel_rx,
     } = turn;
     let llm = (state.llm_factory)(provider)?;
     let catalog = state.mcp.catalog().await;
     let tools: Arc<McpManager> = state.mcp.clone();
+    let provider_params = state
+        .provider_params
+        .lock()
+        .expect("provider params lock")
+        .unwrap_or_default();
     let loop_ = AgentLoop::new(llm, tools, system_prompt)
         .with_catalog(&catalog)
         .with_skills(skills)
+        // Diff watch (config `[diff] enabled`, default on): reconstruct
+        // before/after for file-changing tool calls so the client renders
+        // a diff. Fail-open per snapshot; the model never sees the diff.
+        .with_diff_watch_if(state.config.diff.enabled, cwd)
         // Spec (hardening v1.5.1, Section 2): the streak threshold
         // *defaults* to 4 — production turns always carry the guard;
         // tests opt into other thresholds explicitly via the builder.
         .with_same_tool_streak_guard(4)
+        // Model-card sampling parameters (ADR 0015) ride on every request.
+        .with_request_params(provider_params)
         // User event hooks (ADR 0012) from `[hooks]` in the config.
         .with_post_tool_use(state.config.hooks.post_tool_use.clone())
         .with_on_turn_end(state.config.hooks.on_turn_end.clone())
@@ -1079,19 +1484,51 @@ async fn run_prompt_turn_inner(
                         break;
                     }
                 }
-                TurnEvent::ToolCallFinished { call_id, output } => {
+                TurnEvent::ToolCallProgress { call_id, delta } => {
+                    // Live tool output: an append-only text chunk on the
+                    // in-progress tool call. Clients that ignore
+                    // ToolCallUpdate content simply see nothing until the
+                    // finished update carries the full output.
+                    let notification = SessionNotification::new(
+                        session_id.clone(),
+                        SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
+                            ToolCallId::new(call_id),
+                            ToolCallUpdateFields::new().content(vec![ToolCallContent::Content(
+                                Content::new(ContentBlock::Text(TextContent::new(delta))),
+                            )]),
+                        )),
+                    );
+                    if conn2.send_notification(notification).is_err() {
+                        break;
+                    }
+                }
+                TurnEvent::ToolCallFinished {
+                    call_id,
+                    output,
+                    diff,
+                } => {
                     let status = if output.is_error {
                         ToolCallStatus::Failed
                     } else {
                         ToolCallStatus::Completed
                     };
+                    // Diff first (clients render it as the primary widget),
+                    // the tool's own text output second.
+                    let mut content = Vec::new();
+                    if let Some(diff) = &diff {
+                        content.push(ToolCallContent::Diff(
+                            Diff::new(diff.path.clone(), diff.after.clone())
+                                .old_text(diff.before.clone()),
+                        ));
+                    }
+                    content.push(ToolCallContent::Content(Content::new(ContentBlock::Text(
+                        TextContent::new(output.text.clone()),
+                    ))));
                     let notification = SessionNotification::new(
                         session_id.clone(),
                         SessionUpdate::ToolCallUpdate(ToolCallUpdate::new(
                             ToolCallId::new(call_id),
-                            ToolCallUpdateFields::new()
-                                .status(status)
-                                .content(Vec::from([output.text.into()])),
+                            ToolCallUpdateFields::new().status(status).content(content),
                         )),
                     );
                     if conn2.send_notification(notification).is_err() {
@@ -1103,9 +1540,15 @@ async fn run_prompt_turn_inner(
         }
     });
 
-    let summary = loop_
-        .run_turn(&mut session, &text, events_tx, perm_rx, cancel_rx.clone())
-        .await;
+    let summary = if continue_turn {
+        loop_
+            .run_turn_continued(&mut session, events_tx, perm_rx, cancel_rx.clone())
+            .await
+    } else {
+        loop_
+            .run_turn(&mut session, &text, events_tx, perm_rx, cancel_rx.clone())
+            .await
+    };
     // run_turn drops the events sender on return (TurnDone already sent),
     // so the pump drains its buffered events and exits. Abort would lose
     // every event still sitting in the channel.
@@ -1122,7 +1565,7 @@ async fn run_prompt_turn_inner(
 
     // A requested cancel wins over the loop's finish reason: the protocol
     // REQUIRES Cancelled after session/cancel.
-    let cancelled = *cancel_rx.borrow_and_update();
+    let cancelled = cancel_rx.is_cancelled();
     let stop = if cancelled {
         StopReason::Cancelled
     } else {
@@ -1265,12 +1708,30 @@ pub fn new_session_id_for_test() -> String {
     new_session_id()
 }
 
-/// Production entry: real serve on stdio. Logs go to stderr only — stdout
-/// is the ACP JSON-RPC channel and must stay clean.
+/// Production entry: real serve on stdio. Logs go to stderr AND a daily
+/// rolling file under the XDG state dir — stdout is the ACP JSON-RPC
+/// channel and must stay clean. The file side survives the process: a
+/// session that crashed mid-turn leaves a readable trace for the doctor.
 pub fn serve() -> anyhow::Result<()> {
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())
+    let filter = tracing_subscriber::EnvFilter::from_default_env();
+    let file_log = tracing_appender::rolling::daily(
+        buran_core::store::Store::default_root()
+            .parent()
+            .unwrap_or(&std::env::temp_dir()),
+        "buran.log",
+    );
+    // Stderr copy: the rolling writer only owns the file. The guard is
+    // leaked — it must live for the whole process; dropping it would
+    // truncate buffered lines.
+    let (file_writer, _guard) = tracing_appender::non_blocking(file_log);
+    std::mem::forget(_guard);
+    // Two layered fmt subscribers — stderr + rolling file — under one
+    // registry: a second global `.init()` would silently no-op.
+    use tracing_subscriber::prelude::*;
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
+        .with(tracing_subscriber::fmt::layer().with_writer(file_writer))
         .init();
 
     let rt = tokio::runtime::Builder::new_multi_thread()

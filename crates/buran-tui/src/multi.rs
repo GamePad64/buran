@@ -1,0 +1,661 @@
+//! Multi-session mode (plan Task 7, ADR 0016): the second event loop
+//! behind `--multi`. Spawns the TUI-owned hub, runs N session actors
+//! over it, renders the two screens (Overview / Session) with the tab
+//! bar, and enforces the single-modal permission policy (Review Focus
+//! #2): a background session's question never opens a modal — it
+//! badges; the modal opens when the user focuses that session.
+//!
+//! Scope note: `n` (new session), `r` (rename) and kill-confirm land
+//! in Tasks 8–9 — this loop is the navigation/status/permission
+//! skeleton they plug into.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+
+use ratatui::Terminal;
+use ratatui::backend::CrosstermBackend;
+use ratatui::crossterm::event::{Event, KeyCode, KeyEvent};
+use ratatui::layout::{Constraint, Layout};
+use tokio::sync::mpsc;
+
+use crate::hub::HubProcess;
+use crate::manager::{SessionManager, SessionStatus};
+use crate::overview::{
+    RowKind, TabBar, TabInfo, TabKind, layout_overview, render_overview, render_tab_bar,
+};
+use crate::session_actor::ActorEvent;
+
+/// Which screen the user is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Screen {
+    Overview,
+    Session(usize),
+}
+
+enum MultiStep {
+    Quit,
+    Continue,
+}
+
+/// Everything view-side the loop owns. Sessions' data lives in the
+/// manager; this is cursor + screen + view buffers only.
+struct MultiApp {
+    screen: Screen,
+    cursor: usize,
+    collapsed: HashSet<PathBuf>,
+    /// Background transcripts: text buffered while the user is on
+    /// another screen. `Screen::Session(i)` renders from here.
+    transcripts: std::collections::HashMap<usize, Vec<String>>,
+    /// `n` overlay while open.
+    new_overlay: Option<NewOverlay>,
+    /// A submitted (cwd, prompt) waiting for the loop to start it —
+    /// key handling is sync, `start_session` is async.
+    pending_start: Option<(PathBuf, Option<String>)>,
+    /// Kill confirmation modal while open.
+    confirm_kill: Option<ConfirmKill>,
+    /// Inline rename input while open.
+    rename_input: Option<RenameInput>,
+    /// A confirmed kill deferred to the loop (async).
+    pending_kill: Option<usize>,
+    /// The Session view's single-line input (the focused session's
+    /// prompt). Cleared on submit.
+    input: String,
+}
+
+/// The `n` overlay: project path + optional initial prompt.
+#[derive(Debug, Clone)]
+pub struct NewOverlay {
+    pub cwd: PathBuf,
+    pub prompt: String,
+    /// 0 = cwd, 1 = prompt.
+    pub field: usize,
+}
+
+/// What one overlay key press means to the caller.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum OverlayAction {
+    /// Enter: start this session (prompt None when empty).
+    Submit {
+        cwd: PathBuf,
+        prompt: Option<String>,
+    },
+    /// Esc: forget it.
+    Cancel,
+    /// Just an edit; keep going.
+    Edit,
+}
+
+impl NewOverlay {
+    pub fn new(cwd: PathBuf) -> Self {
+        Self {
+            cwd,
+            prompt: String::new(),
+            field: 0,
+        }
+    }
+
+    /// Applies one key. Enter/Ctrl-char edits are cwd-field no-ops for
+    /// now (the path is prefilled; per-char path editing lands with the
+    /// line-editor wiring if a workflow asks for it).
+    pub fn on_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> OverlayAction {
+        use ratatui::crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Esc => OverlayAction::Cancel,
+            KeyCode::Enter => OverlayAction::Submit {
+                cwd: self.cwd.clone(),
+                prompt: (!self.prompt.is_empty()).then_some(self.prompt.clone()),
+            },
+            KeyCode::Tab => {
+                self.field = (self.field + 1) % 2;
+                OverlayAction::Edit
+            }
+            KeyCode::Char(c) => {
+                if self.field == 1 {
+                    self.prompt.push(c);
+                }
+                OverlayAction::Edit
+            }
+            KeyCode::Backspace => {
+                if self.field == 1 {
+                    self.prompt.pop();
+                }
+                OverlayAction::Edit
+            }
+            _ => OverlayAction::Edit,
+        }
+    }
+}
+
+pub async fn run_multi(
+    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    agent_command: &str,
+) -> anyhow::Result<()> {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
+    let hub = HubProcess::spawn(agent_command, &home).await?;
+    let base = hub.base_url();
+    let mut manager = SessionManager::new(hub).await?;
+    let mut app = MultiApp {
+        screen: Screen::Overview,
+        cursor: 0,
+        collapsed: HashSet::new(),
+        transcripts: Default::default(),
+        new_overlay: None,
+        pending_start: None,
+        confirm_kill: None,
+        rename_input: None,
+        pending_kill: None,
+        input: String::new(),
+    };
+    let (key_tx, mut key_rx) = mpsc::channel::<Event>(32);
+    spawn_key_reader(key_tx);
+    let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
+    // Session dialing seam: production start_session creates its own
+    // transport per session against the hub base URL.
+    manager.set_hub_base(base);
+
+    loop {
+        let entries = manager.entries();
+        let groups = manager.groups_by_project();
+        let rows = layout_overview(&entries, &groups, &app.collapsed);
+        let tabs: Vec<TabInfo> = entries
+            .iter()
+            .map(|e| TabInfo {
+                // Title, then the hub-minted id — never a static
+                // "(starting)": a titleless session must not render a
+                // label that looks permanently stuck (the exact report
+                // that opened this fix).
+                label: e
+                    .title
+                    .clone()
+                    .or_else(|| e.id.clone())
+                    .unwrap_or_else(|| "(starting)".into()),
+                status: e.status.clone(),
+                kind: TabKind::Session,
+            })
+            .collect();
+        let active = match app.screen {
+            Screen::Overview => 0,
+            Screen::Session(i) => i + 1,
+        };
+        let tab_bar = TabBar {
+            tabs,
+            active,
+            project: cwd.to_string_lossy().into_owned(),
+        };
+
+        terminal
+            .draw(|frame| {
+                let [bar, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)])
+                    .areas(frame.area());
+                render_tab_bar(frame, bar, &tab_bar);
+                match app.screen {
+                    Screen::Overview => {
+                        render_overview(frame, body, &rows, app.cursor, &cwd.to_string_lossy())
+                    }
+                    Screen::Session(i) => render_session_view(frame, body, &manager, i, &app),
+                }
+                if let Some(draft) = &app.new_overlay {
+                    render_new_overlay(frame, frame.area(), draft);
+                }
+                if let Some(kill) = &app.confirm_kill {
+                    render_confirm_kill(frame, frame.area(), kill);
+                }
+                if let Some(rename) = &app.rename_input {
+                    render_rename_input(frame, frame.area(), rename);
+                }
+            })
+            .ok();
+
+        // A submitted overlay: start the session (async work the sync key
+        // handler deferred here). Stays on Overview: the FleetView
+        // pattern — launch, then move on.
+        if let Some((cwd, prompt)) = app.pending_start.take() {
+            manager.start_session(cwd, prompt).await?;
+        }
+        if let Some(i) = app.pending_kill.take() {
+            manager.kill(i).await;
+            // Indexes shifted below `i`: re-key the view buffers so no
+            // session renders a dead neighbour's transcript (review
+            // finding #4). Stale events for killed indexes are dropped
+            // by the manager.
+            let rekeyed: std::collections::HashMap<usize, Vec<String>> = app
+                .transcripts
+                .drain()
+                .filter_map(|(k, v)| {
+                    let nk = if k == i {
+                        None
+                    } else if k > i {
+                        Some(k - 1)
+                    } else {
+                        Some(k)
+                    };
+                    nk.map(|k| (k, v))
+                })
+                .collect();
+            app.transcripts = rekeyed;
+            // The cursor may point past the (shorter) list now.
+            app.cursor = app.cursor.saturating_sub(1);
+        }
+
+        let step = tokio::select! {
+            event = key_rx.recv() => match event {
+                Some(Event::Key(key)) => {
+                    // The overlay owns the keyboard while open.
+                    if let Some(draft) = &mut app.new_overlay {
+                        match draft.on_key(key) {
+                            OverlayAction::Submit { cwd, prompt } => {
+                                app.new_overlay = None;
+                                app.pending_start = Some((cwd, prompt));
+                            }
+                            OverlayAction::Cancel => app.new_overlay = None,
+                            OverlayAction::Edit => {}
+                        }
+                        MultiStep::Continue
+                    } else if let Screen::Session(i) = app.screen {
+                        // Session view: the input line owns typing; Enter
+                        // submits the turn, Esc/F2 still leave.
+                        match key.code {
+                            KeyCode::Esc => {
+                                app.screen = Screen::Overview;
+                                MultiStep::Continue
+                            }
+                            KeyCode::F(2) => {
+                                app.screen = Screen::Overview;
+                                MultiStep::Continue
+                            }
+                            KeyCode::Enter => {
+                                let text = std::mem::take(&mut app.input);
+                                if !text.is_empty() {
+                                    manager.prompt(i, &text);
+                                }
+                                MultiStep::Continue
+                            }
+                            KeyCode::Backspace => {
+                                app.input.pop();
+                                MultiStep::Continue
+                            }
+                            KeyCode::Char(c) => {
+                                app.input.push(c);
+                                MultiStep::Continue
+                            }
+                            _ => MultiStep::Continue,
+                        }
+                    } else {
+                        on_key(&mut app, &mut manager, key)
+                    }
+                }
+                Some(_) => MultiStep::Continue,
+                None => MultiStep::Quit,
+            },
+            tagged = manager.poll_event() => match tagged {
+                Some((index, ActorEvent::Client(evt))) => {
+                    ingest_client_event(&mut app, index, evt);
+                    MultiStep::Continue
+                }
+                Some(_) => MultiStep::Continue,
+                None => MultiStep::Quit,
+            },
+        };
+
+        match step {
+            MultiStep::Quit => break,
+            MultiStep::Continue => {}
+        }
+    }
+    manager.shutdown().await;
+    Ok(())
+}
+
+/// Session screen: buffered transcript (background text included) plus
+/// a status line. Input wiring lands in Task 8.
+fn render_session_view(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    manager: &SessionManager,
+    index: usize,
+    app: &MultiApp,
+) {
+    let entries = manager.entries();
+    let Some(entry) = entries.get(index) else {
+        return;
+    };
+    let title = entry.title.clone().unwrap_or_else(|| "(starting)".into());
+    let mut lines = vec![ratatui::text::Line::from(format!("── {title} ──"))];
+    if let Some(buf) = app.transcripts.get(&index) {
+        for chunk in buf {
+            for l in chunk.lines() {
+                lines.push(ratatui::text::Line::from(l.to_string()));
+            }
+        }
+    }
+    lines.push(ratatui::text::Line::from(""));
+    let status_line = match &entry.status {
+        SessionStatus::AwaitingPermission => "⏸ permission pending — Enter reviews it",
+        SessionStatus::TurnDone => "✓ turn done",
+        _ => "",
+    };
+    if !status_line.is_empty() {
+        lines.push(ratatui::text::Line::from(status_line));
+    }
+    frame.render_widget(ratatui::widgets::Paragraph::new(lines), area);
+    // Input line pinned to the bottom row: type a prompt, Enter sends.
+    let input_area = ratatui::layout::Rect {
+        y: area.bottom().saturating_sub(1),
+        height: 1,
+        ..area
+    };
+    frame.render_widget(
+        ratatui::widgets::Paragraph::new(format!("❯ {}", app.input)),
+        input_area,
+    );
+}
+
+/// Ingests one client event: text buffers to the per-session transcript.
+/// A Question never opens a modal here — the manager's AwaitingPermission
+/// badge + the Enter-to-review path carry it (Review Focus #2).
+fn ingest_client_event(app: &mut MultiApp, index: usize, evt: crate::acp_client::ClientEvent) {
+    use crate::acp_client::ClientEvent;
+    if let ClientEvent::Text(t) = evt {
+        app.transcripts.entry(index).or_default().push(t);
+    }
+}
+
+/// Keymap: Overview navigation; Enter into a session; Esc/F2 back;
+/// q/F10 quit; n/r/k manage the cursor's session.
+fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> MultiStep {
+    // Kill-confirm and rename own the keyboard while open.
+    if let Some(kill) = &mut app.confirm_kill {
+        match kill.on_key(key) {
+            ConfirmOutcome::Kill(i) => {
+                app.confirm_kill = None;
+                // The async kill is deferred to the loop, same as start.
+                app.pending_kill = Some(i);
+                return MultiStep::Continue;
+            }
+            ConfirmOutcome::Cancel => {
+                app.confirm_kill = None;
+                return MultiStep::Continue;
+            }
+            ConfirmOutcome::Pending => return MultiStep::Continue,
+        }
+    }
+    if let Some(rename) = &mut app.rename_input {
+        match rename.on_key(key) {
+            RenameOutcome::Commit { index, title } => {
+                app.rename_input = None;
+                manager.rename(index, title);
+                return MultiStep::Continue;
+            }
+            RenameOutcome::Cancel => {
+                app.rename_input = None;
+                return MultiStep::Continue;
+            }
+            RenameOutcome::Pending => return MultiStep::Continue,
+        }
+    }
+    match app.screen {
+        Screen::Overview => match key.code {
+            KeyCode::Char('q') | KeyCode::F(10) => MultiStep::Quit,
+            KeyCode::Char('n') => {
+                app.new_overlay = Some(NewOverlay::new(
+                    std::env::current_dir().unwrap_or_else(|_| ".".into()),
+                ));
+                MultiStep::Continue
+            }
+            KeyCode::Char('r') => {
+                if let Some(i) = cursor_session_index(app, manager) {
+                    let title = manager
+                        .entries()
+                        .get(i)
+                        .and_then(|e| e.title.clone())
+                        .unwrap_or_else(String::new);
+                    app.rename_input = Some(RenameInput::new(i, &title));
+                }
+                MultiStep::Continue
+            }
+            KeyCode::Char('d') | KeyCode::Delete => {
+                if let Some(i) = cursor_session_index(app, manager) {
+                    app.confirm_kill = Some(ConfirmKill::new(i));
+                }
+                MultiStep::Continue
+            }
+            KeyCode::Down | KeyCode::Char('j') => {
+                app.cursor = (app.cursor + 1).min(cursor_max(app, manager));
+                MultiStep::Continue
+            }
+            KeyCode::Up | KeyCode::Char('k') => {
+                app.cursor = app.cursor.saturating_sub(1);
+                MultiStep::Continue
+            }
+            KeyCode::Char(' ') | KeyCode::Enter => {
+                toggle_or_enter(app, manager);
+                MultiStep::Continue
+            }
+            _ => MultiStep::Continue,
+        },
+        Screen::Session(i) => match key.code {
+            KeyCode::F(2) | KeyCode::Esc => {
+                app.screen = Screen::Overview;
+                MultiStep::Continue
+            }
+            KeyCode::Enter
+                if manager
+                    .entries()
+                    .get(i)
+                    .map(|e| e.status == SessionStatus::AwaitingPermission)
+                    == Some(true) =>
+            {
+                // Review path: focusing clears the badge; the actor's
+                // question surfaces through the UI in Task 8's modal.
+                manager.set_focused(Some(i));
+                MultiStep::Continue
+            }
+            _ => MultiStep::Continue,
+        },
+    }
+}
+
+/// The session index if the cursor sits on a session row.
+fn cursor_session_index(app: &MultiApp, manager: &SessionManager) -> Option<usize> {
+    let entries = manager.entries();
+    let groups = manager.groups_by_project();
+    let rows = layout_overview(&entries, &groups, &app.collapsed);
+    match rows.get(app.cursor).map(|r| &r.kind) {
+        Some(RowKind::Session { index }) => Some(*index),
+        _ => None,
+    }
+}
+
+fn toggle_or_enter(app: &mut MultiApp, manager: &mut SessionManager) {
+    let entries = manager.entries();
+    let groups = manager.groups_by_project();
+    let rows = layout_overview(&entries, &groups, &app.collapsed);
+    let Some(row) = rows.get(app.cursor) else {
+        return;
+    };
+    match &row.kind {
+        RowKind::Project { cwd, expanded } => {
+            let cwd: PathBuf = cwd.clone();
+            if *expanded {
+                app.collapsed.insert(cwd);
+            } else {
+                app.collapsed.remove(&cwd);
+            }
+        }
+        RowKind::Session { index } => {
+            manager.set_focused(Some(*index));
+            app.screen = Screen::Session(*index);
+        }
+    }
+}
+
+/// Reads crossterm events on a dedicated blocking thread (same ruling
+/// as the single-session loop: a thread parks in `read()`).
+fn spawn_key_reader(tx: tokio::sync::mpsc::Sender<Event>) {
+    std::thread::spawn(move || {
+        use ratatui::crossterm::event::read;
+        while let Ok(event) = read() {
+            if tx.blocking_send(event).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// Kill confirmation: centered one-line modal.
+fn render_confirm_kill(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    _kill: &ConfirmKill,
+) {
+    let w = 50.min(area.width);
+    let box_area = ratatui::layout::Rect {
+        x: (area.width - w) / 2,
+        y: area.height / 3,
+        width: w,
+        height: 5,
+    };
+    let block = ratatui::widgets::Block::default()
+        .borders(ratatui::widgets::Borders::ALL)
+        .title(" kill session ");
+    let inner = block.inner(box_area);
+    frame.render_widget(block, box_area);
+    frame.render_widget(
+        ratatui::widgets::Paragraph::new("Enter: kill   Esc: cancel"),
+        inner,
+    );
+}
+
+/// Inline rename: centered input echoing the buffer.
+fn render_rename_input(
+    frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
+    rename: &RenameInput,
+) {
+    let w = 60.min(area.width);
+    let box_area = ratatui::layout::Rect {
+        x: (area.width - w) / 2,
+        y: area.height / 3,
+        width: w,
+        height: 5,
+    };
+    let block = ratatui::widgets::Block::default()
+        .borders(ratatui::widgets::Borders::ALL)
+        .title(" rename (Enter: commit, Esc: cancel) ");
+    let inner = block.inner(box_area);
+    frame.render_widget(block, box_area);
+    frame.render_widget(
+        ratatui::widgets::Paragraph::new(rename.buffer.clone()),
+        inner,
+    );
+}
+
+/// The New-session overlay: centered box, cwd (prefilled) + prompt
+/// fields, focus mark on the active one.
+fn render_new_overlay(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, draft: &NewOverlay) {
+    let w = 60.min(area.width);
+    let h = 7.min(area.height);
+    let box_area = ratatui::layout::Rect {
+        x: (area.width - w) / 2,
+        y: (area.height - h) / 2,
+        width: w,
+        height: h,
+    };
+    let block = ratatui::widgets::Block::default()
+        .borders(ratatui::widgets::Borders::ALL)
+        .title(" new session (Tab: field, Enter: start, Esc: cancel) ");
+    let inner = block.inner(box_area);
+    frame.render_widget(block, box_area);
+    let mark = |f: usize| if draft.field == f { "▸ " } else { "  " };
+    let lines = vec![
+        ratatui::text::Line::from(format!("{}project: {}", mark(0), draft.cwd.display())),
+        ratatui::text::Line::from(format!("{}prompt:  {}", mark(1), draft.prompt)),
+    ];
+    frame.render_widget(ratatui::widgets::Paragraph::new(lines), inner);
+}
+
+/// Kill confirmation: one modal, one decision.
+#[derive(Debug, Clone)]
+pub struct ConfirmKill {
+    session_index: usize,
+}
+
+/// What a key press on the kill modal means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConfirmOutcome {
+    Kill(usize),
+    Cancel,
+    Pending,
+}
+
+impl ConfirmKill {
+    pub fn new(session_index: usize) -> Self {
+        Self { session_index }
+    }
+
+    pub fn session_index(&self) -> usize {
+        self.session_index
+    }
+
+    pub fn on_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> ConfirmOutcome {
+        use ratatui::crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Enter => ConfirmOutcome::Kill(self.session_index),
+            KeyCode::Esc => ConfirmOutcome::Cancel,
+            _ => ConfirmOutcome::Pending,
+        }
+    }
+}
+
+/// Inline rename: typed text appends to the current title; Enter
+/// commits, Esc discards.
+#[derive(Debug, Clone)]
+pub struct RenameInput {
+    session_index: usize,
+    pub buffer: String,
+}
+
+/// What a key press on the rename input means.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RenameOutcome {
+    Commit { index: usize, title: String },
+    Cancel,
+    Pending,
+}
+
+impl RenameInput {
+    pub fn new(session_index: usize, current: &str) -> Self {
+        Self {
+            session_index,
+            buffer: current.to_string(),
+        }
+    }
+
+    pub fn on_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> RenameOutcome {
+        use ratatui::crossterm::event::KeyCode;
+        match key.code {
+            KeyCode::Enter => RenameOutcome::Commit {
+                index: self.session_index,
+                title: self.buffer.clone(),
+            },
+            KeyCode::Esc => RenameOutcome::Cancel,
+            KeyCode::Backspace => {
+                self.buffer.pop();
+                RenameOutcome::Pending
+            }
+            KeyCode::Char(c) => {
+                self.buffer.push(c);
+                RenameOutcome::Pending
+            }
+            _ => RenameOutcome::Pending,
+        }
+    }
+}
+
+/// The highest valid cursor: the last visible row of the Overview.
+fn cursor_max(app: &MultiApp, manager: &SessionManager) -> usize {
+    let entries = manager.entries();
+    let groups = manager.groups_by_project();
+    let rows = layout_overview(&entries, &groups, &app.collapsed);
+    rows.len().saturating_sub(1)
+}

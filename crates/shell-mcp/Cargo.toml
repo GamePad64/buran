@@ -1,0 +1,30 @@
+[package]
+name = "shell-mcp"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "MCP server: shell execution + process management"
+
+[[bin]]
+name = "shell-mcp"
+path = "src/main.rs"
+
+[dependencies]
+rmcp.workspace = true
+schemars.workspace = true
+# Direct kill(2) for signal delivery: no external `kill` binary at runtime.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+tokio = { workspace = true, features = ["full"] }
+serde.workspace = true
+serde_json.workspace = true
+clap.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+thiserror.workspace = true
+anyhow.workspace = true
+
+[dev-dependencies]
+# The integration tests drive a real rmcp client against the server.
+rmcp = { workspace = true, features = ["client"] }

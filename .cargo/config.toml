@@ -1,0 +1,6 @@
+# All cargo builds in this repo share one build dir, regardless of which
+# worktree (or checkout) invokes them: stale incremental artifacts in a
+# per-checkout target/ have twice shipped old buran-tui code through
+# install.sh while the source was already fixed (Dec 2026 reports).
+[build]
+build-dir = "/mnt/devenv/tmp/cargo-build-dir"

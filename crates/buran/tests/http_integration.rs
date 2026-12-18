@@ -55,6 +55,8 @@ fn hello_body() -> String {
 fn test_config() -> buran_core::config::Config {
     buran_core::config::Config {
         provider: Some(provider()),
+        providers: Default::default(),
+        roles: Default::default(),
         mcp_servers: Vec::new(),
         skills_dirs: Vec::new(),
         permission: buran_core::config::PermissionPolicy::Ask,
@@ -64,7 +66,9 @@ fn test_config() -> buran_core::config::Config {
         subagents: Default::default(),
         subagent_parent: None,
         agentsmd: Default::default(),
+        diff: Default::default(),
         hooks: Default::default(),
+        tui: Default::default(),
     }
 }
 

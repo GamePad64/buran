@@ -1,5 +1,5 @@
 [package]
-name = "buran-agent"
+name = "buran"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 buran-core = { path = "../buran-core" }
+jiff.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -26,15 +27,23 @@ hclient = { version = "0.1.0-alpha.20", features = ["default-transport", "json"]
 # re-export) so `ensure_crypto_provider` in llm/client.rs installs the same
 # ring provider hclient's TLS configs expect, and never a second rustls.
 hclient-tls-rustls = "0.1.0-alpha.17"
-agent-client-protocol = { version = "5", features = ["stdio", "process"] }
+agent-client-protocol = { version = "5", features = ["stdio", "process", "unstable_llm_providers"] }
 agent-client-protocol-http = { workspace = true }
 axum = { workspace = true }
 rmcp = { version = "3.9.0", default-features = false, features = ["client", "server", "macros", "transport-child-process", "transport-async-rw", "transport-io"] }
 uuid.workspace = true
+futures.workspace = true
+shellexpand = { version = "3.1.2", features = ["tilde"] }
+dirs.workspace = true
+itertools.workspace = true
+toml_edit.workspace = true
+tokio-util.workspace = true
+tracing-appender.workspace = true
 
 [dev-dependencies]
+assert_cmd.workspace = true
+predicates.workspace = true
 hclient = { version = "0.1.0-alpha.20", features = ["test-util", "json"] }
-futures = "0.3"
 http = "1"
 tempfile = "3"
 uuid.workspace = true
