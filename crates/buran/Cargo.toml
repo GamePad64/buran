@@ -22,6 +22,10 @@ toml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 hclient = { version = "0.1.0-alpha.20", features = ["default-transport", "json"] }
+# Not used directly for HTTP: pins the exact rustls hclient links (its own
+# re-export) so `ensure_crypto_provider` in llm/client.rs installs the same
+# ring provider hclient's TLS configs expect, and never a second rustls.
+hclient-tls-rustls = "0.1.0-alpha.17"
 agent-client-protocol = { version = "5", features = ["stdio", "process"] }
 agent-client-protocol-http = { workspace = true }
 axum = { workspace = true }

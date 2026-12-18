@@ -140,8 +140,9 @@ async fn seed_file_permissions_and_no_logging() {
     );
 
     // Default profile name and connectome's own dir rule: the file lands
-    // at `$CONNECTOME_DIR/buran.seed`, not under a buran-private path.
-    let seed_path = dir.path().join("buran.seed");
+    // at `$CONNECTOME_DIR/buran.key` (connectome-node's Profile stores
+    // `{dir}/{name}.key`), not under a buran-private path.
+    let seed_path = dir.path().join("buran.key");
     let contents = std::fs::read(&seed_path).unwrap_or_else(|e| {
         panic!("expected seed at {}: {e}", seed_path.display());
     });

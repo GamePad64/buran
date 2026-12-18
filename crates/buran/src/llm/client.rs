@@ -14,6 +14,30 @@ use hclient::sse::{DEFAULT_MAX_EVENT_SIZE, SseEvent, SseStream};
 use buran_core::config::ProviderConfig;
 use buran_core::llm::types::{ApiErrorBody, ChatChunk, ChatRequest, FinishReason, Usage};
 
+/// Install a process-level rustls `CryptoProvider` if none is set.
+///
+/// Why this exists: the unified workspace graph can compile TWO rustls
+/// crypto backends — hclient-tls-rustls links `ring`, while the sibling
+/// connectome (via `connectome-session`, pulled in by the `connectome`
+/// feature of the hub stack) links `aws-lc-rs` deliberately, for its PQ
+/// key exchange groups. With two backends compiled in, rustls refuses to
+/// auto-select and the first `ClientConfig::builder()` panics — even in
+/// tests that never touch connectome. hclient's own backend falls back to
+/// ring only in its `dangerous-insecure` path, so until a provider is
+/// installed, every TLS build path here is a panic. Calling this before
+/// any TLS config is built makes the choice explicit and idempotent: a
+/// provider already installed (e.g. connectome's `aws-lc-rs` install in
+/// a hub process) wins and is left alone.
+pub fn ensure_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let provider = hclient_tls_rustls::rustls::crypto::CryptoProvider::get_default();
+        if provider.is_none() {
+            let _ = hclient_tls_rustls::rustls::crypto::ring::default_provider().install_default();
+        }
+    });
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum LlmError {
     #[error("API error (status {status}): {message}")]
@@ -182,6 +206,7 @@ impl LlmClient {
     /// is hclient's default (tokio) clock, so sleeps need the ambient
     /// runtime — the same one `send()` already requires.
     pub fn new(provider: &ProviderConfig) -> Result<Self, LlmError> {
+        ensure_crypto_provider();
         let policy = hclient::retry::Standard {
             statuses: hclient::retry::RetryStatuses::Transient,
             backoff: hclient::retry::Backoff {

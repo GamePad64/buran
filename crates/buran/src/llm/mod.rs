@@ -4,4 +4,4 @@
 pub mod client;
 pub mod loop_;
 
-pub use client::{ChatEvent, ChatStream, LlmClient, LlmError};
+pub use client::{ChatEvent, ChatStream, LlmClient, LlmError, ensure_crypto_provider};

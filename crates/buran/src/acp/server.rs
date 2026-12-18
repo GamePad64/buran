@@ -1330,6 +1330,11 @@ pub async fn serve_listen_with(
     config: Config,
     llm_factory: impl Fn(&ProviderConfig) -> Result<LlmClient, LlmError> + Send + Sync + 'static,
 ) -> anyhow::Result<std::net::SocketAddr> {
+    // Before any TLS config can be built on this path (the real-HTTP
+    // clients this listener serves may build hclient TLS stacks), a rustls
+    // provider must be installed — see `ensure_crypto_provider` for why a
+    // two-backend workspace panics without it.
+    crate::llm::ensure_crypto_provider();
     let listener = tokio::net::TcpListener::bind(addr)
         .await
         .map_err(|error| anyhow::anyhow!("bind {addr}: {error}"))?;

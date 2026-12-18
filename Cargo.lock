@@ -531,6 +531,7 @@ dependencies = [
  "clap",
  "futures",
  "hclient 0.1.0-alpha.20 (registry+https://github.com/rust-lang/crates.io-index)",
+ "hclient-tls-rustls 0.1.0-alpha.17 (registry+https://github.com/rust-lang/crates.io-index)",
  "http",
  "rmcp",
  "serde",
@@ -842,6 +843,7 @@ dependencies = [
 name = "connectome-crypto"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "data-encoding",
  "ed25519-dalek",
  "getrandom 0.4.3",
@@ -1491,18 +1493,6 @@ checksum = "b95f7c0680e4142284cf8b22c14a476e87d61b004a3a0861872b32ef7ead40a2"
 dependencies = [
  "bit-set",
  "regex",
-]
-
-[[package]]
-name = "fastbloom"
-version = "0.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef975e30683b2d965054bb0a836f8973857c4ebf6acf274fe46617cd285060d8"
-dependencies = [
- "foldhash",
- "libm",
- "portable-atomic",
- "siphasher",
 ]
 
 [[package]]
@@ -3539,7 +3529,6 @@ checksum = "0e750cca55fe4f0439a15d0bb529da9651e79993e8e72c61a899a36d462befbe"
 dependencies = [
  "aws-lc-rs",
  "bytes",
- "fastbloom",
  "getrandom 0.4.3",
  "lru-slab",
  "rand 0.10.3",
@@ -3548,7 +3537,6 @@ dependencies = [
  "rustc-hash",
  "rustls",
  "rustls-pki-types",
- "rustls-platform-verifier",
  "slab",
  "thiserror 2.0.21",
  "tinyvec",

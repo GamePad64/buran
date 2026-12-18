@@ -9,7 +9,7 @@
 //! share (one `accept_bi` owner).
 //!
 //! Seed location, measured against connectome (2026-12-02):
-//! `Profile::create(name, dir)` writes `{dir}/{name}.seed` through
+//! `Profile::create(name, dir)` writes `{dir}/{name}.key` through
 //! `seedfile::generate_at`, which opens with mode `0o600`.
 //! `Profile::load` refuses any other mode. connectomed's first run uses
 //! the same directory as `attach::default_base()` and the profile name
@@ -488,7 +488,12 @@ impl Drop for ConnectomeRuntime {
 const PROFILE_NAME: &str = "buran";
 
 fn load_or_create(name: &str, dir: &Path) -> Result<Profile, RuntimeError> {
-    let path = dir.join(format!("{name}.seed"));
+    // connectome-node's Profile stores `{dir}/{name}.key` (see its load /
+    // create) — the `.seed` extension in the doc comments above predates
+    // that rename. Existence must be probed on the SAME path Profile uses,
+    // otherwise the second start on an existing identity goes down the
+    // create path and fails `create_new` with File-exists.
+    let path = dir.join(format!("{name}.key"));
     if path.exists() {
         Profile::load(name, dir).map_err(RuntimeError::Seed)
     } else {

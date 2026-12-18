@@ -90,6 +90,7 @@ async fn spawn_listen() -> (std::net::SocketAddr, MockTransport) {
 
 /// Real-HTTP hclient against the loopback listener (LLM stays mocked).
 fn http_client() -> hclient::Client {
+    buran_agent::llm::ensure_crypto_provider();
     hclient::Client::builder(hclient::default_transport().expect("default transport"))
         .build()
         .expect("client builds")
