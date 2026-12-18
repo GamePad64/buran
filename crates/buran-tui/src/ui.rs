@@ -514,15 +514,11 @@ impl App {
             };
         }
 
-
         // QR overlay: plain `q` on an EMPTY input only (the same rule
         // as '/' — typing a bare "q" into a fresh line would otherwise
         // be hijacked mid-sentence). The loop fetches the hub link and
         // fills `qr`; see `Step::ShowQr` in main.rs.
-        if key.code == KeyCode::Char('q')
-            && !self.streaming
-            && self.submitted_text().is_empty()
-        {
+        if key.code == KeyCode::Char('q') && !self.streaming && self.submitted_text().is_empty() {
             return Action::ShowQr;
         }
 
@@ -1375,7 +1371,12 @@ fn declare_qr(ctx: &mut DeclareCtx<'_, App, Msg>) {
     let area = ctx.area();
     let art_width = lines
         .iter()
-        .map(|l| l.spans.iter().map(|s| s.content.chars().count()).sum::<usize>())
+        .map(|l| {
+            l.spans
+                .iter()
+                .map(|s| s.content.chars().count())
+                .sum::<usize>()
+        })
         .max()
         .unwrap_or(20) as u16;
     let height = (lines.len() as u16 + 2).min(area.height);
@@ -1439,11 +1440,7 @@ mod tests {
 
     fn test_question(title: &str) -> PermissionQuestion {
         let (tx, _rx) = tokio::sync::mpsc::channel(1);
-        PermissionQuestion::new(
-            1,
-            serde_json::json!({ "title": title }),
-            tx,
-        )
+        PermissionQuestion::new(1, serde_json::json!({ "title": title }), tx)
     }
     use super::*;
 

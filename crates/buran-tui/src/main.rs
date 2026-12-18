@@ -83,8 +83,9 @@ async fn main() -> anyhow::Result<()> {
     // so a bad theme name fails like any other startup error, on stderr.
     let theme = {
         let cwd = std::env::current_dir().ok();
-        let config = buran_core::config::Config::load(cwd.as_deref(), |name| std::env::var(name).ok())
-            .context("failed to load config")?;
+        let config =
+            buran_core::config::Config::load(cwd.as_deref(), |name| std::env::var(name).ok())
+                .context("failed to load config")?;
         theme::resolve_theme(config.tui.theme.as_deref())
             .map_err(|e| anyhow::anyhow!("failed to resolve [tui] theme: {e}"))?
     };
@@ -93,7 +94,14 @@ async fn main() -> anyhow::Result<()> {
     let result = if cli.multi {
         buran_tui::multi::run_multi(&mut terminal, &cli.agent).await
     } else {
-        run_app(&mut terminal, &theme, cli.hub.as_deref(), cli.resume, cli.fork).await
+        run_app(
+            &mut terminal,
+            &theme,
+            cli.hub.as_deref(),
+            cli.resume,
+            cli.fork,
+        )
+        .await
     };
     restore_terminal(&mut terminal)?;
 

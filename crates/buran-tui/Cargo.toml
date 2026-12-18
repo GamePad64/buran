@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "TUI client for buran over ACP stdio"
+description = "TUI client for buran over the hub"
 
 [dependencies]
 # The config loader (global + project merge) lives in the `buran` crate;
@@ -27,12 +27,6 @@ buran-hub-client = { path = "../buran-hub-client", default-features = false }
 # the hub announced a connectome link.
 buran-connectome = { path = "../buran-connectome", optional = true }
 
-[features]
-default = ["connectome"]
-connectome = ["dep:buran-connectome"]
-
-[dependencies.ratatui]
-version = "0.30"
 # TestBackend (render tests) ships unconditionally in 0.30 via ratatui-core.
 ratatui = "0.30"
 crossterm = "0.29"
@@ -44,6 +38,11 @@ hclient = { version = "0.1.0-alpha.20", features = ["default-transport", "json"]
 tokio-stream = "0.1.19"
 dirs.workspace = true
 tui-markdown = "0.3.15"
+agent-client-protocol = { version = "5", features = ["stdio", "process"] }
+
+[features]
+default = ["connectome"]
+connectome = ["dep:buran-connectome"]
 
 [dev-dependencies]
 tempfile = "3"

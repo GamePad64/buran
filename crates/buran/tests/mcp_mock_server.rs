@@ -7,7 +7,7 @@
 use std::collections::BTreeMap;
 use std::time::Duration;
 
-use buran_agent::mcp::{McpError, McpManager};
+use buran::mcp::{McpError, McpManager};
 use buran_core::config::McpServerConfig;
 
 fn server(name: &str, command: &str, args: &[&str]) -> McpServerConfig {

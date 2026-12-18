@@ -250,10 +250,8 @@ fn update_to_events(update: &HubUpdate, reply_tx: &ReplySink) -> Vec<ClientEvent
                                 .and_then(|v| {
                                     let old = v.get("oldText").and_then(|o| o.as_str());
                                     let new = v.get("newText").and_then(|n| n.as_str())?;
-                                    let path = v
-                                        .get("path")
-                                        .and_then(|p| p.as_str())
-                                        .unwrap_or("file");
+                                    let path =
+                                        v.get("path").and_then(|p| p.as_str()).unwrap_or("file");
                                     Some(crate::diff::diff_lines(path, old, new))
                                 });
                             out.push(ClientEvent::ToolCallFinished {
@@ -469,9 +467,7 @@ impl AcpClient {
             let _ = conn
                 .lock()
                 .await
-                .send(HubRequest::Cancel {
-                    session_id,
-                })
+                .send(HubRequest::Cancel { session_id })
                 .await;
         });
     }

@@ -5,7 +5,7 @@
 
 use std::time::Duration;
 
-use buran_agent::llm::LlmClient;
+use buran::llm::LlmClient;
 use buran_core::config::{ApiKey, ProviderConfig};
 use hclient::mock::MockTransport;
 use serde_json::{Value, json};
@@ -81,7 +81,7 @@ async fn spawn_listen() -> (std::net::SocketAddr, MockTransport) {
     m.push_response_frames(sse(vec![Box::leak(hello_body().into_boxed_str())]));
     let addr: std::net::SocketAddr = "127.0.0.1:0".parse().unwrap();
     let m2 = m.clone();
-    let bound = buran_agent::acp::serve_listen_with(addr, test_config(), move |_provider| {
+    let bound = buran::acp::serve_listen_with(addr, test_config(), move |_provider| {
         Ok(LlmClient::with_transport(
             provider(),
             hclient::Client::builder(m2.clone()).build().unwrap(),
@@ -94,7 +94,7 @@ async fn spawn_listen() -> (std::net::SocketAddr, MockTransport) {
 
 /// Real-HTTP hclient against the loopback listener (LLM stays mocked).
 fn http_client() -> hclient::Client {
-    buran_agent::llm::ensure_crypto_provider();
+    buran::llm::ensure_crypto_provider();
     hclient::Client::builder(hclient::default_transport().expect("default transport"))
         .build()
         .expect("client builds")

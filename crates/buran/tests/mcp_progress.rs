@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use tokio::sync::Mutex;
 
-use buran::config::McpServerConfig;
 use buran::mcp::McpManager;
+use buran_core::config::McpServerConfig;
 
 fn server(name: &str, command: &str, args: &[&str]) -> McpServerConfig {
     McpServerConfig {

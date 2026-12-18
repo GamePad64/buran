@@ -3,7 +3,7 @@
 //! ATIF v2.0 events documents (ADR 0014).
 
 use buran_core::atif::{AtifRecord, Source, Step, TrajectoryEvent};
-use buran_core::llm::types::ChatMessage;
+use buran_core::llm::ChatMessage;
 use buran_core::store::{SessionHead, Store};
 
 fn head() -> SessionHead {
@@ -228,10 +228,10 @@ fn head_patch_step_source_round_trip() {
     let id = f.id().to_string();
     f.append(&buran_core::atif::emit::message_event(
         &id,
-        &ChatMessage::assistant_with_tool_calls(vec![buran_core::llm::types::ToolCallReq {
+        &ChatMessage::assistant_with_tool_calls(vec![buran_core::llm::ToolCallReq {
             id: "call_9".into(),
-            ty: buran_core::llm::types::FunctionType::Function,
-            function: buran_core::llm::types::FunctionCall {
+            ty: buran_core::llm::FunctionType::Function,
+            function: buran_core::llm::FunctionCall {
                 name: "fs/read".into(),
                 arguments: r#"{"path":"a"}"#.into(),
             },

@@ -87,8 +87,8 @@ impl SubagentsServer {
         // not cross the process boundary on argv.
         let provider_spec = self.config.subagents.model.as_ref().map(|m| {
             let key_part = match &m.api_key {
-                crate::config::ApiKey::FromEnv(var) => var.clone(),
-                crate::config::ApiKey::Explicit(_) => "BURAN_API_KEY".to_string(),
+                buran_core::config::ApiKey::FromEnv(var) => var.clone(),
+                buran_core::config::ApiKey::Explicit(_) => "BURAN_API_KEY".to_string(),
             };
             format!("{}|{}|{}", m.base_url, m.model, key_part)
         });

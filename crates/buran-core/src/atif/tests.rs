@@ -83,7 +83,7 @@ fn unknown_record_type_is_not_parseable_and_thus_skippable() {
 /// declaration, exactly as the server will write it. Serializes with
 /// populated `type` discriminators (strict writer rule).
 #[test]
-fn buran_agent_step_with_action_serializes_cleanly() {
+fn buran_step_with_action_serializes_cleanly() {
     let record = AtifRecord::Event {
         session_id: Some("s".into()),
         trajectory_id: Some("s".into()),

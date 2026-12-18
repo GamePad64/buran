@@ -14,7 +14,7 @@ use std::path::PathBuf;
 
 use crate::atif::AtifRecord;
 
-pub use buran_core::session::{SessionHead, TITLE_MAX_CHARS, session_title};
+pub use crate::session::{SessionHead, TITLE_MAX_CHARS, session_title};
 
 /// Current UTC time as a typed timestamp. Subsecond precision is kept —
 /// fields are typed `jiff::Timestamp`, so ordering is exact and serde

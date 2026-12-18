@@ -70,6 +70,10 @@ impl HubProcess {
     }
 
     async fn wait_healthy(&mut self) -> anyhow::Result<()> {
+        // Two-backend workspace (hclient links ring, the connectome
+        // sibling links aws-lc-rs): rustls cannot auto-select, so install
+        // the provider before any TLS config is built.
+        buran::llm::ensure_crypto_provider();
         let client = hclient::Client::new().context("hclient client")?;
         let deadline = tokio::time::Instant::now() + HUB_STARTUP_TIMEOUT;
         while tokio::time::Instant::now() < deadline {
@@ -93,6 +97,10 @@ impl HubProcess {
 
     /// Health probe for liveness checks from the manager.
     pub async fn health(&self) -> anyhow::Result<()> {
+        // Two-backend workspace (hclient links ring, the connectome
+        // sibling links aws-lc-rs): rustls cannot auto-select, so install
+        // the provider before any TLS config is built.
+        buran::llm::ensure_crypto_provider();
         let client = hclient::Client::new().context("hclient client")?;
         let resp = client
             .get(format!("{}/health", self.base_url()))

@@ -12,7 +12,7 @@ use std::collections::VecDeque;
 use hclient::sse::{DEFAULT_MAX_EVENT_SIZE, SseEvent, SseStream};
 
 use buran_core::config::ProviderConfig;
-use buran_core::llm::types::{ApiErrorBody, ChatChunk, ChatRequest, FinishReason, Usage};
+use buran_core::llm::{ApiErrorBody, ChatChunk, ChatRequest, FinishReason, Usage};
 
 /// Install a process-level rustls `CryptoProvider` if none is set.
 ///

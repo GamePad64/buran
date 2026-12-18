@@ -4,9 +4,9 @@
 //! empty output) the harness falls back to the `session_title`
 //! truncation rule — a title is cosmetics and must never fail a turn.
 
-use crate::config::ResolvedModel;
 use crate::llm::client::ChatEvent;
-use crate::llm::types::{ChatMessage, ChatRequest, Role};
+use buran_core::config::ResolvedModel;
+use buran_core::llm::{ChatMessage, ChatRequest, Role};
 
 /// The user-turn text is truncated before it rides to the title model:
 /// titles come from intent, not from attachments.
@@ -27,7 +27,7 @@ pub async fn generate_title(
     model: &ResolvedModel,
     first_user_message: &str,
 ) -> anyhow::Result<String> {
-    let llm = crate::llm::LlmClient::new(&crate::config::ProviderConfig {
+    let llm = crate::llm::LlmClient::new(&buran_core::config::ProviderConfig {
         name: format!("title/{}", model.provider),
         base_url: model.base_url.clone(),
         model: model.model.clone(),

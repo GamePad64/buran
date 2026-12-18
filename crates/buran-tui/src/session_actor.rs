@@ -15,12 +15,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::Context;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 
-use crate::acp_client::{ClientEvent, PermissionQuestion};
+use crate::acp_client::{Answer, ClientEvent, PermissionQuestion};
 use crate::transport::HttpAcpTransport;
-
-use agent_client_protocol::v1::schema::PermissionOption;
 
 /// How long the actor waits for the UI's permission answer before
 /// cancelling — same bound and reasoning as `acp_client`'s
@@ -331,33 +329,60 @@ async fn surface_question(
         .get("params")
         .cloned()
         .unwrap_or(serde_json::Value::Null);
-    let title = params
+    let _title = params
         .pointer("/toolCall/title")
         .and_then(|v| v.as_str())
         .unwrap_or("tool call")
         .to_string();
-    let options: Vec<PermissionOption> = params
-        .get("options")
-        .cloned()
-        .and_then(|v| serde_json::from_value(v).ok())
-        .unwrap_or_default();
-    pending_questions
-        .lock()
-        .expect("questions lock")
-        .push(request_id.clone());
-    let (answer_tx, answer_rx) = oneshot::channel();
+    // Branch acp_client's PermissionQuestion carries the hub request id
+    // and the raw question payload; the reply is a `ReplySink`
+    // (`mpsc::Sender<(i64, Value, Answer)>`), not a oneshot: the shared
+    // connection owns the actual JSON-RPC response.
+    let request_id_i64 = request_id.as_i64().unwrap_or_default();
+    let (reply_tx, mut reply_rx) = mpsc::channel::<(i64, serde_json::Value, Answer)>(1);
     let _ = events
         .send(ActorEvent::Client(ClientEvent::Question(
-            PermissionQuestion::new(title, options, answer_tx),
+            PermissionQuestion::new(request_id_i64, params, reply_tx),
         )))
         .await;
-    // Bounded wait: an unanswered modal cancels, same as stdio. The
-    // resolved answer (option id chosen by kind-matching inside
-    // `PermissionQuestion::answer`) goes back out as the JSON-RPC
-    // response POST; a timeout or drop means no POST at all — the hub
-    // treats an unanswered request as denial (ADR 0002).
-    let resolved = tokio::time::timeout(PERMISSION_UI_TIMEOUT, answer_rx).await;
-    if let Ok(Ok(crate::acp_client::ResolvedAnswer::Selected(option_id))) = resolved {
+    // Bounded wait: an unanswered modal cancels, same as stdio — the hub
+    // treats an unanswered request as denial (ADR 0002). A timed-out or
+    // dropped question sends no reply at all.
+    let resolved = tokio::time::timeout(PERMISSION_UI_TIMEOUT, reply_rx.recv()).await;
+    if let Ok(Some((_, payload, answer))) = resolved {
+        // Resolve the option id BY KIND from the question payload (the
+        // agent answers outcomes by option id, never by position).
+        let pick = |allow: bool| {
+            payload
+                .get("options")
+                .and_then(|v| v.as_array())
+                .and_then(|rows| {
+                    rows.iter()
+                        .find(|row| {
+                            let k = row.get("kind").and_then(|v| v.as_str()).unwrap_or("");
+                            if allow {
+                                k == "allow_once" || k == "allow_always"
+                            } else {
+                                k == "reject_once" || k == "reject_always"
+                            }
+                        })
+                        .and_then(|row| row.get("optionId").and_then(|v| v.as_str()))
+                        .map(str::to_owned)
+                })
+        };
+        let option_id = match answer {
+            Answer::Allow => pick(true),
+            Answer::Reject | Answer::Cancel => pick(false),
+        }
+        .unwrap_or_else(|| {
+            payload
+                .get("options")
+                .and_then(|v| v.as_array())
+                .and_then(|rows| rows.first())
+                .and_then(|row| row.get("optionId").and_then(|v| v.as_str()))
+                .unwrap_or("")
+                .to_owned()
+        });
         let _ = cmds
             .send(SessionCommand::AnswerPermission {
                 option_id,

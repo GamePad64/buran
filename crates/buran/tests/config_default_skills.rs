@@ -1,6 +1,6 @@
 //! Default `skills_dirs` fallback: `~/.agents/skills` when nothing is configured.
 
-use buran::config::{ApiKey, Config, PermissionPolicy};
+use buran_core::config::{ApiKey, Config, PermissionPolicy};
 
 #[test]
 fn default_skills_dir_is_home_agents_skills() {

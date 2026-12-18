@@ -12,7 +12,7 @@
 
 use crate::llm::LlmClient;
 use crate::llm::client::ChatEvent;
-use buran_core::llm::types::{ChatMessage, ChatRequest, Role};
+use buran_core::llm::{ChatMessage, ChatRequest, Role};
 
 /// Output budget default (estimated tokens) when a caller has no better
 /// number: compaction summaries stay compact.
@@ -48,9 +48,9 @@ impl BuiltinSummarizer {
     /// session's. `new(llm)` stays for the session-model fallback.
     /// Panics only on an invalid base_url — a load-time-validated config
     /// value, so construction is infallible by contract.
-    pub fn with_model(model: &crate::config::ResolvedModel) -> Self {
+    pub fn with_model(model: &buran_core::config::ResolvedModel) -> Self {
         Self {
-            llm: LlmClient::new(&crate::config::ProviderConfig {
+            llm: LlmClient::new(&buran_core::config::ProviderConfig {
                 name: format!("summarizer/{}", model.provider),
                 base_url: model.base_url.clone(),
                 model: model.model.clone(),
@@ -155,11 +155,11 @@ mod tests {
 
     #[test]
     fn with_model_uses_the_role_model_not_the_session_model() {
-        let resolved = crate::config::ResolvedModel {
+        let resolved = buran_core::config::ResolvedModel {
             provider: "cheap".into(),
             model: "qwen3:0.6b".into(),
             base_url: "http://cheap.test/v1".into(),
-            api_key: crate::config::ApiKey::Explicit("k".into()),
+            api_key: buran_core::config::ApiKey::Explicit("k".into()),
             context_window: Some(32_768),
             params: crate::llm::RequestParams::default(),
         };

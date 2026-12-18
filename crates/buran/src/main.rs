@@ -111,7 +111,7 @@ fn main() -> anyhow::Result<()> {
             subagent,
             subagent_of,
             subagent_provider,
-        } => buran_agent::run::serve(
+        } => buran::run::serve(
             resume,
             fork,
             listen,
@@ -126,23 +126,23 @@ fn main() -> anyhow::Result<()> {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
-            rt.block_on(buran_agent::run::doctor())
+            rt.block_on(buran::run::doctor())
         }
         Command::Subagents => {
             let project = std::env::current_dir().ok();
             let config =
                 buran_core::config::Config::load(project.as_deref(), |v| std::env::var(v).ok())
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-            buran_agent::subagents::run(config)
+            buran::subagents::run(config)
         }
         Command::Mcp { cmd } => match cmd {
-            McpCommand::List => buran_agent::run::mcp_list(),
+            McpCommand::List => buran::run::mcp_list(),
         },
         Command::Sessions { cmd } => match cmd {
-            SessionsCommand::List => buran_agent::run::sessions_list(),
-            SessionsCommand::Rm { id } => buran_agent::run::sessions_rm(&id),
+            SessionsCommand::List => buran::run::sessions_list(),
+            SessionsCommand::Rm { id } => buran::run::sessions_rm(&id),
             SessionsCommand::Export { id, out } => {
-                buran_agent::run::sessions_export(&id, out.map(std::path::PathBuf::from))
+                buran::run::sessions_export(&id, out.map(std::path::PathBuf::from))
             }
         },
     }

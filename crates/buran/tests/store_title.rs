@@ -7,7 +7,7 @@
 //! itself never fails over body damage.
 
 use buran_core::atif::AtifRecord;
-use buran_core::llm::types::ChatMessage;
+use buran_core::llm::ChatMessage;
 use buran_core::store::{SessionHead, Store};
 
 fn meta(cwd: &str) -> SessionHead {
@@ -67,7 +67,7 @@ fn title_skips_user_message_without_content_and_keeps_scanning() {
     s.append(&msg_event(
         s.id(),
         &ChatMessage {
-            role: buran_core::llm::types::Role::User,
+            role: buran_core::llm::Role::User,
             content: None,
             tool_calls: Vec::new(),
             tool_call_id: None,

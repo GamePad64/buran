@@ -2,7 +2,7 @@
 //! with direct `SessionFile::append` output.
 
 use buran_core::atif::AtifRecord;
-use buran_core::llm::types::ChatMessage;
+use buran_core::llm::ChatMessage;
 use buran_core::store::{SessionHead, Store, WriterHandle};
 
 fn meta() -> SessionHead {
@@ -23,7 +23,7 @@ fn msg(session: &str, n: usize) -> AtifRecord {
 fn usage(session: &str) -> AtifRecord {
     buran_core::atif::emit::usage_event(
         session,
-        &buran_core::llm::types::Usage {
+        &buran_core::llm::Usage {
             prompt_tokens: 10,
             completion_tokens: 5,
             total_tokens: 15,

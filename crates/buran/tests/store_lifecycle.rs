@@ -2,7 +2,7 @@
 //! remove. Fork MUST never modify the original (spec Review Focus #3).
 
 use buran_core::atif::AtifRecord;
-use buran_core::llm::types::ChatMessage;
+use buran_core::llm::ChatMessage;
 use buran_core::store::{SessionHead, Store};
 
 fn meta(cwd: &str) -> SessionHead {

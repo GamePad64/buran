@@ -292,26 +292,29 @@ fn build_agent(
                 // Persistence degrades to pre-v1.5 behavior on failure: the
                 // session runs in memory, the failure is logged (Review
                 // Focus #1) — never fatal for the session itself.
-                let created_file = match state_new_session.store.create(buran_core::store::SessionHead {
-                    model: provider_new_session.model.clone(),
-                    provider: provider_new_session.name.clone(),
-                    started_at: buran_core::store::timestamp_now(),
-                    cwd: req.cwd.clone(),
-                    forked_from: None,
-                    // A child spawned via `buran subagents` runs
-                    // with --subagent-of <parent>; normal
-                    // sessions have None.
-                    subagent_of: state_new_session.config.subagent_parent.clone(),
-                }) {
-                    Ok(f) => Some(f),
-                    Err(e) => {
-                        tracing::error!(
-                            %e,
-                            "cannot create session transcript — continuing without persistence"
-                        );
-                        None
-                    }
-                };
+                let created_file =
+                    match state_new_session
+                        .store
+                        .create(buran_core::store::SessionHead {
+                            model: provider_new_session.model.clone(),
+                            provider: provider_new_session.name.clone(),
+                            started_at: buran_core::store::timestamp_now(),
+                            cwd: req.cwd.clone(),
+                            forked_from: None,
+                            // A child spawned via `buran subagents` runs
+                            // with --subagent-of <parent>; normal
+                            // sessions have None.
+                            subagent_of: state_new_session.config.subagent_parent.clone(),
+                        }) {
+                        Ok(f) => Some(f),
+                        Err(e) => {
+                            tracing::error!(
+                                %e,
+                                "cannot create session transcript — continuing without persistence"
+                            );
+                            None
+                        }
+                    };
                 // The ACP session id IS the transcript filename stem (the
                 // store's uuidv7), so `loadSession` finds the transcript
                 // under the id the client already knows. Degraded sessions
