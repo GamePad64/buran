@@ -2834,6 +2834,124 @@ async fn providers_list_and_set_route_the_registry() {
         .expect("ACP connection failed");
 }
 
+/// After `session/cancel`, the turn must answer `Cancelled` — and the NEXT
+/// prompt on the same session must run normally. Regression: the cancel
+/// flag lived in a `watch` channel that was never reset, so every later
+/// prompt resolved immediately as cancelled (sticky cancel).
+#[tokio::test(flavor = "current_thread")]
+async fn cancel_then_next_prompt_runs_normally() {
+    use agent_client_protocol::on_receive_request;
+    use agent_client_protocol::v1::schema::{
+        CancelNotification, PermissionOptionKind, RequestPermissionOutcome,
+        RequestPermissionRequest, RequestPermissionResponse, SelectedPermissionOutcome,
+    };
+
+    let m = MockTransport::new();
+    // Turn 1 parks on a permission request until cancelled.
+    m.push_response_frames(sse(vec![Box::leak(tool_call_body().into_boxed_str())]));
+    // Turn 2 must reach the LLM and end normally.
+    let turn2 = format!(
+        "data: {}\n\n{}",
+        text_chunk("after cancel"),
+        stop_and_done()
+    );
+    m.push_response_frames(sse(vec![Box::leak(turn2.into_boxed_str())]));
+    let m2 = m.clone();
+
+    let agent = buran::acp::agent_builder_with_config(test_config(Vec::new()), move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    // The permission request parks turn 1 mid-flight until the test
+    // cancels it.
+    let release_rx = std::sync::Arc::new(tokio::sync::Mutex::new(
+        None::<tokio::sync::oneshot::Receiver<()>>,
+    ));
+    let release_rx2 = release_rx.clone();
+    // A separate clone for the main session closure (the handler above
+    // owns `release_rx2` after `async move`).
+    let release_main = release_rx.clone();
+    let got_permission = std::sync::Arc::new(tokio::sync::Notify::new());
+    let got_permission2 = got_permission.clone();
+    let client = Client
+        .v1()
+        .on_receive_request(
+            async move |_request: RequestPermissionRequest, responder, _cx| {
+                got_permission2.notify_one();
+                // Hold the answer so turn 1 stays in flight for the cancel.
+                if let Some(rx) = release_rx2.lock().await.take() {
+                    let _ = rx.await;
+                }
+                let reject = _request
+                    .options
+                    .iter()
+                    .find(|o| o.kind == PermissionOptionKind::RejectOnce)
+                    .map(|o| o.option_id.clone());
+                if let Some(id) = reject {
+                    let _ = responder.respond(RequestPermissionResponse::new(
+                        RequestPermissionOutcome::Selected(SelectedPermissionOutcome::new(id)),
+                    ));
+                }
+                Ok::<(), agent_client_protocol::Error>(())
+            },
+            on_receive_request!(),
+        )
+        .connect_with(agent, async |cx| {
+            initialize(&cx).await?;
+            let SessionSetup {
+                mut session,
+                response,
+                ..
+            } = cx.build_session_cwd()?.block_task().start_session().await?;
+            session.send_prompt("first")?;
+
+            tokio::time::timeout(TIMEOUT, got_permission.notified())
+                .await
+                .expect("permission request must arrive while turn 1 runs");
+
+            cx.send_notification(CancelNotification::new(response.session_id.clone()))
+                .expect("send cancel");
+            // Let the held permission answer through so turn 1 unwinds.
+            let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+            *release_main.lock().await = Some(release_rx);
+            release_tx.send(()).unwrap();
+
+            loop {
+                match session.read_update().await? {
+                    SessionMessage::PromptResponse(Ok(resp)) => {
+                        assert_eq!(
+                            resp.stop_reason,
+                            StopReason::Cancelled,
+                            "turn 1 must answer cancelled"
+                        );
+                        break;
+                    }
+                    SessionMessage::PromptResponse(Err(e)) => {
+                        panic!("turn 1 failed instead of cancelling: {e}")
+                    }
+                    _ => {}
+                }
+            }
+
+            // THE REGRESSION: a second prompt on the same session must run
+            // normally, not resolve instantly as cancelled.
+            session.send_prompt("second")?;
+            let text = session.read_to_string().await?;
+            assert_eq!(text, "after cancel");
+            Ok(())
+        });
+
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("integration test timed out")
+        .expect("ACP connection failed");
+}
+
 // Review finding (Important #1 fix): after `providers/set`, the next
 // request must carry the session role's model — never an empty model —
 // with the SWITCHED provider's base_url.
