@@ -7,16 +7,23 @@ mkdir -p "$dest"
 
 cargo build --release --locked
 
-# Guard against stale artifacts: the built binary must embed a marker
-# string from the CURRENT source tree. When cargo silently skips a
-# rebuild (foreign target dir, clock skew), this fails the install
-# instead of shipping old code — this has shipped stale buran-tui
-# binaries twice (Dec 2026 reports).
-marker="ADR 0016"
-if ! grep -q "$marker" target/release/buran-tui; then
-    echo "error: target/release/buran-tui is stale (missing '$marker'); remove target/ and rebuild" >&2
-    exit 1
-fi
+# Guard against stale artifacts — this has shipped old buran-tui binaries
+# three times (Dec 2026): cargo considered a foreign target/ fresh while
+# the installed binary predates the fixes. The artifact must be NEWER
+# than every source file in the workspace; otherwise rebuild is forced.
+for bin in buran buran-tui; do
+    artifact="target/release/$bin"
+    newest_src=$(find crates -name '*.rs' -newer "$artifact" | head -1)
+    if [[ -n "$newest_src" ]]; then
+        echo "error: $artifact is older than $newest_src — forcing rebuild" >&2
+        cargo build --release
+        newest_src=$(find crates -name '*.rs' -newer "$artifact" | head -1)
+        if [[ -n "$newest_src" ]]; then
+            echo "error: $artifact is STILL older than $newest_src after rebuild; remove target/ and retry" >&2
+            exit 1
+        fi
+    fi
+done
 
 for bin in buran buran-tui shell-mcp; do
     if [[ -f "target/release/$bin" ]]; then
