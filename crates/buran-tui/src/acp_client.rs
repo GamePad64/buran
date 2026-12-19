@@ -563,6 +563,10 @@ async fn update_pump(
         match updates.recv().await {
             Ok(update) => {
                 for event in update_to_events(&update, &reply_tx) {
+                    // The turn's end event resolves the parked handle in
+                    // addition to flowing to the UI: the marker paints
+                    // only after the hub's quiet drain has flushed the
+                    // tail chunks ahead of it.
                     if event_tx.send(event).await.is_err() {
                         return; // UI gone
                     }
@@ -643,7 +647,10 @@ pub enum StopReason {
 
 impl StopReason {
     /// Read the stop reason off a `session/prompt` result. The ACP wire
-    /// value is the snake_case `stopReason` string.
+    /// value is the snake_case `stopReason` string. Unused on the live
+    /// path since turn-end moved to `_buran/turnFinished` (tests pin the
+    /// wire shape).
+    #[allow(dead_code)]
     fn from_wire(result: &serde_json::Value) -> StopReason {
         match result.get("stopReason").and_then(|s| s.as_str()) {
             Some("end_turn") => StopReason::EndTurn,

@@ -599,19 +599,20 @@ impl SessionMux {
         Some(rx)
     }
 
-    /// Run one turn with streaming (Task 13): like [`SessionMux::prompt`],
-    /// but resolves as soon as the turn is SPAWNED — chunks stream to
-    /// subscribers through the session's pump while it runs, and a
-    /// concurrent second prompt still gets [`MuxError::Busy`] (the turn
-    /// lock moves into the detached completion task and is released only
-    /// when the turn ends). The completion task also owns the
-    /// [`TurnGuard`], so a hub shutdown mid-turn still cancels the agent.
-    /// The turn's REAL outcome is delivered on the returned oneshot when
-    /// the turn finishes: the caller decides whether to park its
-    /// JSON-RPC response on it (the hub's `session/prompt` does — a
-    /// fabricated `end_turn` at spawn time made the TUI end its
-    /// streaming lifecycle before any text arrived) or fire-and-forget
-    /// (the webui, which ignores the prompt response entirely).
+    /// Run one turn with streaming: the returned oneshot carries the
+    /// turn's REAL outcome (`PromptResponse` or error text) when the
+    /// turn finishes. The caller parks its JSON-RPC response on it —
+    /// safe since the connection's detached-dispatch refactor (the
+    /// dispatch task waits here while the connection keeps reading and
+    /// forwarding updates; the reply re-enters the same writer funnel
+    /// as the streamed chunks, so ordering holds by construction).
+    /// Chunks stream to subscribers through the session's pump while
+    /// the turn runs; a concurrent second prompt gets [`MuxError::Busy`]
+    /// (the turn lock moves into the detached completion task and is
+    /// released only when the turn ends). The completion task also owns
+    /// the [`TurnGuard`], so a hub shutdown mid-turn still cancels the
+    /// agent. A failed turn on a per-session agent announces death so
+    /// the server's liveness mirror flips the registry entry to Dead.
     pub async fn prompt_turn(
         &self,
         session_id: &str,
@@ -645,11 +646,7 @@ impl SessionMux {
         // guard's supervision; the turn lock and guard both move into
         // this task and are released when the turn ends (a hub shutdown
         // that drops this task aborts the worker and cancels the agent —
-        // the same supervisor contract `prompt` has). A failed turn on a
-        // per-session agent is, in practice, the agent process dying
-        // (the ACP connection's request fails when the child's transport
-        // EOFs) — announce it so the server's liveness mirror flips the
-        // registry entry to Dead.
+        // the same supervisor contract `prompt` has).
         let mux = self.clone();
         let attached = self.is_attached(session_id).await;
         let sid = session_id.to_string();
@@ -673,9 +670,21 @@ impl SessionMux {
                     })
                 }
             };
-            // First send wins; the caller may have dropped the receiver
-            // (fire-and-forget prompt), which is fine.
+            // Hold briefly before resolving the parked response: the
+            // turn's final chunk notifications travel a different
+            // connection than the prompt RESPONSE (the agent's SSE
+            // update stream vs the POST body), so the hub's funnels can
+            // reorder them at the source — without the hold, the tail
+            // chunks could still be in flight when the response enters
+            // the writer queue ahead of them (observed same-millisecond
+            // race, Dec 2026). One funnel alone cannot fix an upstream
+            // reorder; this hold can. Genuinely slow stragglers past
+            // 300 ms still arrive after the marker (the UI keeps
+            // appending regardless).
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
             let failed = report.is_err();
+            // First send wins; the caller may have dropped the receiver
+            // (client disconnected mid-turn), which is fine.
             let _ = outcome_tx.send(report);
             if attached && failed {
                 mux.announce_dead(&sid);
@@ -919,6 +928,7 @@ impl SessionMux {
         // closed sink is a disconnected client and is removed.
         let mut streams = self.all_streams.lock().await;
         streams.retain(|_, tx| !tx.is_closed());
+        tracing::debug!(method = %method, sinks = streams.len(), "broadcast_to all_streams fan-out");
         for tx in streams.values() {
             let _ = tx.send(envelope.clone());
         }

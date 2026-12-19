@@ -197,8 +197,8 @@ async fn admit<R, W>(
     state: HubState,
 ) -> Result<(), SessionError>
 where
-    R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     if peers.contains(&peer) {
         // The proof is optional, not forbidden. A client cannot know
@@ -238,8 +238,8 @@ where
 
 async fn serve_known<R, W>(mut reader: R, writer: W, state: HubState) -> Result<(), SessionError>
 where
-    R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     let mut first = [0u8; 1];
     reader

@@ -178,10 +178,11 @@ async fn run_actor(
                     let ev = events.clone();
                     let sid = session_id.clone();
                     tokio::spawn(async move {
-                        // The turn's response rides the pending oneshot
-                        // (dispatch resolves it), so the notification arm
-                        // never sees it — turn-end is reported HERE, from
-                        // the resolved result's stopReason.
+                        // The turn's response IS the turn end (the hub
+                        // parks it on the real outcome — the detached
+                        // dispatch keeps the connection live during the
+                        // turn). Transport errors surface here; a session
+                        // update already flowed as notifications.
                         let outcome = t
                             .request("session/prompt", serde_json::json!({
                                 "sessionId": sid,
@@ -281,7 +282,8 @@ async fn run_actor(
                         .and_then(|r| r.get("stopReason"))
                         .is_some()
                     {
-                        // Turn-end marker: the prompt's JSON-RPC response.
+                        // Turn-end marker: the prompt's JSON-RPC response
+                        // (parked by the hub on the turn's real outcome).
                         let _ = events.send(ActorEvent::TurnEnded).await;
                     }
                     // Responses without stopReason (session/new's

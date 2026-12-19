@@ -387,8 +387,8 @@ pub(crate) async fn serve_connection<R, W>(
     state: HubState,
 ) -> anyhow::Result<()>
 where
-    R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
     serve_connection_preloaded(reader, writer, state, None).await
 }
@@ -407,19 +407,33 @@ pub(crate) async fn serve_connection_preloaded<R, W>(
     mut preload: Option<Vec<u8>>,
 ) -> anyhow::Result<()>
 where
-    R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send,
+    R: AsyncRead + Unpin + Send + 'static,
+    W: AsyncWrite + Unpin + Send + 'static,
 {
-    // Dialect handshake: the client sends `b'J'`, we answer `b'J'`.
-    // Flush: a QUIC send stream may hold the byte until flush, and the
-    // client blocks in `connect_over` until the answer arrives.
+    // OUTBOUND QUEUE — the single funnel to the socket, opened BEFORE
+    // the dialect handshake so even the `b'J'` answer is written by the
+    // writer task. Rationale: a connectome (QUIC) send stream observed
+    // losing a write that followed the handshake write from a DIFFERENT
+    // task (the transfer of the writer half across tasks dropped a
+    // buffered byte on the wire — the first-contact test hung waiting
+    // for the initialize reply the writer task reported as written).
+    // One task owns the half from the first byte to the last, so there
+    // is no cross-task transfer at all.
+    let (to_client, mut outbound_rx) = tokio::sync::mpsc::channel::<ToClient>(256);
+
+    // Dialect handshake, read side: the client sends `b'J'`; our answer
+    // is queued below (the writer task starts immediately and drains
+    // the queue — it is the only writer).
     let mut dialect = [0u8; 1];
     reader.read_exact(&mut dialect).await?;
     if dialect[0] != framing::DIALECT_BYTE {
         anyhow::bail!("unsupported hub dialect byte 0x{:02x}", dialect[0]);
     }
-    writer.write_all(&[framing::DIALECT_BYTE]).await?;
-    writer.flush().await?;
+    to_client
+        .send(ToClient::Raw {
+            bytes: vec![framing::DIALECT_BYTE],
+        })
+        .await?;
 
     let per_conn = PerConnection {
         next_id: 0,
@@ -427,31 +441,19 @@ where
         sessions: std::collections::HashMap::new(),
     };
     let conn = Arc::new(Mutex::new(per_conn));
-
-    // Hub→client delegation channel: the responder closure enqueues its
-    // request frame and its reply slot; the main loop writes the frame and
-    // correlates the response. Keeping the WRITER in the main loop avoids
-    // a second writer owner on the socket. BOUNDED: a stalled subscriber
-    // loop would otherwise let the responder queue grow without limit
-    // (each delegation already fails at DELEGATION_TIMEOUT; the bound
-    // turns queue growth into send backpressure that the same timeout
-    // covers).
-    let (to_client, mut from_responder) = tokio::sync::mpsc::channel::<ToClient>(64);
     let responder: crate::capabilities::Responder = make_responder(to_client.clone());
 
     // In-flight hub→client delegation requests, correlated by id.
     let pending: PendingMap = Arc::new(StdMutex::new(HashMap::new()));
 
     // Live session-update forwarder (Task 13): the connection's mux
-    // label is registered SYNCHRONOUSLY here — before the dispatch loop
-    // can run `session/new` / `session/prompt` / `session/load`, whose
+    // label is registered SYNCHRONOUSLY here — before the dispatch can
+    // run `session/new` / `session/prompt` / `session/load`, whose
     // subscribe calls look the label up (a spawn-task race here would
-    // drop the very first session's subscription). The spawned task only
-    // drains the sink and re-shapes mux envelopes (`session/update`,
-    // `_buran/permissionRequest`, `_buran/permissionResolved`,
-    // `_buran/sessionUpdated`) into JSON-RPC notifications for the main
-    // loop (the single writer owner) to write. When the main loop exits
-    // (client gone), the channel closes and this task ends.
+    // drop the very first session's subscription). This task drains the
+    // mux sink and re-shapes mux envelopes (`session/update`,
+    // `_buran/*`) into JSON-RPC notifications for the writer funnel.
+    // When the connection tears down, the channel closes and it ends.
     let client_ref = {
         let label = conn.lock().await.client_label.clone();
         state.mux.register_client(&label).await
@@ -492,66 +494,62 @@ where
         });
     }
 
+    // MAIN loop — reader and writer in one task, multiplexed by select.
+    // Dispatch runs DETACHED: a parked `session/prompt` (the whole
+    // turn) must not stall this loop — reads, delegation fan-out and
+    // notification forwarding continue while the reply travels back
+    // through the queue below (the v1 loop ran dispatch inline and
+    // froze the connection's entire update stream for the turn's
+    // duration, so the end marker overtook the tail chunks). Keeping
+    // the write half in THIS task also keeps every byte of the
+    // connection in one task, matching the pre-refactor ownership the
+    // connectome (QUIC) transport was exercised against.
+    let mut writer_broken = false;
     loop {
+        // Drain everything already queued before touching the socket:
+        // the ordering contract is enqueue-order == wire-order.
+        loop {
+            match outbound_rx.try_recv() {
+                Ok(item) => {
+                    if !write_item(&mut writer, item, &pending).await {
+                        writer_broken = true;
+                        break;
+                    }
+                }
+                Err(tokio::sync::mpsc::error::TryRecvError::Empty) => break,
+                Err(tokio::sync::mpsc::error::TryRecvError::Disconnected) => {
+                    writer_broken = true;
+                    break;
+                }
+            }
+        }
+        if writer_broken {
+            break;
+        }
+
         // A connectome first-contact `initialize` was read before the
-        // dialect byte. Dispatch it once, then join the normal select.
-        // BOTH directions wait concurrently otherwise: a delegation request
-        // enqueued while this loop is parked in the socket read must still
-        // go out promptly (an idle-but-healthy subscriber must not stall
-        // the delegation for DELEGATION_TIMEOUT just because it sends nothing).
+        // dialect byte: dispatch it once, then join the normal select.
         let incoming = if let Some(frame) = preload.take() {
             Some(frame)
         } else {
             tokio::select! {
-            queued = from_responder.recv() => {
+            biased;
+            queued = outbound_rx.recv() => {
                 match queued {
-                    Some(ToClient::Notification { frame }) => {
-                        // One-way session update: write and keep serving.
-                        // Same bounded-write rule as requests.
-                        let write = write_framed(&mut writer, &frame);
-                        if tokio::time::timeout(
-                            crate::capabilities::DELEGATION_TIMEOUT,
-                            write,
-                        )
-                        .await
-                        .is_err()
-                        {
+                    Some(item) => {
+                        if !write_item(&mut writer, item, &pending).await {
                             break;
                         }
                         continue;
                     }
-                    Some(ToClient::Request { frame, reply_tx }) => {
-                        let request_id = match extract_request_id(&frame) {
-                            Some(id) => id,
-                            None => {
-                                // Malformed frame: fail this attempt
-                                // honestly rather than correlating id 0.
-                                let _ = reply_tx.send(Err(
-                                    "delegation frame failed to serialize".into(),
-                                ));
-                                continue;
-                            }
-                        };
-                        if let Ok(mut p) = pending.lock() {
-                            p.insert(request_id, reply_tx);
+                    // All senders gone: the dispatch tasks finished;
+                    // keep reading the socket until it closes.
+                    None => {
+                        match framing::read_frame(&mut reader).await {
+                            Ok(p) => Some(p),
+                            Err(_) => break,
                         }
-                        // Bounded write: a stuck subscriber fails its own
-                        // delegation attempt instead of stalling this loop
-                        // forever.
-                        let write = write_framed(&mut writer, &frame);
-                        if tokio::time::timeout(crate::capabilities::DELEGATION_TIMEOUT, write)
-                            .await
-                            .is_err()
-                            && let Some(reply_tx) = take_pending(&pending, request_id)
-                        {
-                            let _ = reply_tx.send(Err("write to subscriber timed out".into()));
-                        }
-                        // Serve the next event immediately.
-                        continue;
                     }
-                    // Responder senders dropped: no more delegation
-                    // requests; keep serving subscriber traffic.
-                    None => None,
                 }
             }
             frame = framing::read_frame(&mut reader) => match frame {
@@ -560,10 +558,8 @@ where
             },
             }
         };
-
         let payload = match incoming {
             Some(p) => p,
-            // Channel closed mid-loop: nothing more to proxy.
             None => break,
         };
         let message: serde_json::Value = match serde_json::from_slice(&payload) {
@@ -617,30 +613,47 @@ where
             .cloned()
             .unwrap_or(serde_json::Value::Null);
 
-        let response = dispatch(&method, &params, &state, &conn, &responder).await;
-        let reply = match response {
-            Ok(result) => serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "result": result,
-            }),
-            Err(message) => serde_json::json!({
-                "jsonrpc": "2.0",
-                "id": id,
-                "error": {"code": -32000, "message": message},
-            }),
-        };
-        if write_framed(&mut writer, &serde_json::to_vec(&reply)?)
-            .await
-            .is_err()
-        {
-            break;
-        }
+        // Detached dispatch: the request is handled to completion in its
+        // own task; the reply lands in the writer funnel when ready.
+        // Ordering with streamed notifications holds because both funnel
+        // through the same `to_client` queue (see the channel doc).
+        let dispatch_state = state.clone();
+        let dispatch_conn = Arc::clone(&conn);
+        let dispatch_responder = Arc::clone(&responder);
+        let dispatch_queue = to_client.clone();
+        tokio::spawn(async move {
+            let response = dispatch(
+                &method,
+                &params,
+                &dispatch_state,
+                &dispatch_conn,
+                &dispatch_responder,
+            )
+            .await;
+            let reply = match response {
+                Ok(result) => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "result": result,
+                }),
+                Err(message) => serde_json::json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32000, "message": message},
+                }),
+            };
+            match serde_json::to_vec(&reply) {
+                Ok(frame) => {
+                    let _ = dispatch_queue.send(ToClient::Reply { frame }).await;
+                }
+                Err(e) => tracing::error!(error = %e, "reply serialize failed"),
+            }
+        });
     }
 
-    // Detach: the subscriber leaves every delegation chain and the mux
-    // (its session subscriptions' channels stay behind as stale entries;
-    // the next fan-out drops the closed channels).
+    // Tear-down: detach the subscriber from delegation chains and the
+    // mux (the writer funnel dies with this task; the forwarder task
+    // ends when its sends start failing).
     let client_label = conn.lock().await.client_label.clone();
     state.delegator.client_gone(&client_label).await;
     state.mux.unregister_client(&client_label).await;
@@ -659,9 +672,58 @@ async fn write_framed<W: AsyncWrite + Unpin>(
     writer.flush().await
 }
 
+/// Write one queued outbound item to the socket. `false` = the socket
+/// is broken (write error or bounded-write timeout); the caller ends
+/// the connection. Delegation REQUEST writes keep the bounded-write
+/// rule (a stuck subscriber fails its own delegation attempt at
+/// DELEGATION_TIMEOUT instead of stalling the loop forever).
+async fn write_item<W: AsyncWrite + Unpin>(
+    writer: &mut W,
+    item: ToClient,
+    pending: &PendingMap,
+) -> bool {
+    match item {
+        ToClient::Notification { frame } => {
+            let write = write_framed(writer, &frame);
+            tokio::time::timeout(crate::capabilities::DELEGATION_TIMEOUT, write)
+                .await
+                .is_ok()
+        }
+        ToClient::Request { frame, reply_tx } => {
+            let request_id = match extract_request_id(&frame) {
+                Some(id) => id,
+                None => {
+                    // Malformed frame: fail this attempt honestly
+                    // rather than correlating id 0.
+                    let _ = reply_tx.send(Err("delegation frame failed to serialize".into()));
+                    return true;
+                }
+            };
+            if let Ok(mut p) = pending.lock() {
+                p.insert(request_id, reply_tx);
+            }
+            let write = write_framed(writer, &frame);
+            if tokio::time::timeout(crate::capabilities::DELEGATION_TIMEOUT, write)
+                .await
+                .is_err()
+                && let Some(reply_tx) = take_pending(pending, request_id)
+            {
+                let _ = reply_tx.send(Err("write to subscriber timed out".into()));
+            }
+            true
+        }
+        ToClient::Reply { frame } => write_framed(writer, &frame).await.is_ok(),
+        ToClient::Raw { bytes } => {
+            use tokio::io::AsyncWriteExt;
+            writer.write_all(&bytes).await.is_ok() && writer.flush().await.is_ok()
+        }
+    }
+}
+
 /// One queued hub→client item: a delegation request frame to write, with
-/// the slot its correlated response must land in — or a one-way
-/// session-update notification (Task 13 live streaming).
+/// the slot its correlated response must land in — a one-way
+/// session-update notification (Task 13 live streaming) — or a reply to
+/// one of the client's own requests (the detached dispatch's output).
 enum ToClient {
     Request {
         frame: Vec<u8>,
@@ -669,6 +731,14 @@ enum ToClient {
     },
     Notification {
         frame: Vec<u8>,
+    },
+    Reply {
+        frame: Vec<u8>,
+    },
+    /// Raw bytes written verbatim (no length prefix) — the dialect
+    /// handshake answer.
+    Raw {
+        bytes: Vec<u8>,
     },
 }
 
@@ -954,22 +1024,20 @@ async fn dispatch(
             if let Some(client) = state.mux.client(&client_label).await {
                 state.mux.subscribe(&session_id, client).await;
             }
-            // Streaming dialect ruling (Task 13, revised): chunk updates
-            // stream to subscribers WHILE the turn runs, but the JSON-RPC
-            // response is parked on the turn's real outcome — an earlier
-            // revision fabricated `{"stopReason": "end_turn"}` at spawn
-            // time, and clients that key their streaming lifecycle on the
-            // response (the TUI paints `[EndTurn]`, drops `streaming`)
-            // declared the turn over ~1 ms after the POST, before any
-            // text arrived. Spawn-side failures (Busy, unknown session,
-            // spawn rejection) still resolve immediately; only a healthy
-            // spawn parks the response until the turn ends. Dropping the
-            // request mid-turn is safe: the mux's completion task keeps
-            // the turn lock and the TurnGuard, so the agent is cancelled
-            // on hub shutdown regardless.
+            // Streaming dialect ruling (final): one truth per turn — the
+            // `session/prompt` response IS the turn end (the ACP
+            // contract). Parking it here is safe: this dispatch task is
+            // DETACHED from the connection loop (see serve_connection's
+            // reader loop), so the turn's duration blocks nothing, and
+            // the reply re-enters the same writer funnel as the streamed
+            // chunks — ordering (chunks before the end marker) holds by
+            // construction. An earlier revision resolved instantly with
+            // a fabricated `end_turn`; clients keyed their streaming
+            // lifecycle on it and painted the end marker before any
+            // text arrived.
             match state.mux.prompt_turn(&session_id, blocks).await {
                 Ok(outcome_rx) => {
-                    tracing::debug!(%session_id, "prompt turn spawned; parking response on its outcome");
+                    tracing::debug!(%session_id, "prompt turn spawned; response parked on its outcome");
                     match outcome_rx.await {
                         Ok(Ok(response)) => Ok(stop_reason_json(&response)),
                         Ok(Err(error)) => Err(error),
@@ -1106,6 +1174,46 @@ mod tests {
                 .unwrap();
             assert_eq!(answer[0], framing::DIALECT_BYTE);
         }
+    }
+
+    /// Preload dispatch path over an in-process duplex pair: a frame
+    /// preloaded before the handshake (the connectome first-contact
+    /// proof) must be dispatched and its reply delivered. Regression
+    /// guard for the writer-funnel refactor.
+    #[tokio::test]
+    async fn preloaded_initialize_reply_is_delivered() {
+        use tokio::io::AsyncWriteExt;
+        let (hub_end, sub_end) = tokio::net::UnixStream::pair().unwrap();
+        let state = HubState::new(crate::registry::Registry::new().handle());
+        let (reader, writer) = tokio::io::split(hub_end);
+        let preload = serde_json::json!({
+            "jsonrpc": "2.0", "id": 1, "method": "initialize",
+            "params": {"protocolVersion": 1}
+        })
+        .to_string()
+        .into_bytes();
+        tokio::spawn(serve_connection_preloaded(
+            reader,
+            writer,
+            state,
+            Some(preload),
+        ));
+        let mut sub = sub_end;
+        sub.write_all(&[framing::DIALECT_BYTE]).await.unwrap();
+        let mut answer = [0u8; 1];
+        tokio::io::AsyncReadExt::read_exact(&mut sub, &mut answer)
+            .await
+            .unwrap();
+        assert_eq!(answer[0], framing::DIALECT_BYTE);
+        let frame = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            framing::read_frame(&mut sub),
+        )
+        .await
+        .expect("initialize reply timed out")
+        .unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&frame).unwrap();
+        assert_eq!(v["id"], 1);
     }
 
     /// Spawn `serve_connection` over a socket pair with a fresh HubState;
