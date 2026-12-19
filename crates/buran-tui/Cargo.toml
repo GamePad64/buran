@@ -31,7 +31,7 @@ buran-connectome = { path = "../buran-connectome", optional = true }
 ratatui = "0.30"
 crossterm = "0.29"
 ratcn = { version = "=0.2.0", features = ["crossterm"] }
-similar = "2.7"
+similar = "3.3"
 # Multi-session mode (ADR 0016): TUI-owned hub over ACP-over-HTTP.
 # SSE decode ships in the default build (used by buran's LLM client too).
 hclient = { version = "0.1.0-alpha.20", features = ["default-transport", "json"] }

@@ -30,7 +30,7 @@ hclient-tls-rustls = "0.1.0-alpha.17"
 agent-client-protocol = { version = "5", features = ["stdio", "process", "unstable_llm_providers"] }
 agent-client-protocol-http = { workspace = true }
 axum = { workspace = true }
-rmcp = { version = "3.9.0", default-features = false, features = ["client", "server", "macros", "transport-child-process", "transport-async-rw", "transport-io"] }
+rmcp = { version = "3.16.0", default-features = false, features = ["client", "server", "macros", "transport-child-process", "transport-async-rw", "transport-io"] }
 uuid.workspace = true
 futures.workspace = true
 shellexpand = { version = "3.1.2", features = ["tilde"] }

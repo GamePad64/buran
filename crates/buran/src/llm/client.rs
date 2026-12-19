@@ -33,6 +33,12 @@ pub fn ensure_crypto_provider() {
     ONCE.call_once(|| {
         let provider = hclient_tls_rustls::rustls::crypto::CryptoProvider::get_default();
         if provider.is_none() {
+            // `ring::default_provider` is deprecated in favor of the PQ
+            // default, but the PQ default requires the aws-lc backend —
+            // and this function exists to install RING when hclient's
+            // backend is the one linked. Deliberate choice; silence the
+            // deprecation.
+            #[allow(deprecated)]
             let _ = hclient_tls_rustls::rustls::crypto::ring::default_provider().install_default();
         }
     });

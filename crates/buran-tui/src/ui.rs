@@ -1681,8 +1681,7 @@ mod tests {
     fn permission_keys_answer_through_modal() {
         let mut app = App::default();
         let mut ratcn = Ratcn::new();
-        let mut question = test_question("tool");
-        app.question = Some(question);
+        app.question = Some(test_question("tool"));
         assert!(matches!(
             send_key(&mut app, &mut ratcn, key(KeyCode::Char('y'))),
             Action::None

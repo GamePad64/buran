@@ -287,7 +287,7 @@ fn two_clients_see_the_same_update_sequence() {
 
     rt.block_on(async {
         let mut a = HubClient::connect(&env.socket).await;
-        let mut b = HubClient::connect(&env.socket).await;
+        let b = HubClient::connect(&env.socket).await;
 
         // Client A creates the session (auto-subscribed at session/new).
         let created = a
