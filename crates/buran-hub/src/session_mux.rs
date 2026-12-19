@@ -600,18 +600,23 @@ impl SessionMux {
     }
 
     /// Run one turn with streaming (Task 13): like [`SessionMux::prompt`],
-    /// but resolves as soon as the turn is SPAWNED — the request
-    /// returns while the agent still runs, chunk updates flow to
-    /// subscribers through the session's pump, and a concurrent second
-    /// prompt still gets [`MuxError::Busy`] (the turn lock moves into
-    /// the detached completion task and is released only when the turn
-    /// ends). The completion task also owns the [`TurnGuard`], so a hub
-    /// shutdown mid-turn still cancels the agent.
+    /// but resolves as soon as the turn is SPAWNED — chunks stream to
+    /// subscribers through the session's pump while it runs, and a
+    /// concurrent second prompt still gets [`MuxError::Busy`] (the turn
+    /// lock moves into the detached completion task and is released only
+    /// when the turn ends). The completion task also owns the
+    /// [`TurnGuard`], so a hub shutdown mid-turn still cancels the agent.
+    /// The turn's REAL outcome is delivered on the returned oneshot when
+    /// the turn finishes: the caller decides whether to park its
+    /// JSON-RPC response on it (the hub's `session/prompt` does — a
+    /// fabricated `end_turn` at spawn time made the TUI end its
+    /// streaming lifecycle before any text arrived) or fire-and-forget
+    /// (the webui, which ignores the prompt response entirely).
     pub async fn prompt_turn(
         &self,
         session_id: &str,
         blocks: Vec<ContentBlock>,
-    ) -> Result<(), MuxError> {
+    ) -> Result<tokio::sync::oneshot::Receiver<Result<PromptResponse, String>>, MuxError> {
         let core = self.core(session_id).await;
         // Owned guard over the session's turn lock (`OwnedMutexGuard`):
         // `try_lock_owned` consumes an owning Arc of the mutex, so take
@@ -648,16 +653,35 @@ impl SessionMux {
         let mux = self.clone();
         let attached = self.is_attached(session_id).await;
         let sid = session_id.to_string();
+        let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let outcome = worker.await;
             drop(guard);
             drop(turn);
             drop(agent);
-            if attached && matches!(outcome, Ok(Err(_))) {
+            let report = match outcome {
+                Ok(Ok(response)) => Ok(response),
+                Ok(Err(error)) => Err(error),
+                Err(join_error) => {
+                    // Mirror `prompt`'s join handling: a cancelled worker
+                    // (the caller dropped out) or a panic reports as an
+                    // agent error either way.
+                    Err(if join_error.is_cancelled() {
+                        "turn aborted".to_string()
+                    } else {
+                        format!("turn panicked: {join_error}")
+                    })
+                }
+            };
+            // First send wins; the caller may have dropped the receiver
+            // (fire-and-forget prompt), which is fine.
+            let failed = report.is_err();
+            let _ = outcome_tx.send(report);
+            if attached && failed {
                 mux.announce_dead(&sid);
             }
         });
-        Ok(())
+        Ok(outcome_rx)
     }
 
     /// Whether this session has a specifically attached agent (vs a

@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::sync::Mutex;
 
-use agent_client_protocol::v1::schema::ContentBlock;
+use agent_client_protocol::v1::schema::{ContentBlock, PromptResponse};
 use buran_hub_client::framing;
 
 use crate::registry::{RegistryHandle, SessionEntry, SessionState};
@@ -718,6 +718,13 @@ fn extract_request_id(frame: &[u8]) -> Option<u64> {
         .as_u64()
 }
 
+/// The `session/prompt` result: the turn's real stop reason, in the
+/// snake_case wire shape clients (`StopReason::from_wire` on the TUI
+/// side) already parse.
+fn stop_reason_json(response: &PromptResponse) -> serde_json::Value {
+    serde_json::json!({ "stopReason": serde_json::to_value(response.stop_reason).unwrap_or_else(|_| "end_turn".into()) })
+}
+
 /// Remove and return one pending reply slot.
 fn take_pending(
     pending: &PendingMap,
@@ -947,18 +954,30 @@ async fn dispatch(
             if let Some(client) = state.mux.client(&client_label).await {
                 state.mux.subscribe(&session_id, client).await;
             }
-            // Streaming dialect ruling (Task 13): the request resolves as
-            // soon as the turn SPAWNS; chunk updates stream to
-            // subscribers while it runs, and the turn worker's stop
-            // result is consumed by this DETACHED waiter (its drop also
-            // releases the turn lock and — via the mux's TurnGuard —
-            // cancels the agent if the hub dies mid-turn). Without the
-            // detach, the request would park on the agent's full turn and
-            // socket clients would never see live text before the end.
+            // Streaming dialect ruling (Task 13, revised): chunk updates
+            // stream to subscribers WHILE the turn runs, but the JSON-RPC
+            // response is parked on the turn's real outcome — an earlier
+            // revision fabricated `{"stopReason": "end_turn"}` at spawn
+            // time, and clients that key their streaming lifecycle on the
+            // response (the TUI paints `[EndTurn]`, drops `streaming`)
+            // declared the turn over ~1 ms after the POST, before any
+            // text arrived. Spawn-side failures (Busy, unknown session,
+            // spawn rejection) still resolve immediately; only a healthy
+            // spawn parks the response until the turn ends. Dropping the
+            // request mid-turn is safe: the mux's completion task keeps
+            // the turn lock and the TurnGuard, so the agent is cancelled
+            // on hub shutdown regardless.
             match state.mux.prompt_turn(&session_id, blocks).await {
-                Ok(()) => {
-                    tracing::debug!(%session_id, "prompt turn spawned");
-                    Ok(serde_json::json!({ "stopReason": "end_turn" }))
+                Ok(outcome_rx) => {
+                    tracing::debug!(%session_id, "prompt turn spawned; parking response on its outcome");
+                    match outcome_rx.await {
+                        Ok(Ok(response)) => Ok(stop_reason_json(&response)),
+                        Ok(Err(error)) => Err(error),
+                        // The completion task died without reporting
+                        // (hub shutting down): report honestly rather
+                        // than hang the client.
+                        Err(_) => Err("turn outcome lost: hub is shutting down".to_string()),
+                    }
                 }
                 Err(crate::session_mux::MuxError::Busy) => {
                     tracing::debug!(%session_id, "prompt turn busy");
