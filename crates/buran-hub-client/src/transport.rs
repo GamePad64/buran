@@ -303,9 +303,9 @@ where
         while let Ok(frame) = framing::read_frame(&mut reader).await {
             let v: serde_json::Value =
                 serde_json::from_slice(&frame).unwrap_or(serde_json::Value::Null);
-            // Env-gated wire trace (BURAN_TUI_DEBUG=1): stderr only, so it
+            // Env-gated wire trace (BURAN_HUB_CLIENT_DEBUG=1): stderr only, so it
             // never reaches the transcript or the ACP channel.
-            if std::env::var_os("BURAN_TUI_DEBUG").is_some() {
+            if std::env::var_os("BURAN_HUB_CLIENT_DEBUG").is_some() {
                 let s = serde_json::to_string(&v).unwrap_or_default();
                 eprintln!("buran-tui wire: {}", &s[..s.len().min(160)]);
             }
