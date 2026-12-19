@@ -35,7 +35,6 @@ uuid.workspace = true
 futures.workspace = true
 shellexpand = { version = "3.1.2", features = ["tilde"] }
 dirs.workspace = true
-itertools.workspace = true
 toml_edit.workspace = true
 tokio-util.workspace = true
 tracing-appender.workspace = true

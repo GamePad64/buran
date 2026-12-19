@@ -21,6 +21,8 @@ anyhow.workspace = true
 thiserror.workspace = true
 clap.workspace = true
 tracing.workspace = true
+getrandom.workspace = true
+jiff.workspace = true
 tracing-subscriber.workspace = true
 agent-client-protocol = { version = "5", features = ["stdio", "process"] }
 

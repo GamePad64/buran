@@ -448,15 +448,7 @@ impl AgentLoop {
             });
             let command = command.clone();
             let timeout = std::time::Duration::from_secs(self.hook_timeout_secs);
-            // spawn_blocking: see the post_tool_use call site.
-            let fired = tokio::task::spawn_blocking(move || {
-                crate::hooks::run_hook(&command, &event, timeout)
-            })
-            .await
-            .unwrap_or_else(|_| {
-                tracing::warn!("on_turn_end hook task panicked — ignored");
-                None
-            });
+            let fired = crate::hooks::run_hook(&command, &event, timeout).await;
             if fired.is_none() {
                 tracing::warn!("on_turn_end hook failed — ignored (observe-only)");
             }
@@ -765,17 +757,7 @@ impl AgentLoop {
                             let command_for_hook = command.clone();
                             let event = event.clone();
                             let timeout = std::time::Duration::from_secs(self.hook_timeout_secs);
-                            // AGENTS.md: no blocking I/O inside the tokio
-                            // context — the sync runner parks its worker
-                            // for up to `timeout`.
-                            match tokio::task::spawn_blocking(move || {
-                                crate::hooks::run_hook(&command_for_hook, &event, timeout)
-                            })
-                            .await
-                            .unwrap_or_else(|_| {
-                                tracing::warn!("hook task panicked — fail-open");
-                                None
-                            }) {
+                            match crate::hooks::run_hook(&command_for_hook, &event, timeout).await {
                                 // Empty stdout on exit 0 is the classic
                                 // misconfiguration (a bell/notify script
                                 // reused as post_tool_use): blanking every

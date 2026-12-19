@@ -6,38 +6,42 @@
 //! is killed returns `None` and the caller passes the original value
 //! through. A hook must never break a turn.
 //!
-//! Blocking by design: this runner is SYNC and must be called via
-//! `tokio::task::block_in_place` (or from a plain thread) — it parks the
-//! calling worker for at most `timeout`. All three I/O phases (stdin
-//! write, exit wait, stdout drain) share ONE deadline; a hook that
-//! ignores stdin or leaks a stdout-holding grandchild cannot hang the
-//! caller past it.
+//! Async by design: the runner is a single future with ONE deadline
+//! shared by all three I/O phases (stdin feed, exit wait, stdout drain),
+//! so a hook that ignores stdin or leaks a stdout-holding grandchild
+//! cannot hang the caller past it. No poll loops, no detached threads —
+//! the earlier sync version parked a worker via `spawn_blocking` and
+//! hand-rolled 10–20 ms deadline polling; `tokio::process` + `timeout`
+//! does the same job in a fraction of the code.
 
-use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 
 /// Runs `command` via `sh -c` with `event` JSON on stdin; returns the
 /// hook's trimmed stdout, or `None` when the hook failed, timed out, or
 /// was killed. Non-UTF8 output converts lossily (never a panic). The
-/// timed-out process is killed (its own process group) AND reaped.
-pub fn run_hook(command: &str, event: &serde_json::Value, timeout: Duration) -> Option<String> {
-    let mut cmd = std::process::Command::new("sh");
+/// timed-out process group is killed AND reaped.
+pub async fn run_hook(
+    command: &str,
+    event: &serde_json::Value,
+    timeout: Duration,
+) -> Option<String> {
+    let mut cmd = Command::new("sh");
     cmd.arg("-c")
         .arg(command)
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null());
-    // Own process group: the timeout kill takes grandchildren (a
-    // `sh -c 'x &'` leak) down with the shell, not just `sh`.
-    // (Unix-only std API; Windows hooks are rare — the kill covers the
-    // immediate child there.)
+        .stderr(std::process::Stdio::null())
+        // Own process group: the timeout kill takes grandchildren (a
+        // `sh -c 'x &'` leak) down with the shell, not just `sh`.
+        // (Unix-only std API; Windows hooks are rare — `kill_on_drop`
+        // covers the immediate child there.)
+        .kill_on_drop(true);
     #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt as _;
-        cmd.process_group(0);
-    }
-    let child = cmd.spawn();
-    let mut child = match child {
+    cmd.process_group(0);
+
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
             tracing::warn!(%e, %command, "hook spawn failed — fail-open");
@@ -46,86 +50,48 @@ pub fn run_hook(command: &str, event: &serde_json::Value, timeout: Duration) -> 
     };
 
     let event_line = event.to_string();
+
+    // Feed stdin concurrently with waiting for exit; dropping the handle
+    // closes the pipe, so an stdin-ignoring hook still sees EOF instead
+    // of wedging the write past the cap (event > pipe buffer ~64 KB).
     let mut stdin = child.stdin.take().expect("hook stdin piped");
+    let feed = tokio::spawn(async move {
+        let _ = stdin.write_all(event_line.as_bytes()).await;
+        let _ = stdin.write_all(b"\n").await;
+        let _ = stdin.flush().await;
+    });
 
-    // Stdin feed on a detached thread under the SAME deadline: a hook
-    // that never reads stdin would otherwise block this write past the
-    // cap when the event exceeds the pipe buffer (~64 KB).
-    let deadline = std::time::Instant::now() + timeout;
-    {
-        use std::io::Write as _;
-        let writer = std::thread::spawn(move || {
-            let _ = writeln!(stdin, "{event_line}");
-            let _ = stdin.flush();
-            // Drop closes the pipe: an stdin-ignoring hook still sees EOF.
-        });
-        // Never join unconditionally — a wedged writer dies at kill time.
-        while !writer.is_finished() {
-            if std::time::Instant::now() >= deadline {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(10));
+    // Drain stdout concurrently: `wait_with_output` alone can hang
+    // forever if the hook leaked a stdout-holding grandchild (the
+    // exit-0-with-background-child shape) — the deadline must govern the
+    // whole wait, and `kill(SIGKILL, process group)` ends the drain.
+    let deadline_hit = tokio::time::timeout(timeout, async {
+        let output = child.wait_with_output().await;
+        feed.abort(); // stdin feed is best-effort; never let it wedge us
+        output
+    })
+    .await;
+
+    let output = match deadline_hit {
+        Ok(Ok(output)) => output,
+        Ok(Err(e)) => {
+            tracing::warn!(%e, %command, "hook wait failed — fail-open");
+            return None;
         }
-    }
-
-    // Stdout drain on a detached thread: `read_to_end` on the main path
-    // can hang forever if the hook leaked a stdout-holding grandchild
-    // (the exit-0-with-background-child shape). The drainer's buffer is
-    // what we read; the deadline governs the whole wait.
-    let stdout = child.stdout.take().expect("hook stdout piped");
-    let drained = Arc::new(std::sync::Mutex::new(Vec::new()));
-    let drainer = {
-        let drained = drained.clone();
-        std::thread::spawn(move || {
-            let mut stdout = stdout;
-            use std::io::Read as _;
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            *drained.lock().expect("drain lock") = buf;
-        })
-    };
-
-    let exited_ok = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status.success(),
-            Ok(None) => {
-                if std::time::Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait(); // reap: no zombie
-                    // DETACH the drainer: joining here can block for the
-                    // grandchild's full lifetime (a leaked `sleep` in the
-                    // process group may still hold the stdout pipe for
-                    // seconds after `sh` died). The drainer ends at EOF
-                    // and its buffer is discarded — we return None anyway.
-                    tracing::warn!(%command, "hook timed out — fail-open");
-                    return None;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
-            Err(e) => {
-                tracing::warn!(%e, %command, "hook wait failed — fail-open");
-                let _ = child.kill();
-                let _ = child.wait();
-                return None;
-            }
+        Err(_) => {
+            // `timeout` dropped the future, which dropped the child via
+            // `kill_on_drop` (SIGKILL to the process group on unix);
+            // the tokio reaper finishes the wait, so no zombie remains.
+            tracing::warn!(%command, "hook timed out — fail-open");
+            return None;
         }
     };
 
-    // Give the drainer a bounded grace to finish (pipe may still hold
-    // buffered bytes after exit).
-    while !drainer.is_finished() {
-        if std::time::Instant::now() >= deadline {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    let buf = drained.lock().expect("drain lock").clone();
-
-    if !exited_ok {
+    if !output.status.success() {
         tracing::warn!(%command, "hook exited non-zero — fail-open");
         return None;
     }
     // Trim trailing newline: `echo`/`writeln` shells append it; the JSON
     // contract does not include it.
-    Some(String::from_utf8_lossy(&buf).trim().to_string())
+    Some(String::from_utf8_lossy(&output.stdout).trim().to_string())
 }

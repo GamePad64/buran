@@ -199,29 +199,11 @@ async fn list_initial_sessions(
         .collect()
 }
 
-/// Random hex token from the OS entropy source.
+/// Random hex token from the OS entropy source. No weak time+pid
+/// fallback: `getrandom::fill` fails loud, and a constant/derivable token
+/// on an exposed bind is worse than a startup error.
 fn generate_token() -> String {
-    use std::fmt::Write;
-    let bytes: [u8; 16] = std::fs::File::open("/dev/urandom")
-        .and_then(|mut f| {
-            use std::io::Read;
-            let mut buf = [0u8; 16];
-            f.read_exact(&mut buf)?;
-            Ok(buf)
-        })
-        .unwrap_or_else(|_| {
-            // Fallback: time + pid entropy; weaker but better than a
-            // constant token on an exposed bind.
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            let pid = std::process::id() as u128;
-            (nanos ^ (pid << 64)).to_le_bytes()
-        });
-    let mut out = String::with_capacity(32);
-    for b in bytes {
-        write!(out, "{b:02x}").unwrap();
-    }
-    out
+    let mut bytes = [0u8; 16];
+    getrandom::fill(&mut bytes).expect("OS entropy unavailable for the webui session token");
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
 }

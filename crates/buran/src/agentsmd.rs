@@ -18,8 +18,6 @@
 
 use std::path::{Path, PathBuf};
 
-use itertools::Itertools as _;
-
 /// Default searched names (ADR 0003).
 pub const DEFAULT_FILES: &[&str] = &["AGENTS.md"];
 
@@ -61,11 +59,11 @@ pub fn load_system_instructions_with(project_dir: Option<&Path>, names: &[String
     }
 
     // Phase 3: dedup keeping FIRST occurrence — a symlink twin loads once,
-    // at the symlink's position. `unique()` is global first-wins, same
-    // contract the HashSet version had, without the manual insert-filter.
+    // at the symlink's position (global first-wins).
+    let mut seen = std::collections::HashSet::new();
     let texts: Vec<String> = canonical
         .into_iter()
-        .unique()
+        .filter(|real| seen.insert(real.clone()))
         .filter_map(|real| {
             std::fs::read_to_string(&real)
                 .map_err(|source| {

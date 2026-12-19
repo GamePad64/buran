@@ -27,6 +27,7 @@ use buran_hub_client::framing;
 use crate::registry::{RegistryHandle, SessionEntry, SessionState};
 use crate::session_mux::AgentLink;
 use crate::state_file;
+use crate::state_file::now_millis;
 
 /// Resurrected agents awaiting `SessionMux::load`'s attach step. The
 /// loader runs inside a closure the mux owns, so it cannot call
@@ -1026,11 +1027,7 @@ async fn dispatch(
 async fn mint_session_id(conn: &Arc<Mutex<PerConnection>>) -> String {
     let mut conn = conn.lock().await;
     conn.next_id += 1;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    format!("hub-{now}-{}", conn.next_id)
+    format!("hub-{}-{}", now_millis(), conn.next_id)
 }
 
 #[cfg(test)]

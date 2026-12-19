@@ -22,6 +22,7 @@ anyhow.workspace = true
 thiserror.workspace = true
 clap.workspace = true
 tracing.workspace = true
+getrandom.workspace = true
 rust-embed = { version = "8", features = ["interpolate-folder-path"] }
 # default-features = false: feature unification would force the sibling
 # connectome deps to compile under --no-default-features (ADR 0016).

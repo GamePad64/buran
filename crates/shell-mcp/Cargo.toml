@@ -16,7 +16,7 @@ schemars.workspace = true
 # Direct kill(2) for signal delivery: no external `kill` binary at runtime.
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-tokio = { workspace = true, features = ["full"] }
+tokio = { workspace = true, features = ["rt-multi-thread", "macros", "process", "io-util", "sync", "time", "signal", "io-std", "fs"] }
 serde.workspace = true
 serde_json.workspace = true
 clap.workspace = true

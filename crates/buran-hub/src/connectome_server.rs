@@ -312,11 +312,8 @@ pub fn hub_dial_error(err: DialError) -> anyhow::Error {
 
 fn bearer_secret() -> anyhow::Result<String> {
     let mut bytes = [0u8; 32];
-    let mut file = std::fs::File::open("/dev/urandom").map_err(|e| {
-        anyhow::anyhow!("opening /dev/urandom for the connectome first-contact secret: {e}")
-    })?;
-    std::io::Read::read_exact(&mut file, &mut bytes)
-        .map_err(|e| anyhow::anyhow!("reading the connectome first-contact secret: {e}"))?;
+    getrandom::fill(&mut bytes)
+        .map_err(|e| anyhow::anyhow!("OS entropy for the connectome first-contact secret: {e}"))?;
     Ok(hex_bytes(&bytes))
 }
 

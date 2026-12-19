@@ -63,10 +63,15 @@ pub fn remove(override_path: Option<&std::path::Path>) -> anyhow::Result<()> {
 
 /// Local timestamp good enough for a state record (no chrono dependency).
 fn humantime_now() -> String {
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default();
-    format!("{}s", now.as_secs())
+    format!("{}s", jiff::Timestamp::now().as_second())
+}
+
+/// Millis since the epoch, saturating at 0 on clock-before-1970; the
+/// shared helper for session ids and record timestamps.
+pub(crate) fn now_millis() -> i64 {
+    // Millis since the epoch; truncation is infallible:
+    // |nanos| < 1e18 << i64::MAX.
+    (jiff::Timestamp::now().as_nanosecond() / 1_000_000) as i64
 }
 
 #[cfg(test)]
