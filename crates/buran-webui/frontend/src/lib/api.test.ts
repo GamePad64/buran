@@ -1,47 +1,55 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { decode, encode, fetchQr, type InEnvelope } from './api';
+import {
+  decodeNotification,
+  encodeRequest,
+  fetchQr,
+  rpcId,
+  type RpcRequest,
+} from './api';
 
-describe('envelope codec', () => {
-  it('decodes a session_update with flattened payload', () => {
-    const env = decode('{"type":"session_update","session_id":"s1","sessionUpdate":"agent_message_chunk"}');
-    expect(env.type).toBe('session_update');
-    if (env.type === 'session_update') {
-      expect(env.session_id).toBe('s1');
-      expect(env.sessionUpdate).toBe('agent_message_chunk');
-    }
-  });
-
-  it('decodes a permission_request with options', () => {
-    const env = decode(
-      '{"type":"permission_request","session_id":"s1","request_id":7,"options":[{"name":"Allow","kind":"allow_once"}]}',
+describe('JSON-RPC codec', () => {
+  it('decodes a session/update notification', () => {
+    const n = decodeNotification(
+      '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"s1","update":{"sessionUpdate":"agent_message_chunk"}}}',
     );
-    expect(env.type).toBe('permission_request');
-    if (env.type === 'permission_request') {
-      expect(env.request_id).toBe(7);
-      expect(env.options?.[0]?.name).toBe('Allow');
-    }
+    expect(n.method).toBe('session/update');
+    const p = n as { params: { sessionId: string; update: Record<string, unknown> } };
+    expect(p.params.sessionId).toBe('s1');
+    expect(p.params.update.sessionUpdate).toBe('agent_message_chunk');
   });
 
-  it('decodes sessions list', () => {
-    const env = decode('{"type":"sessions","sessions":[{"session_id":"a","cwd":"/tmp"}]}');
-    expect(env.type).toBe('sessions');
+  it('decodes a permission/request notification', () => {
+    const n = decodeNotification(
+      '{"jsonrpc":"2.0","method":"permission/request","params":{"sessionId":"s1","request_id":7,"request":{"options":[{"name":"Allow","kind":"allow_once"}]}}}',
+    );
+    expect(n.method).toBe('permission/request');
+    const p = n as { params: { request_id: number; request: { options: { name: string }[] } } };
+    expect(p.params.request_id).toBe(7);
+    expect(p.params.request.options[0]?.name).toBe('Allow');
   });
 
-  it('turns unknown types into an error envelope', () => {
-    const env = decode('{"type":"hover","x":1}');
-    expect(env).toEqual({ type: 'error', message: expect.stringContaining('hover') });
+  it('passes unknown methods through verbatim', () => {
+    const n = decodeNotification('{"jsonrpc":"2.0","method":"_buran/sessionUpdated","params":{}}');
+    expect(n.method).toBe('_buran/sessionUpdated');
   });
 
-  it('roundtrips an inbound prompt in snake_case', () => {
-    const inbound: InEnvelope = {
-      type: 'prompt',
-      session_id: 's1',
-      blocks: [{ type: 'text', text: 'hi' }],
+  it('wraps a response-looking frame as _unknown (no method)', () => {
+    const n = decodeNotification('{"jsonrpc":"2.0","id":3,"result":null}');
+    expect(n.method).toBe('_unknown');
+  });
+
+  it('roundtrips a request with jsonrpc envelope and camelCase params', () => {
+    const req: RpcRequest = {
+      jsonrpc: '2.0',
+      id: rpcId(),
+      method: 'session/prompt',
+      params: { sessionId: 's1', blocks: [{ type: 'text', text: 'hi' }] },
     };
-    expect(JSON.parse(encode(inbound))).toEqual({
-      type: 'prompt',
-      session_id: 's1',
-      blocks: [{ type: 'text', text: 'hi' }],
+    expect(JSON.parse(encodeRequest(req))).toEqual({
+      jsonrpc: '2.0',
+      id: req.id,
+      method: 'session/prompt',
+      params: { sessionId: 's1', blocks: [{ type: 'text', text: 'hi' }] },
     });
   });
 });

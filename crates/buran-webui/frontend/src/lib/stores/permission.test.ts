@@ -2,10 +2,12 @@ import { describe, expect, it } from 'vitest';
 import { permission } from './permission.svelte';
 
 const request = {
-  type: 'permission_request' as const,
-  session_id: 's1',
-  request_id: 1,
-  options: [{ name: 'Allow', kind: 'allow_once' }],
+  method: 'permission/request' as const,
+  params: {
+    sessionId: 's1',
+    request_id: 1,
+    request: { options: [{ name: 'Allow', kind: 'allow_once' }] },
+  },
 };
 
 describe('permission store', () => {
@@ -15,6 +17,13 @@ describe('permission store', () => {
     expect(permission.current?.request_id).toBe(1);
     permission.resolve();
     expect(permission.current).toBeNull();
+  });
+
+  it('lifts options out of the nested request payload', () => {
+    permission.open(request);
+    expect(permission.current?.options[0]?.name).toBe('Allow');
+    expect(permission.current?.sessionId).toBe('s1');
+    permission.resolve();
   });
 
   it('resolveIf closes only the matching request', () => {
@@ -27,13 +36,19 @@ describe('permission store', () => {
 
   it('a newer request replaces the older one', () => {
     permission.open(request);
-    permission.open({ ...request, request_id: 2 });
+    permission.open({
+      method: 'permission/request',
+      params: { ...request.params, request_id: 2 },
+    });
     expect(permission.current?.request_id).toBe(2);
     permission.resolve();
   });
 
   it('normalizes a missing options array to empty', () => {
-    permission.open({ type: 'permission_request', session_id: 's1', request_id: 3 });
+    permission.open({
+      method: 'permission/request',
+      params: { sessionId: 's1', request_id: 3 },
+    });
     expect(permission.current?.options).toEqual([]);
     permission.resolve();
   });

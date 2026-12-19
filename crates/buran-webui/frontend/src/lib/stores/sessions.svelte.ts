@@ -1,6 +1,9 @@
 // Session list store: registry + client state (attached, turning, dead)
 // and cwd/state filters.
-import type { SessionInfo, SessionUpdateEnvelope } from '$lib/api';
+import type { SessionInfo } from '$lib/api';
+
+/** The params of a `session/update` notification (hub ACP update shape). */
+export type SessionUpdateParams = { sessionId: string; update: Record<string, unknown> };
 
 export type SessionState = 'idle' | 'turning' | 'dead';
 
@@ -46,10 +49,11 @@ class SessionsStore {
     if (s) s.state = 'idle';
   }
 
-  /** A session_update with a `stop` completion marks the turn done. */
-  applyUpdate(env: SessionUpdateEnvelope) {
-    const kind = env['sessionUpdate'];
-    const s = this.byId[env.session_id];
+  /** A session/update notification with a `stop` completion marks the
+   * turn done. */
+  applyUpdate(params: SessionUpdateParams) {
+    const kind = params.update['sessionUpdate'];
+    const s = this.byId[params.sessionId];
     if (!s) return;
     if (kind === 'agent_message_chunk' || kind === 'agent_thought_chunk') {
       s.state = 'turning';

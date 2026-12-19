@@ -1,16 +1,24 @@
 // Pending permission request: non-null while the modal is open.
-import type { PermissionRequestEnvelope } from '$lib/api';
+import type { PermissionRequestNotification } from '$lib/api';
 
-export type PendingPermission = PermissionRequestEnvelope & { options: NonNullable<PermissionRequestEnvelope['options']> };
+export type PendingPermission = PermissionRequestNotification['params'] & {
+  options: { name?: string; kind?: string; [key: string]: unknown }[];
+};
 
 class PermissionStore {
   current = $state<PendingPermission | null>(null);
 
-  open(env: PermissionRequestEnvelope) {
-    this.current = { ...env, options: env.options ?? [] };
+  open(n: PermissionRequestNotification) {
+    const req = n.params.request ?? {};
+    this.current = {
+      ...(req as PendingPermission),
+      sessionId: n.params.sessionId,
+      request_id: n.params.request_id,
+      options: (req['options'] as PendingPermission['options']) ?? [],
+    };
   }
 
-  /** Resolve locally (after sending the permission envelope). */
+  /** Resolve locally (after sending the permission reply). */
   resolve() {
     this.current = null;
   }

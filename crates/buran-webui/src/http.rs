@@ -1,5 +1,11 @@
-//! HTTP surface: embedded statics, REST sessions, WS envelope bridge, and
-//! the restricted fs endpoints.
+//! HTTP surface: embedded statics, REST sessions, JSON-RPC-over-WS bridge,
+//! and the restricted fs endpoints.
+//!
+//! The browser ↔ webui WS channel speaks JSON-RPC 2.0: the browser sends
+//! requests (with `id`), the webui answers `result`/`error` with the same
+//! `id` and emits notifications (no `id`) for hub-driven events. The
+//! webui never calls the browser — requests flow one way only; the
+//! double-ended property is a future extension, not v1.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -12,7 +18,8 @@ use axum::http::StatusCode;
 use axum::response::{Html, IntoResponse, Json, Response};
 use axum::routing::get;
 use rust_embed::RustEmbed;
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
+use serde_json::{Value, json};
 use tokio::sync::{Mutex, broadcast};
 
 use crate::fs_server::{self, FsError};
@@ -22,82 +29,24 @@ use crate::fs_server::{self, FsError};
 #[folder = "assets/"]
 struct Assets;
 
-/// Outbound envelope: webui → browser.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum OutEnvelope {
-    SessionUpdate {
-        session_id: String,
-        #[serde(flatten)]
-        payload: serde_json::Value,
-    },
-    PermissionRequest {
-        session_id: String,
-        request_id: i64,
-        #[serde(flatten)]
-        payload: serde_json::Value,
-    },
-    PermissionResolved {
-        session_id: String,
-        request_id: i64,
-        #[serde(flatten)]
-        payload: serde_json::Value,
-    },
-    Sessions {
-        sessions: Vec<serde_json::Value>,
-    },
-}
-
-/// Inbound envelope: browser → webui.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum InEnvelope {
-    Prompt {
-        session_id: String,
-        blocks: Vec<serde_json::Value>,
-    },
-    Cancel {
-        session_id: String,
-    },
-    Permission {
-        session_id: String,
-        request_id: i64,
-        outcome: serde_json::Value,
-    },
-    NewSession {
-        cwd: String,
-    },
-    Attach {
-        session_id: String,
-    },
-    Detach {
-        session_id: String,
-    },
-}
-
 /// A session the hub tracks, as the REST layer serves it.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct SessionInfo {
     pub session_id: String,
     pub cwd: String,
 }
 
 /// Hub-facing side the WS bridge talks through. Production wires a real
-/// `HubConnection` pump into it; tests inject fakes. Splitting send
-/// (browser → hub requests) from the update broadcast (hub → browsers)
-/// keeps the WS handler simple and single-direction per socket half.
-///
-/// Envelope dialect note for the SPA author (Task 11): the browser ↔ webui
-/// envelope field casing is **snake_case** (`session_id`, `request_id`);
-/// the hub JSON-RPC protocol itself is **camelCase** (`sessionId`,
-/// `requestId` on the wire). The translation happens entirely inside the
-/// webui — the SPA only ever sees snake_case.
+/// hub connection into it; tests inject fakes. `call` mirrors the hub
+/// dialect's request/response shape: a named method + camelCase params in,
+/// a JSON result out.
 pub trait HubLink: Send + Sync + 'static {
-    /// Forward a browser envelope to the hub (as [`buran_hub_client::HubRequest`]-shaped traffic).
-    fn forward(
+    /// Forward a browser JSON-RPC request to the hub and await its result.
+    fn call(
         &self,
-        envelope: InEnvelope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>>;
+        method: String,
+        params: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send + '_>>;
 }
 
 /// Inbox of sessions learned from hub responses, drained by AppState into
@@ -108,7 +57,7 @@ pub type Registry = Arc<Mutex<Vec<SessionInfo>>>;
 #[derive(Clone)]
 pub struct AppState {
     /// Broadcast channel every attached browser socket subscribes to.
-    pub events: broadcast::Sender<OutEnvelope>,
+    pub events: broadcast::Sender<Value>,
     /// Session id → cwd, backing the fs restriction and `/api/sessions`.
     pub sessions: Arc<Mutex<HashMap<String, SessionInfo>>>,
     /// Per-browser attached-session subscriptions (brief's
@@ -189,30 +138,26 @@ impl AppState {
 }
 
 /// Production hub→browser pump (final-fix B2): drains a hub connection's
-/// update stream and re-shapes every hub notification into an
-/// [`OutEnvelope`] on `events`, so connected browsers receive
-/// session updates and permission traffic without polling.
+/// update stream and re-shapes every hub notification into a JSON-RPC
+/// notification on `events`, so connected browsers receive session updates
+/// and permission traffic without polling.
 ///
 /// The hub socket dialect delivers NAMED JSON-RPC notifications
 /// (`session/update`, `_buran/permissionRequest`,
 /// `_buran/permissionResolved`, `_buran/sessionUpdated`); `HubUpdate`
-/// carries the raw envelope as `payload`. Translation per shape:
-/// - `session/update` → `SessionUpdate` (the inner `update` object
-///   flattened per the SPA contract);
-/// - `_buran/permissionRequest` → `PermissionRequest` (session and
-///   request id lifted from the params);
-/// - `_buran/permissionResolved` → `PermissionResolved` (same);
-/// - anything else (`_buran/sessionUpdated`, unknown methods) → skipped:
-///   the v1 browser envelope has no shape for them, and inventing one
-///   here would leak hub-internal naming into the SPA contract.
+/// carries the raw frame as `payload`. Mapping per shape:
+/// - `session/update` → `session/update` (params carried through);
+/// - `_buran/permissionRequest` → `permission/request`;
+/// - `_buran/permissionResolved` → `permission/resolved`;
+/// - anything else → passed through verbatim (the JSON-RPC envelope needs
+///   no translation, and unknown hub methods stay inspectable in the SPA
+///   console instead of vanishing at the webui boundary).
 ///
-/// Snake_case rule: the browser channel is `session_id`/`request_id`
-/// (the hub wire is camelCase); the translation happens HERE (the SPA
-/// never sees hub casing). A broadcast with no receivers (no browser
-/// attached) is fine — `send` errors are ignored.
+/// A broadcast with no receivers (no browser attached) is fine — `send`
+/// errors are ignored.
 pub fn pump_hub_updates(
     mut updates: tokio::sync::broadcast::Receiver<buran_hub_client::transport::HubUpdate>,
-    events: tokio::sync::broadcast::Sender<OutEnvelope>,
+    events: tokio::sync::broadcast::Sender<Value>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
@@ -223,68 +168,43 @@ pub fn pump_hub_updates(
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
             };
-            if let Some(envelope) = translate_hub_update(&update) {
+            if let Some(notification) = translate_hub_update(&update) {
                 // A send error means no browser is attached yet — a no-op,
                 // not a fault.
-                let _ = events.send(envelope);
+                let _ = events.send(notification);
             }
         }
     })
 }
 
-/// Translate ONE hub update into zero or one browser envelope (the
-/// pure seam [`pump_hub_updates`] loops over; unit-testable without a
-/// broadcast channel).
-pub fn translate_hub_update(
-    update: &buran_hub_client::transport::HubUpdate,
-) -> Option<OutEnvelope> {
+/// Translate ONE hub update into a JSON-RPC notification (`None` only for
+/// a frame without a `method` — a response reaching this pump would be a
+/// hub-side bug). The pure seam [`pump_hub_updates`] loops over;
+/// unit-testable without a broadcast channel.
+pub fn translate_hub_update(update: &buran_hub_client::transport::HubUpdate) -> Option<Value> {
     let payload = &update.payload;
-    let method = payload.get("method").and_then(|m| m.as_str());
-    let params = payload
-        .get("params")
-        .cloned()
-        .unwrap_or(serde_json::Value::Null);
-    let session_id = params
-        .get("sessionId")
-        .and_then(|s| s.as_str())
-        .unwrap_or(&update.session_id)
-        .to_string();
-    match method {
-        Some("session/update") => Some(OutEnvelope::SessionUpdate {
-            session_id,
-            payload: params
-                .get("update")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-        }),
-        Some("_buran/permissionRequest") => Some(OutEnvelope::PermissionRequest {
-            session_id: params
-                .get("session_id")
-                .and_then(|s| s.as_str())
-                .unwrap_or(&session_id)
-                .to_string(),
-            request_id: params
-                .get("request_id")
-                .and_then(|r| r.as_i64())
-                .unwrap_or(0),
-            payload: params
-                .get("request")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-        }),
-        Some("_buran/permissionResolved") => Some(OutEnvelope::PermissionResolved {
-            session_id,
-            request_id: params
-                .get("request_id")
-                .and_then(|r| r.as_i64())
-                .unwrap_or(0),
-            payload: params
-                .get("choice")
-                .cloned()
-                .unwrap_or(serde_json::Value::Null),
-        }),
-        _ => None,
+    let method = payload.get("method")?.as_str()?;
+    let mut params = payload.get("params").cloned().unwrap_or(Value::Null);
+    // Named permission params live directly on params (request_id is
+    // snake_case on the hub wire); the fallback session tag covers frames
+    // whose params omit `sessionId`.
+    if params.get("sessionId").is_none()
+        && !update.session_id.is_empty()
+        && let Some(obj) = params.as_object_mut()
+    {
+        obj.insert("sessionId".into(), json!(update.session_id));
     }
+    let method = match method {
+        "session/update" => "session/update",
+        "_buran/permissionRequest" => "permission/request",
+        "_buran/permissionResolved" => "permission/resolved",
+        other => other,
+    };
+    Some(json!({
+        "jsonrpc": "2.0",
+        "method": method,
+        "params": params,
+    }))
 }
 
 /// The axum router; tests drive it with `tower::ServiceExt::oneshot`.
@@ -376,7 +296,7 @@ async fn get_qr(State(st): State<AppState>) -> Response {
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 struct FsQuery {
     session: String,
     path: String,
@@ -415,7 +335,7 @@ async fn read_fs(State(st): State<AppState>, Query(q): Query<FsQuery>) -> Respon
     }
 }
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, serde::Deserialize)]
 struct FsWriteQuery {
     session: String,
     path: String,
@@ -449,8 +369,146 @@ async fn ws_upgrade(State(st): State<AppState>, upgrade: WebSocketUpgrade) -> Re
     upgrade.on_upgrade(move |socket| ws_session(st, socket))
 }
 
-/// One browser connection: reads inbound envelopes, forwards to the hub,
-/// and pumps broadcast envelopes back out. Subscriptions are tracked
+// --- JSON-RPC dispatch ---
+
+/// Browser JSON-RPC method → hub wire method. The hub dialect is the ACP
+/// method set plus `_buran/` extensions; the browser channel uses the same
+/// names except for the permission reply, which the hub spells
+/// `_buran/permissionReply`.
+fn hub_method(browser_method: &str) -> Option<&'static str> {
+    match browser_method {
+        "session/new" => Some("session/new"),
+        "session/load" => Some("session/load"),
+        "session/prompt" => Some("session/prompt"),
+        "session/cancel" => Some("session/cancel"),
+        "session/set_mode" => Some("session/set_mode"),
+        "session/set_model" => Some("session/set_model"),
+        "permission/reply" => Some("_buran/permissionReply"),
+        "session/list" => Some("_buran/hubListSessions"),
+        _ => None,
+    }
+}
+
+/// A parsed browser JSON-RPC request. `params` stays untyped here: the
+/// dispatcher validates params per-method (typed param structs live with
+/// their handlers).
+#[derive(Debug, serde::Deserialize)]
+pub struct RpcRequest {
+    #[serde(default)]
+    pub id: Value,
+    pub method: String,
+    #[serde(default)]
+    pub params: Value,
+}
+
+/// A JSON-RPC response frame (webui → browser).
+#[derive(Debug, Serialize)]
+pub struct RpcResponse {
+    pub jsonrpc: &'static str,
+    pub id: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<RpcError>,
+}
+
+/// A JSON-RPC error object.
+#[derive(Debug, Serialize)]
+pub struct RpcError {
+    pub code: i64,
+    pub message: String,
+}
+
+impl RpcResponse {
+    pub fn ok(id: Value, result: Value) -> Value {
+        serde_json::to_value(RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: Some(result),
+            error: None,
+        })
+        .expect("response serializes")
+    }
+
+    pub fn err(id: Value, code: i64, message: &str) -> Value {
+        serde_json::to_value(RpcResponse {
+            jsonrpc: "2.0",
+            id,
+            result: None,
+            error: Some(RpcError {
+                code,
+                message: message.to_string(),
+            }),
+        })
+        .expect("response serializes")
+    }
+}
+
+/// `session/attach` / `session/detach` params (the browser's subscription
+/// bookkeeping; handled locally, never forwarded to the hub).
+#[derive(Debug, serde::Deserialize)]
+pub struct AttachParams {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+}
+
+/// Handle one inbound WS text frame. Non-JSON frames answer -32700;
+/// frames without `method`/`id` answer -32600. Returns the response to
+/// write back (always a JSON-RPC response object).
+pub async fn handle_rpc_raw(st: &AppState, browser_id: u64, text: &str) -> Option<Value> {
+    let parsed: Result<RpcRequest, _> = serde_json::from_str(text);
+    let Ok(req) = parsed else {
+        // Distinguish malformed JSON (-32700) from JSON that is not a
+        // request shape (-32600) by whether the text parses at all.
+        if serde_json::from_str::<serde::de::IgnoredAny>(text).is_ok() {
+            return Some(RpcResponse::err(
+                Value::Null,
+                -32600,
+                "invalid request: missing id or method",
+            ));
+        }
+        return Some(RpcResponse::err(Value::Null, -32700, "parse error"));
+    };
+    handle_rpc_call(st, browser_id, req).await
+}
+
+/// Dispatch one parsed browser JSON-RPC request against the hub link (plus
+/// local attach/detach bookkeeping). Returns the response object.
+pub async fn handle_rpc_call(st: &AppState, browser_id: u64, req: RpcRequest) -> Option<Value> {
+    let id = req.id;
+    match req.method.as_str() {
+        // Local subscription bookkeeping: never reaches the hub.
+        "session/attach" | "session/detach" => {
+            let Ok(p) = serde_json::from_value::<AttachParams>(req.params) else {
+                return Some(RpcResponse::err(
+                    id,
+                    -32602,
+                    "invalid params: sessionId required",
+                ));
+            };
+            let mut subs = st.subscriptions.lock().await;
+            let set = subs.entry(browser_id).or_default();
+            if req.method == "session/attach" {
+                set.insert(p.session_id);
+            } else {
+                set.remove(&p.session_id);
+            }
+            Some(RpcResponse::ok(id, Value::Null))
+        }
+        _ => {
+            let Some(hub_method) = hub_method(&req.method) else {
+                return Some(RpcResponse::err(id, -32601, "method not found"));
+            };
+            match st.hub.call(hub_method.to_string(), req.params).await {
+                Ok(result) => Some(RpcResponse::ok(id, result)),
+                Err(e) => Some(RpcResponse::err(id, -32000, &e.to_string())),
+            }
+        }
+    }
+}
+
+/// One browser connection: reads JSON-RPC requests, forwards to the hub,
+/// and pumps JSON-RPC notifications back out. Subscriptions are tracked
 /// server-side so a browser only receives updates for attached sessions.
 async fn ws_session(st: AppState, mut socket: WebSocket) {
     let browser_id = st.next_browser_id().await;
@@ -459,39 +517,18 @@ async fn ws_session(st: AppState, mut socket: WebSocket) {
         tokio::select! {
             inbound = socket.recv() => {
                 let Some(Ok(Message::Text(text))) = inbound else { break };
-                let Ok(env) = serde_json::from_str::<InEnvelope>(&text) else {
-                    let _ = socket.send(Message::Text(
-                        serde_json::to_string(&serde_json::json!({
-                            "type": "error", "message": "unrecognized envelope"
-                        })).unwrap().into(),
-                    )).await;
+                let Some(response) = handle_rpc_raw(&st, browser_id, &text).await else {
                     continue;
                 };
-                // Track attach/detach server-side.
-                match &env {
-                    InEnvelope::Attach { session_id } => {
-                        st.subscriptions
-                            .lock()
-                            .await
-                            .entry(browser_id)
-                            .or_default()
-                            .insert(session_id.clone());
-                    }
-                    InEnvelope::Detach { session_id } => {
-                        if let Some(set) = st.subscriptions.lock().await.get_mut(&browser_id) {
-                            set.remove(session_id);
-                        }
-                    }
-                    _ => {}
-                }
-                if st.hub.forward(env).await.is_err() {
+                let Ok(text) = serde_json::to_string(&response) else { break };
+                if socket.send(Message::Text(text.into())).await.is_err() {
                     break;
                 }
             }
             outbound = rx.recv() => {
-                let Ok(env) = outbound else { break };
-                // Session-scoped envelopes go only to browsers attached to
-                // that session; `Sessions` broadcasts go to everyone.
+                let Ok(notification) = outbound else { break };
+                // Session-scoped notifications go only to browsers attached
+                // to that session; global ones go to everyone.
                 let attached = st
                     .subscriptions
                     .lock()
@@ -499,10 +536,10 @@ async fn ws_session(st: AppState, mut socket: WebSocket) {
                     .get(&browser_id)
                     .cloned()
                     .unwrap_or_default();
-                if !delivers_to(&env, &attached) {
+                if !delivers_to(&notification, &attached) {
                     continue;
                 }
-                let Ok(text) = serde_json::to_string(&env) else { break };
+                let Ok(text) = serde_json::to_string(&notification) else { break };
                 if socket.send(Message::Text(text.into())).await.is_err() {
                     break;
                 }
@@ -512,20 +549,12 @@ async fn ws_session(st: AppState, mut socket: WebSocket) {
     st.subscriptions.lock().await.remove(&browser_id);
 }
 
-fn envelope_session(env: &OutEnvelope) -> Option<&str> {
-    match env {
-        OutEnvelope::SessionUpdate { session_id, .. }
-        | OutEnvelope::PermissionRequest { session_id, .. }
-        | OutEnvelope::PermissionResolved { session_id, .. } => Some(session_id),
-        OutEnvelope::Sessions { .. } => None,
-    }
-}
-
-/// Should `env` be delivered to a browser subscribed to `attached`?
-/// Session-scoped envelopes require the session in the subscription set;
-/// global envelopes (`Sessions`) go to every browser regardless.
-pub fn delivers_to(env: &OutEnvelope, attached: &HashSet<String>) -> bool {
-    match envelope_session(env) {
+/// Should the notification `v` be delivered to a browser subscribed to
+/// `attached`? Session-scoped notifications (a `sessionId` in params)
+/// require the session in the subscription set; global ones (no
+/// `sessionId`) go to every browser regardless.
+pub fn delivers_to(v: &Value, attached: &HashSet<String>) -> bool {
+    match v["params"]["sessionId"].as_str() {
         Some(session_id) => attached.contains(session_id),
         None => true,
     }

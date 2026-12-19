@@ -26,6 +26,15 @@ function makeHarness() {
   return { sockets, factory };
 }
 
+/** Parse the last attach frames a socket sent, extracting sessionIds. */
+function attachIds(socket: FakeSocket): string[] {
+  return socket.sent
+    .map((t) => JSON.parse(t))
+    .filter((f) => f.method === 'session/attach')
+    .map((f) => f.params.sessionId)
+    .sort();
+}
+
 describe('Connection reconnect', () => {
   beforeEach(() => {
     vi.useFakeTimers();
@@ -47,11 +56,8 @@ describe('Connection reconnect', () => {
 
     const first = sockets[0];
     first.open();
-    conn.send({ type: 'attach', session_id: 's1' });
-    conn.send({ type: 'attach', session_id: 's2' });
-    const attachCount = first.sent.filter((t) => t.includes('"attach"')).length;
-    // Explicit attach sends go out directly (socket open), plus none extra.
-    expect(attachCount).toBe(2);
+    conn.markAttached('s1');
+    conn.markAttached('s2');
 
     // Drop the socket: server subscription state dies with it.
     first.onclose?.();
@@ -61,59 +67,109 @@ describe('Connection reconnect', () => {
     second.open();
 
     // Both sessions must be re-attached on the new socket.
-    const reattached = second.sent
-      .filter((t) => t.includes('"attach"'))
-      .map((t) => JSON.parse(t).session_id)
-      .sort();
-    expect(reattached).toEqual(['s1', 's2']);
+    expect(attachIds(second)).toEqual(['s1', 's2']);
   });
 
   it('does not re-attach a session detached before reconnect', () => {
     const { sockets, factory } = makeHarness();
     const conn = new Connection('/api/ws', () => {}, undefined, factory);
     sockets[0].open();
-    conn.send({ type: 'attach', session_id: 's1' });
-    conn.send({ type: 'detach', session_id: 's1' });
+    conn.markAttached('s1');
+    conn.markDetached('s1');
     sockets[0].onclose?.();
     reconnect();
     sockets[1].open();
-    expect(sockets[1].sent.some((t) => t.includes('"attach"'))).toBe(false);
+    expect(attachIds(sockets[1])).toEqual([]);
   });
 
-  it('flushes queued envelopes after re-attaching on reconnect', () => {
+  it('flushes queued requests after re-attaching on reconnect', () => {
     const { sockets, factory } = makeHarness();
     const conn = new Connection('/api/ws', () => {}, undefined, factory);
     sockets[0].open();
-    conn.send({ type: 'attach', session_id: 's1' });
+    conn.markAttached('s1');
     sockets[0].onclose?.();
     reconnect();
-    conn.send({ type: 'prompt', session_id: 's1', blocks: [{ type: 'text', text: 'hi' }] });
+    conn.call('session/prompt', { sessionId: 's1', blocks: [{ type: 'text', text: 'hi' }] }).catch(
+      () => {},
+    );
     const second = sockets[1];
     second.open();
     const parsed = second.sent.map((t) => JSON.parse(t));
     // Re-attach first, queued prompt second.
-    expect(parsed[0]).toEqual({ type: 'attach', session_id: 's1' });
-    expect(parsed[1].type).toBe('prompt');
+    expect(parsed[0].method).toBe('session/attach');
+    expect(parsed[0].params.sessionId).toBe('s1');
+    expect(parsed[1].method).toBe('session/prompt');
   });
 
   it('bounds the offline queue, dropping the oldest', () => {
     const { sockets, factory } = makeHarness();
     const conn = new Connection('/api/ws', () => {}, undefined, factory);
-    // Never open the socket: everything queues.
+    // Never open the socket: everything queues (each call rejects).
     for (let i = 0; i < OFFLINE_QUEUE_CAP + 5; i++) {
-      conn.send({
-        type: 'prompt',
-        session_id: 's1',
+      conn.call('session/prompt', {
+        sessionId: 's1',
         blocks: [{ type: 'text', text: String(i) }],
-      });
+      }).catch(() => {});
     }
     sockets[0].open();
     const prompts = sockets[0].sent
       .map((t) => JSON.parse(t))
-      .filter((e) => e.type === 'prompt');
+      .filter((f) => f.method === 'session/prompt');
     expect(prompts.length).toBe(OFFLINE_QUEUE_CAP);
-    expect(prompts[0].blocks[0].text).toBe('5'); // oldest five dropped
-    expect(prompts.at(-1)?.blocks[0].text).toBe(String(OFFLINE_QUEUE_CAP + 4));
+    expect(prompts[0].params.blocks[0].text).toBe('5'); // oldest five dropped
+    expect(prompts.at(-1)?.params.blocks[0].text).toBe(String(OFFLINE_QUEUE_CAP + 4));
     expect(console.warn).toHaveBeenCalled();
+  });
+
+  it('settles a pending call on an ok response', async () => {
+    const { sockets, factory } = makeHarness();
+    const received: unknown[] = [];
+    const conn = new Connection('/api/ws', (n) => received.push(n), undefined, factory);
+    const socket = sockets[0];
+    socket.open();
+    const p = conn.call<{ sessionId: string }>('session/new', { cwd: '/tmp/proj' });
+    const sent = JSON.parse(socket.sent[0]);
+    // The wire frame is a well-formed JSON-RPC request.
+    expect(sent.jsonrpc).toBe('2.0');
+    expect(sent.method).toBe('session/new');
+    socket.onmessage?.({ data: JSON.stringify({ jsonrpc: '2.0', id: sent.id, result: { sessionId: 'new-1' } }) });
+    await expect(p).resolves.toEqual({ sessionId: 'new-1' });
+    // The response never reached the notification handler.
+    expect(received).toEqual([]);
+  });
+
+  it('rejects a pending call on an error response', async () => {
+    const { sockets, factory } = makeHarness();
+    const conn = new Connection('/api/ws', () => {}, undefined, factory);
+    const socket = sockets[0];
+    socket.open();
+    const p = conn.call('bogus/method');
+    const sent = JSON.parse(socket.sent[0]);
+    socket.onmessage?.({
+      data: JSON.stringify({ jsonrpc: '2.0', id: sent.id, error: { code: -32601, message: 'method not found' } }),
+    });
+    await expect(p).rejects.toThrow('method not found');
+  });
+
+  it('rejects in-flight calls when the socket drops', async () => {
+    const { sockets, factory } = makeHarness();
+    const conn = new Connection('/api/ws', () => {}, undefined, factory);
+    const socket = sockets[0];
+    socket.open();
+    const p = conn.call('session/prompt', { sessionId: 's1' });
+    socket.onclose?.();
+    await expect(p).rejects.toThrow('connection closed');
+  });
+
+  it('routes notifications to the handler, not the pending map', () => {
+    const { sockets, factory } = makeHarness();
+    const notes: string[] = [];
+    const conn = new Connection('/api/ws', (n) => notes.push(n.method), undefined, factory);
+    const socket = sockets[0];
+    socket.open();
+    socket.onmessage?.({
+      data: JSON.stringify({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1' } }),
+    });
+    expect(notes).toEqual(['session/update']);
   });
 });

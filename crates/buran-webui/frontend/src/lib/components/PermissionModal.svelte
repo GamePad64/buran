@@ -13,7 +13,7 @@
     <Dialog.Header>
       <Dialog.Title>Permission requested</Dialog.Title>
       <Dialog.Description>
-        {req ? `Session ${req.session_id} requests permission.` : ''}
+        {req ? `Session ${req.sessionId} requests permission.` : ''}
       </Dialog.Description>
     </Dialog.Header>
     {#if req}
@@ -21,13 +21,13 @@
         {#each req.options as opt, i (i)}
           <Button
             data-testid="permission-option"
-            onclick={() => hub.replyPermission(req.request_id, req.session_id, opt)}
+            onclick={() => hub.replyPermission(req.request_id, req.sessionId, opt)}
           >
             {opt.name ?? opt.kind ?? JSON.stringify(opt)}
           </Button>
         {/each}
         {#if req.options.length === 0}
-          <Button onclick={() => hub.replyPermission(req.request_id, req.session_id, { outcome: 'denied' })}>
+          <Button onclick={() => hub.replyPermission(req.request_id, req.sessionId, { outcome: 'denied' })}>
             Deny
           </Button>
         {/if}

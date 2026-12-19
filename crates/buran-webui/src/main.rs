@@ -11,6 +11,7 @@ use std::sync::Arc;
 use buran_hub_client::locator;
 use buran_webui::http::{AppState, HubLink, SessionInfo};
 use clap::Parser;
+use serde_json::Value;
 use tokio::sync::Mutex;
 
 #[derive(Parser)]
@@ -28,50 +29,25 @@ struct Cli {
     web_token: Option<String>,
 }
 
-/// Production hub link: sends envelopes to the located hub connection and
+/// Production hub link: sends browser JSON-RPC requests to the located
+/// hub connection (method + camelCase params pass near-verbatim) and
 /// feeds hub-learned sessions (`session/new` responses) into the webui's
 /// session registry via the shared `hub_registry` handle.
 struct RealHubLink {
     conn: Mutex<buran_hub_client::locator::LocatedConnection>,
     /// Sessions learned from hub responses are pushed here; AppState's
     /// registry pump moves them into the shared session map.
-    registry: std::sync::Arc<Mutex<Vec<SessionInfo>>>,
+    registry: Arc<Mutex<Vec<SessionInfo>>>,
 }
 
 impl HubLink for RealHubLink {
-    fn forward(
+    fn call(
         &self,
-        envelope: buran_webui::InEnvelope,
-    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<()>> + Send + '_>> {
-        let req = match envelope {
-            buran_webui::InEnvelope::Prompt { session_id, blocks } => {
-                buran_hub_client::protocol::HubRequest::Prompt { session_id, blocks }
-            }
-            buran_webui::InEnvelope::Cancel { session_id } => {
-                buran_hub_client::protocol::HubRequest::Cancel { session_id }
-            }
-            buran_webui::InEnvelope::Permission {
-                request_id,
-                outcome,
-                ..
-            } => buran_hub_client::protocol::HubRequest::PermissionReply {
-                request_id,
-                outcome,
-            },
-            buran_webui::InEnvelope::NewSession { cwd } => {
-                buran_hub_client::protocol::HubRequest::NewSession(
-                    buran_hub_client::protocol::SessionNewParams {
-                        cwd,
-                        mcp_servers: Vec::new(),
-                    },
-                )
-            }
-            // Attach/detach are webui-local subscription bookkeeping; there
-            // is no hub-side request for them in the v1 dialect.
-            buran_webui::InEnvelope::Attach { .. } | buran_webui::InEnvelope::Detach { .. } => {
-                return Box::pin(std::future::ready(Ok(())));
-            }
-        };
+        method: String,
+        params: Value,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = anyhow::Result<Value>> + Send + '_>>
+    {
+        let req = hub_request(&method, params);
         let conn = &self.conn;
         let registry = self.registry.clone();
         Box::pin(async move {
@@ -90,8 +66,95 @@ impl HubLink for RealHubLink {
                     cwd: cwd.to_string(),
                 });
             }
-            Ok(())
+            Ok(result)
         })
+    }
+}
+
+/// Browser JSON-RPC method + params → a typed [`HubRequest`]. Called only
+/// with methods `handle_rpc_call` already routed through the pinned
+/// mapping; unknown names fall back to ListSessions (unreachable in the
+/// wired path).
+fn hub_request(method: &str, params: Value) -> buran_hub_client::protocol::HubRequest {
+    use buran_hub_client::protocol::{HubRequest, SessionNewParams};
+    match method {
+        "session/new" => HubRequest::NewSession(SessionNewParams {
+            cwd: params
+                .get("cwd")
+                .and_then(|c| c.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            mcp_servers: params
+                .get("mcpServers")
+                .and_then(|m| m.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        }),
+        "session/load" => HubRequest::LoadSession {
+            session_id: params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
+        "session/prompt" => HubRequest::Prompt {
+            session_id: params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            blocks: params
+                .get("blocks")
+                .and_then(|b| b.as_array())
+                .cloned()
+                .unwrap_or_default(),
+        },
+        "session/cancel" => HubRequest::Cancel {
+            session_id: params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
+        "session/set_mode" => HubRequest::SetSessionMode {
+            session_id: params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            mode_id: params
+                .get("modeId")
+                .and_then(|m| m.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
+        "session/set_model" => HubRequest::SetSessionModel {
+            session_id: params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string(),
+            model_id: params
+                .get("modelId")
+                .and_then(|m| m.as_str())
+                .unwrap_or_default()
+                .to_string(),
+        },
+        "_buran/permissionReply" => HubRequest::PermissionReply {
+            request_id: params
+                .get("request_id")
+                .and_then(|r| r.as_i64())
+                .unwrap_or(0),
+            outcome: params.get("outcome").cloned().unwrap_or(Value::Null),
+        },
+        "_buran/hubListSessions" => HubRequest::ListSessions,
+        other => {
+            tracing::warn!(
+                method = other,
+                "unrouted hub method fell back to ListSessions"
+            );
+            HubRequest::ListSessions
+        }
     }
 }
 
@@ -104,7 +167,7 @@ async fn main() -> anyhow::Result<()> {
     // traffic (the broadcast fan-out is created lazily at the first
     // `updates()` call — earlier updates only reach `next_update`), then
     // spawn the task translating hub notifications into browser
-    // envelopes.
+    // JSON-RPC notifications.
     let updates = conn.updates();
     // Sync the session list once at startup over the SAME connection
     // (final-fix M4: the old code located the hub a second time just for
@@ -182,7 +245,7 @@ async fn list_initial_sessions(
     let result = conn
         .send(buran_hub_client::protocol::HubRequest::ListSessions)
         .await
-        .unwrap_or(serde_json::Value::Null);
+        .unwrap_or(Value::Null);
     let sessions = result
         .get("sessions")
         .and_then(|s| s.as_array())

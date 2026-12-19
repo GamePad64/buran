@@ -1,16 +1,39 @@
 // Wire contract with the webui backend (crates/buran-webui/src/http.rs).
-// Envelope field casing is snake_case on this channel; the hub JSON-RPC
-// protocol's camelCase is translated inside the webui and never leaks here.
+// The browser ↔ webui WS channel speaks JSON-RPC 2.0: the browser sends
+// requests (with `id`), the webui answers result/error with the same `id`
+// and emits notifications (no `id`) for hub-driven events. Params casing
+// is camelCase on this channel (matching the hub dialect); it is NOT
+// translated by the webui.
 
 export type Json = Record<string, unknown>;
 
-// --- Outbound (webui → browser) ---
+// --- Inbound (browser → webui): JSON-RPC requests ---
 
-export type SessionUpdateEnvelope = {
-  type: 'session_update';
+export type PromptBlock = { type: 'text'; text: string };
+
+export type RpcId = number | string | null;
+
+export type RpcError = { code: number; message: string; data?: unknown };
+
+/** A JSON-RPC request the browser sends over the WS. */
+export type RpcRequest = {
+  jsonrpc: '2.0';
+  id: RpcId;
+  method: string;
+  params?: unknown;
+};
+
+export type SessionInfo = {
   session_id: string;
-  /** Hub update payload, flattened: `sessionUpdate`, `content`, etc. */
-  [key: string]: unknown;
+  cwd: string;
+};
+
+// --- Outbound (webui → browser): JSON-RPC notifications ---
+
+/** `session/update`: the hub's ACP session update as params. */
+export type SessionUpdateNotification = {
+  method: 'session/update';
+  params: { sessionId: string; update: Record<string, unknown> };
 };
 
 export type PermissionOption = {
@@ -21,68 +44,48 @@ export type PermissionOption = {
   [key: string]: unknown;
 };
 
-export type PermissionRequestEnvelope = {
-  type: 'permission_request';
-  session_id: string;
-  request_id: number;
-  /** Flattened ACP request payload: `options`, `toolCall`, etc. */
-  options?: PermissionOption[];
-  [key: string]: unknown;
+/** `permission/request` (translated from `_buran/permissionRequest`). */
+export type PermissionRequestNotification = {
+  method: 'permission/request';
+  params: {
+    sessionId?: string;
+    request_id: number;
+    request?: Record<string, unknown>;
+  };
 };
 
-export type PermissionResolvedEnvelope = {
-  type: 'permission_resolved';
-  session_id: string;
-  request_id: number;
-  [key: string]: unknown;
+/** `permission/resolved` (translated from `_buran/permissionResolved`). */
+export type PermissionResolvedNotification = {
+  method: 'permission/resolved';
+  params: { sessionId?: string; request_id: number; choice?: unknown };
 };
 
-export type SessionInfo = {
-  session_id: string;
-  cwd: string;
-};
+/** Any webui → browser frame: a notification (method, no id). */
+export type RpcNotification =
+  | SessionUpdateNotification
+  | PermissionRequestNotification
+  | PermissionResolvedNotification
+  | { method: string; params?: unknown };
 
-export type SessionsEnvelope = {
-  type: 'sessions';
-  sessions: SessionInfo[];
-};
-
-export type OutEnvelope =
-  | SessionUpdateEnvelope
-  | PermissionRequestEnvelope
-  | PermissionResolvedEnvelope
-  | SessionsEnvelope
-  | { type: 'error'; message: string };
-
-// --- Inbound (browser → webui) ---
-
-export type PromptBlock = { type: 'text'; text: string };
-
-export type InEnvelope =
-  | { type: 'prompt'; session_id: string; blocks: PromptBlock[] }
-  | { type: 'cancel'; session_id: string }
-  | { type: 'permission'; session_id: string; request_id: number; outcome: unknown }
-  | { type: 'new_session'; cwd: string }
-  | { type: 'attach'; session_id: string }
-  | { type: 'detach'; session_id: string };
-
-export function encode(env: InEnvelope): string {
-  return JSON.stringify(env);
+/** Decode an outbound frame; a response-looking frame (with id) or an
+ * unknown method still surfaces as a generic notification. */
+export function decodeNotification(raw: string): RpcNotification {
+  const v = JSON.parse(raw) as RpcNotification & { id?: RpcId };
+  if (v.method === undefined) {
+    return { method: '_unknown', params: { raw: v } };
+  }
+  return v;
 }
 
-/** Decode an outbound envelope; unknown shapes become an error envelope. */
-export function decode(raw: string): OutEnvelope {
-  const v = JSON.parse(raw) as { type?: string };
-  switch (v.type) {
-    case 'session_update':
-    case 'permission_request':
-    case 'permission_resolved':
-    case 'sessions':
-    case 'error':
-      return v as OutEnvelope;
-    default:
-      return { type: 'error', message: `unrecognized envelope type: ${String(v.type)}` };
-  }
+export function encodeRequest(req: RpcRequest): string {
+  return JSON.stringify({ jsonrpc: '2.0', ...req });
+}
+
+/** Next JSON-RPC request id (module-level counter; ids are per-connection
+ * in practice but uniqueness across the page is simpler and sufficient). */
+let nextId = 1;
+export function rpcId(): number {
+  return nextId++;
 }
 
 // --- Connect dialog: hub-link QR (Task 5) ---

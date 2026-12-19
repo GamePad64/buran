@@ -1,6 +1,10 @@
-// App-wide connection singleton: routes envelopes into the stores and
-// exposes send helpers the components call.
-import type { InEnvelope, PermissionRequestEnvelope, SessionUpdateEnvelope } from '$lib/api';
+// App-wide connection singleton: routes JSON-RPC notifications into the
+// stores and exposes send helpers the components call.
+import type {
+  PermissionRequestNotification,
+  RpcNotification,
+  RpcRequest,
+} from '$lib/api';
 import { Connection } from '$lib/connection';
 import { feed } from '$lib/stores/feed.svelte';
 import { permission } from '$lib/stores/permission.svelte';
@@ -26,25 +30,8 @@ class Hub {
     if (this.conn) return;
     this.conn = new Connection(
       '/api/ws',
-      (env) => {
-        switch (env.type) {
-          case 'sessions':
-            sessions.replaceAll(env.sessions);
-            break;
-          case 'session_update':
-            sessions.applyUpdate(env);
-            this.applyUpdateToFeed(env);
-            break;
-          case 'permission_request':
-            permission.open(env as PermissionRequestEnvelope);
-            break;
-          case 'permission_resolved':
-            permission.resolveIf(env.request_id);
-            break;
-          case 'error':
-            toast(env.message || 'session busy');
-            break;
-        }
+      (n) => {
+        this.route(n);
       },
       (ok) => {
         this.connected = ok;
@@ -52,14 +39,34 @@ class Hub {
     );
   }
 
-  private applyUpdateToFeed(env: SessionUpdateEnvelope) {
-    const kind = env['sessionUpdate'];
-    const sid = env.session_id;
+  private route(n: RpcNotification) {
+    switch (n.method) {
+      case 'session/update': {
+        const env = n as SessionUpdateLike;
+        sessions.applyUpdate(env.params);
+        this.applyUpdateToFeed(env.params);
+        break;
+      }
+      case 'permission/request':
+        permission.open(n as PermissionRequestNotification);
+        break;
+      case 'permission/resolved':
+        permission.resolveIf((n as PermissionRequestNotification).params.request_id);
+        break;
+      case '_malformed':
+        toast('malformed message from server');
+        break;
+    }
+  }
+
+  private applyUpdateToFeed(env: { sessionId: string; update: Record<string, unknown> }) {
+    const kind = env.update['sessionUpdate'];
+    const sid = env.sessionId;
     if (typeof kind !== 'string') return;
     switch (kind) {
       case 'agent_message_chunk':
       case 'agent_thought_chunk': {
-        const content = env['content'] as { type?: string; text?: string } | undefined;
+        const content = env.update['content'] as { type?: string; text?: string } | undefined;
         if (content?.type === 'text' && content.text) {
           feed.append(sid, { kind: 'text', text: content.text });
         }
@@ -68,8 +75,8 @@ class Hub {
       case 'tool_call': {
         feed.append(sid, {
           kind: 'tool_call',
-          text: String(env['title'] ?? 'tool call'),
-          toolCall: env as unknown as Record<string, unknown>,
+          text: String(env.update['title'] ?? 'tool call'),
+          toolCall: env.update,
         });
         break;
       }
@@ -81,43 +88,74 @@ class Hub {
     }
   }
 
-  send(env: InEnvelope) {
-    this.conn?.send(env);
+  private send(req: RpcRequest) {
+    void this.conn?.call(req.method, req.params).catch((e) => toast(String(e.message ?? e)));
   }
 
   prompt(sessionId: string, text: string) {
     sessions.markTurning(sessionId);
-    this.send({ type: 'prompt', session_id: sessionId, blocks: [{ type: 'text', text }] });
+    this.send({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'session/prompt',
+      params: { sessionId, blocks: [{ type: 'text', text }] },
+    });
   }
 
   cancel(sessionId: string) {
-    this.send({ type: 'cancel', session_id: sessionId });
+    this.send({ jsonrpc: '2.0', id: 0, method: 'session/cancel', params: { sessionId } });
   }
 
   attach(sessionId: string) {
     sessions.attach(sessionId);
-    this.send({ type: 'attach', session_id: sessionId });
+    this.conn?.markAttached(sessionId);
+    this.send({ jsonrpc: '2.0', id: 0, method: 'session/attach', params: { sessionId } });
   }
 
   detach(sessionId: string) {
     sessions.detach(sessionId);
-    this.send({ type: 'detach', session_id: sessionId });
+    this.conn?.markDetached(sessionId);
+    this.send({ jsonrpc: '2.0', id: 0, method: 'session/detach', params: { sessionId } });
   }
 
   newSession(cwd: string) {
-    this.send({ type: 'new_session', cwd });
+    void this.conn
+      ?.call('session/new', { cwd })
+      .then((result) => {
+        const sid = (result as { sessionId?: string })?.sessionId;
+        if (sid) {
+          sessions.upsert({ session_id: sid, cwd });
+          this.attach(sid);
+        }
+      })
+      .catch((e) => toast(String(e.message ?? e)));
   }
 
   replyPermission(requestId: number, sessionId: string, outcome: unknown) {
-    this.send({ type: 'permission', session_id: sessionId, request_id: requestId, outcome });
+    this.send({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'permission/reply',
+      params: { request_id: requestId, sessionId, outcome },
+    });
     permission.resolve();
   }
 
   /** Restore a dead session: attach, then the hub reloads its transcript. */
   restore(sessionId: string) {
     this.attach(sessionId);
-    this.send({ type: 'prompt', session_id: sessionId, blocks: [{ type: 'text', text: '/load' }] });
+    this.send({
+      jsonrpc: '2.0',
+      id: 0,
+      method: 'session/prompt',
+      params: { sessionId, blocks: [{ type: 'text', text: '/load' }] },
+    });
   }
 }
+
+/** Loosely typed view of the session/update notification params. */
+type SessionUpdateLike = RpcNotification & {
+  params: { sessionId: string; update: Record<string, unknown> };
+};
 
 export const hub = new Hub();
