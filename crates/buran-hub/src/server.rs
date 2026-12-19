@@ -430,8 +430,12 @@ where
     // Hub→client delegation channel: the responder closure enqueues its
     // request frame and its reply slot; the main loop writes the frame and
     // correlates the response. Keeping the WRITER in the main loop avoids
-    // a second writer owner on the socket.
-    let (to_client, mut from_responder) = tokio::sync::mpsc::unbounded_channel::<ToClient>();
+    // a second writer owner on the socket. BOUNDED: a stalled subscriber
+    // loop would otherwise let the responder queue grow without limit
+    // (each delegation already fails at DELEGATION_TIMEOUT; the bound
+    // turns queue growth into send backpressure that the same timeout
+    // covers).
+    let (to_client, mut from_responder) = tokio::sync::mpsc::channel::<ToClient>(64);
     let responder: crate::capabilities::Responder = make_responder(to_client.clone());
 
     // In-flight hub→client delegation requests, correlated by id.
@@ -475,7 +479,11 @@ where
                     Ok(f) => f,
                     Err(_) => break,
                 };
-                if to_client.send(ToClient::Notification { frame }).is_err() {
+                if to_client
+                    .send(ToClient::Notification { frame })
+                    .await
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -666,7 +674,7 @@ enum ToClient {
 /// enqueue a delegation request frame plus its reply slot; the connection
 /// loop writes the frame and correlates the response.
 fn make_responder(
-    to_client: tokio::sync::mpsc::UnboundedSender<ToClient>,
+    to_client: tokio::sync::mpsc::Sender<ToClient>,
 ) -> crate::capabilities::Responder {
     Arc::new(move |method: &str, params: &serde_json::Value| {
         let to_client = to_client.clone();
@@ -687,6 +695,7 @@ fn make_responder(
                         .map_err(|e| format!("frame serialize failed: {e}"))?,
                     reply_tx,
                 })
+                .await
                 .map_err(|_| "subscriber connection closed".to_string())?;
             // The delegator bounds each attempt with DELEGATION_TIMEOUT;
             // this await is covered by that.
