@@ -142,8 +142,21 @@ impl HubState {
                 // already failed in `SessionMux::load` before this loader
                 // ran, so no Dead-only gate here — a registry entry stuck
                 // at Live while the child died must still resurrect.
+                // Resume the child by ITS transcript id, not the hub
+                // id: `buran serve --resume` resolves against the
+                // session store, which only ever saw the agent-minted
+                // ATIF id (stamped into the entry at the first
+                // spawn). A hub id here fails the store lookup and
+                // the resurrect dies (found by e2e, Dec 2026).
+                let resume = entry.store_id.clone().ok_or_else(|| {
+                    format!(
+                        "session '{session_id}' has no recorded transcript id; its agent died before answering session/new"
+                    )
+                })?;
+                let mut entry_for_spawn = entry;
+                entry_for_spawn.id = resume;
                 let spawned = crate::agent::spawn_process(
-                    &entry,
+                    &entry_for_spawn,
                     Arc::clone(&delegator),
                     fallback_for_load,
                     // A clone of the SAME shared mux state (parked in the
@@ -902,6 +915,7 @@ async fn dispatch(
                 .to_string();
             let entry = SessionEntry {
                 id: session_id.clone(),
+                store_id: None,
                 cwd,
                 agent_bin: "buran serve".to_string(),
                 state: SessionState::Live,
@@ -948,6 +962,13 @@ async fn dispatch(
             .await
             {
                 Ok(link) => {
+                    // Remember the child's transcript id: the resume
+                    // anchor for a resurrect after this child dies
+                    // (the hub id is meaningless to a fresh `buran
+                    // serve --resume`).
+                    let mut stamped = entry.clone();
+                    stamped.store_id = Some(link.agent_session_id().to_string());
+                    state.registry.upsert(stamped).await;
                     state.mux.attach(&session_id, link).await;
                     state.mux.ensure_session_pump(&session_id).await;
                     Ok(serde_json::json!({ "sessionId": session_id }))
@@ -1556,6 +1577,7 @@ mod tests {
         registry_for_assert
             .upsert(crate::registry::SessionEntry {
                 id: "s1".into(),
+                store_id: None,
                 cwd: "/tmp/proj".into(),
                 agent_bin: "buran serve".into(),
                 state: SessionState::Live,

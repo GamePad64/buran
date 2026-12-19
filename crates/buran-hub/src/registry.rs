@@ -36,11 +36,17 @@ pub struct SessionEntry {
     /// Agent binary + args that produced the child.
     pub agent_bin: String,
     pub state: SessionState,
+    /// The child's own transcript id (`01a28f…` ATIF id): the id a
+    /// RESURRECTED agent must `--resume`. None while the child never
+    /// answered `session/new`; recorded from the ProcessLink right
+    /// after the first successful spawn.
+    pub store_id: Option<String>,
 }
 
 #[cfg(test)]
 fn test_entry(id: &str, cwd: &str) -> SessionEntry {
     SessionEntry {
+        store_id: None,
         id: id.to_string(),
         cwd: cwd.to_string(),
         agent_bin: "buran serve".to_string(),

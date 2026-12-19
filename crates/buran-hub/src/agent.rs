@@ -460,6 +460,12 @@ impl ProcessLink {
     fn wire_session(&self, _hub_session_id: &str) -> String {
         self.agent_session_id.clone()
     }
+
+    /// The child's transcript id — the `--resume` anchor for a
+    /// resurrect after this child dies.
+    pub fn agent_session_id(&self) -> &str {
+        &self.agent_session_id
+    }
 }
 
 impl ProcessLink {
