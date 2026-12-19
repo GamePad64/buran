@@ -15,20 +15,21 @@ use agent_client_protocol::{
     // methods so registry-aware clients can switch the session model at
     // runtime.
     v1::schema::{
-        AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification, Content,
+        AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification,
         ContentBlock, ContentChunk, InitializeRequest, InitializeResponse, ListProvidersRequest,
         ListProvidersResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
-        NewSessionResponse, SessionId, SessionMode, SessionModeId, SessionModeState,
-        SessionNotification, SessionUpdate, SetProviderRequest, SetProviderResponse,
-        SetSessionModeRequest, SetSessionModeResponse, TextContent,
+        NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionMode, SessionModeId,
+        SessionModeState, SessionNotification, SessionUpdate, SetProviderRequest,
+        SetProviderResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
+        TextContent,
     },
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::llm::{LlmClient, LlmError};
+use super::turn::{PromptError, run_prompt_turn};
 use crate::llm::loop_::SessionState;
+use crate::llm::{LlmClient, LlmError};
 use crate::mcp::McpManager;
-use crate::turn::{PromptError, run_prompt_turn};
 use buran_core::config::{Config, PermissionPolicy, ProviderConfig};
 
 /// LLM client factory: production builds real clients, tests inject mocks.
@@ -586,9 +587,7 @@ fn build_agent(
                 cx.spawn(async move {
                     match run_prompt_turn(&state, &provider, &req, &conn).await {
                         Ok(stop) => {
-                            let _ = responder.respond(
-                                agent_client_protocol::v1::schema::PromptResponse::new(stop),
-                            );
+                            let _ = responder.respond(PromptResponse::new(stop));
                         }
                         // A turn that failed before producing anything
                         // (unknown session, concurrent prompt) is a request
@@ -616,11 +615,7 @@ fn build_agent(
                                     ))),
                                 )),
                             ));
-                            let _ = responder.respond(
-                                agent_client_protocol::v1::schema::PromptResponse::new(
-                                    agent_client_protocol::v1::schema::StopReason::EndTurn,
-                                ),
-                            );
+                            let _ = responder.respond(PromptResponse::new(StopReason::EndTurn));
                         }
                     }
                     Ok::<(), agent_client_protocol::Error>(())
@@ -707,18 +702,18 @@ const MODE_ASK: &str = "ask";
 
 /// The three policy modes as an ACP `SessionModeState`, with `current`
 /// as the effective policy (the override if set, else the config value).
-fn permission_modes(current: PermissionPolicy) -> agent_client_protocol::v1::schema::SessionModeState {
+fn permission_modes(current: PermissionPolicy) -> SessionModeState {
     let current_id = match current {
         PermissionPolicy::AllowAll => MODE_ALLOW_ALL,
         PermissionPolicy::DenyAll => MODE_DENY_ALL,
         PermissionPolicy::Ask => MODE_ASK,
     };
-    agent_client_protocol::v1::schema::SessionModeState::new(
-        agent_client_protocol::v1::schema::SessionModeId::new(current_id),
+    SessionModeState::new(
+        SessionModeId::new(current_id),
         vec![
-            agent_client_protocol::v1::schema::SessionMode::new(MODE_ALLOW_ALL, "Allow all"),
-            agent_client_protocol::v1::schema::SessionMode::new(MODE_DENY_ALL, "Deny all"),
-            agent_client_protocol::v1::schema::SessionMode::new(MODE_ASK, "Ask"),
+            SessionMode::new(MODE_ALLOW_ALL, "Allow all"),
+            SessionMode::new(MODE_DENY_ALL, "Deny all"),
+            SessionMode::new(MODE_ASK, "Ask"),
         ],
     )
 }

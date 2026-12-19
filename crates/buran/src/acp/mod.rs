@@ -1,7 +1,9 @@
 //! ACP server: the agent side of the Agent Client Protocol over stdio.
 
+mod agent_builder;
 mod permissions;
 mod server;
+mod turn;
 
 pub use permissions::request_permission;
 #[doc(hidden)]
