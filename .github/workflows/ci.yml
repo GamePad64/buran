@@ -39,3 +39,8 @@ jobs:
       - run: cargo clippy --workspace --all-targets --no-default-features -- -D warnings
       - run: cargo test --workspace --no-default-features
       - run: cargo build --release --workspace --no-default-features
+      # Advisory scan: rustsec DB against Cargo.lock. Weekly-affecting
+      # enough that failing on vulnerabilities belongs in the main gate.
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
