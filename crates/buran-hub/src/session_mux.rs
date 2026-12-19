@@ -32,6 +32,9 @@ use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::atomic::{AtomicI64, Ordering};
 
+use agent_client_protocol::v1::schema::{
+    ContentBlock, PromptResponse, RequestPermissionRequest, SessionNotification,
+};
 use tokio::sync::{mpsc, oneshot};
 
 /// Method name of the buran-specific resolved notification broadcast to
@@ -48,12 +51,48 @@ impl ClientRef {
     }
 }
 
-/// One subscriber's stream of session updates (already JSON envelopes:
-/// agent `session/update` payloads plus `_buran/*` notifications).
-pub type UpdateStream = mpsc::Receiver<serde_json::Value>;
+/// One subscriber's stream of session updates (typed ACP envelopes:
+/// agent `session/update` notifications plus `_buran/*` notifications).
+pub type UpdateStream = mpsc::Receiver<AcpEnvelope>;
+
+/// The mux's in-memory hub→subscriber envelope. Serialization at the
+/// socket boundary (the per-connection forwarder in `server.rs`) produces
+/// exactly the wire shape clients already speak:
+/// `{method, params, acp_method}` → JSON-RPC `{jsonrpc, method, params}`,
+/// so this typing is invisible on the wire.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct AcpEnvelope {
+    /// The named hub notification (`session/update`, `_buran/*`); also
+    /// names the ACP method on the agent-request path (`acp_method` on
+    /// the wire is redundant with this — see the module doc).
+    pub method: String,
+    pub params: MuxParams,
+}
+
+/// Payload of an [`AcpEnvelope`], typed per method. Untagged so the wire
+/// form is the inner value verbatim (no variant wrapper); variant order
+/// is load-bearing for deserialization — more specific shapes must come
+/// before `PermissionRequest`, whose fields are all `#[serde(default)]`
+/// and would otherwise swallow any object.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+#[serde(untagged)]
+pub enum MuxParams {
+    /// The agent's `session/update` notification (sessionId already
+    /// rewritten into the hub namespace by the link's pump).
+    Update(SessionNotification),
+    /// The `_buran/sessionUpdated` restored marker.
+    SessionUpdated(SessionUpdatedParams),
+    /// The `_buran/permissionResolved` marker (first-reply-wins closure).
+    PermissionResolved(PermissionResolvedParams),
+    /// The `_buran/permissionRequest` question.
+    PermissionRequest(PermissionRequestParams),
+    /// Anything else (test broadcasts, future notifications): passed
+    /// through opaquely.
+    Other(serde_json::Value),
+}
 
 /// Parameters of a permission question routed to subscribers.
-#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PermissionRequestParams {
     /// Hub-wide permission request id (minted by [`SessionMux`], echoed
     /// by `_buran/permissionReply`; on the agent-originated path (B1) it
@@ -70,12 +109,37 @@ pub struct PermissionRequestParams {
     /// Session the question belongs to.
     #[serde(default)]
     pub session_id: String,
-    /// The agent's question payload, verbatim.
-    #[serde(default)]
-    pub request: serde_json::Value,
+    /// The agent's question payload, verbatim (the ACP
+    /// `session/request_permission` request as the agent sent it).
+    pub request: RequestPermissionRequest,
 }
 
-/// The outcome chosen by the winning subscriber (forwarded to the agent).
+/// Parameters of the `_buran/sessionUpdated` marker broadcast on a
+/// successful `session/load`. The wire key is the ACP-style camelCase
+/// `sessionId`, matching `restored_marker`'s historical JSON.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct SessionUpdatedParams {
+    #[serde(rename = "sessionId")]
+    pub session_id: String,
+    pub restored: bool,
+}
+
+/// Parameters of the `_buran/permissionResolved` marker (the snake_case
+/// `request_id` matches `_buran/permissionRequest`'s key — final-fix M1;
+/// the TUI/webui consumers read this form).
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct PermissionResolvedParams {
+    pub request_id: i64,
+    /// The winning outcome — or `{"error": ...}` when the answer
+    /// round-trip to the agent failed (I-1). The outcome is the
+    /// SUBSCRIBER dialect (`{optionId, kind}` / `{kind: "cancel"}`), not
+    /// an ACP type, so it stays opaque here on purpose.
+    pub choice: serde_json::Value,
+}
+
+/// The outcome chosen by the winning subscriber (the `_buran/permissionReply`
+/// `outcome` value; subscriber dialect, intentionally opaque — see
+/// [`PermissionResolvedParams::choice`]).
 pub type PermissionResponse = serde_json::Value;
 
 /// Errors the mux raises to callers.
@@ -107,18 +171,18 @@ pub type SessionLoader = Arc<dyn Fn(String) -> BoxedAgentFuture<Result<(), Strin
 /// The surface the mux needs from an agent connection. `agent::spawn_agent`
 /// produces a [`ProcessLink`]; tests use [`MockAgent`].
 pub trait AgentLink: Send + Sync + 'static {
-    /// Run one turn; resolves with the stop-reason result (JSON) when the
-    /// agent finishes. Updates emitted during the turn flow through
+    /// Run one turn; resolves with the stop reason when the agent
+    /// finishes. Updates emitted during the turn flow through
     /// [`AgentLink::take_updates`], not here.
     fn prompt(
         &self,
         session_id: String,
-        blocks: Vec<serde_json::Value>,
-    ) -> BoxedAgentFuture<Result<serde_json::Value, String>>;
+        blocks: Vec<ContentBlock>,
+    ) -> BoxedAgentFuture<Result<PromptResponse, String>>;
 
     /// Take the agent's update stream (once per agent connection).
     /// `None` when already taken.
-    fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>>;
+    fn take_updates(&self) -> Option<mpsc::Receiver<SessionNotification>>;
 
     /// Ask the agent to abort its current turn (ACP `session/cancel`).
     fn cancel(&self, session_id: String) -> BoxedAgentFuture<Result<(), String>>;
@@ -140,7 +204,7 @@ pub trait AgentLink: Send + Sync + 'static {
 struct SessionCore {
     /// Held for the duration of a turn; `try_lock` failure means Busy.
     turn_lock: Arc<tokio::sync::Mutex<()>>,
-    subscribers: tokio::sync::Mutex<HashMap<String, mpsc::Sender<serde_json::Value>>>,
+    subscribers: tokio::sync::Mutex<HashMap<String, mpsc::Sender<AcpEnvelope>>>,
     /// Pump-started guard: the update pump is spawned at most once per
     /// session (the agent's update stream is take-once).
     pump_started: tokio::sync::OnceCell<()>,
@@ -223,7 +287,7 @@ pub struct SessionMux {
     /// which delivered every update twice to auto-subscribed clients.
     /// The per-connection forwarder task in `server.rs` owns the
     /// receiving end.
-    all_streams: Arc<tokio::sync::Mutex<HashMap<String, mpsc::UnboundedSender<serde_json::Value>>>>,
+    all_streams: Arc<tokio::sync::Mutex<HashMap<String, mpsc::UnboundedSender<AcpEnvelope>>>>,
     /// Agent-death announcements (Task 13): the server mirrors Dead into
     /// the registry from this channel. Fired when a prompt turn on an
     /// attached agent fails (spawn workers see the ACP connection's
@@ -320,8 +384,11 @@ impl SessionMux {
     /// The exact restored marker PARAMS broadcast on a successful load
     /// (the `{method, params}` envelope is assembled by `broadcast_to`;
     /// M5/TESTS: tests compare against this via `broadcast`'s `params`).
-    pub fn restored_marker(session_id: &str) -> serde_json::Value {
-        serde_json::json!({ "sessionId": session_id, "restored": true })
+    pub fn restored_marker(session_id: &str) -> SessionUpdatedParams {
+        SessionUpdatedParams {
+            session_id: session_id.to_string(),
+            restored: true,
+        }
     }
 
     /// Resurrect a Dead session: spawn a fresh agent (which replays the
@@ -369,7 +436,7 @@ impl SessionMux {
         self.broadcast(
             session_id,
             Self::SESSION_UPDATED_METHOD,
-            &Self::restored_marker(session_id),
+            MuxParams::SessionUpdated(Self::restored_marker(session_id)),
         )
         .await;
         Ok(())
@@ -430,7 +497,7 @@ impl SessionMux {
         let pump_core = Arc::clone(core);
         tokio::spawn(async move {
             while let Some(update) = updates.recv().await {
-                mux.broadcast_to(&pump_core, "session/update", &update)
+                mux.broadcast_to(&pump_core, "session/update", &MuxParams::Update(update))
                     .await;
             }
         });
@@ -521,7 +588,7 @@ impl SessionMux {
     pub async fn subscribe_updates(
         &self,
         client: &ClientRef,
-    ) -> Option<mpsc::UnboundedReceiver<serde_json::Value>> {
+    ) -> Option<mpsc::UnboundedReceiver<AcpEnvelope>> {
         let clients = self.clients.lock().await;
         if !clients.contains_key(&client.0) {
             return None;
@@ -543,7 +610,7 @@ impl SessionMux {
     pub async fn prompt_turn(
         &self,
         session_id: &str,
-        blocks: Vec<serde_json::Value>,
+        blocks: Vec<ContentBlock>,
     ) -> Result<(), MuxError> {
         let core = self.core(session_id).await;
         // Owned guard over the session's turn lock (`OwnedMutexGuard`):
@@ -612,8 +679,8 @@ impl SessionMux {
     pub async fn prompt(
         &self,
         session_id: &str,
-        blocks: Vec<serde_json::Value>,
-    ) -> Result<serde_json::Value, MuxError> {
+        blocks: Vec<ContentBlock>,
+    ) -> Result<PromptResponse, MuxError> {
         let core = self.core(session_id).await;
         let _turn = core.turn_lock.try_lock().map_err(|_| MuxError::Busy)?;
         self.ensure_pump(session_id, &core).await;
@@ -665,7 +732,7 @@ impl SessionMux {
     pub async fn agent_request_permission(
         &self,
         session_id: &str,
-        request: serde_json::Value,
+        request: RequestPermissionRequest,
         agent_request_id: i64,
     ) -> Result<(PermissionResponse, i64), MuxError> {
         let params = PermissionRequestParams {
@@ -712,7 +779,7 @@ impl SessionMux {
         self.broadcast_to(
             &core,
             "_buran/permissionRequest",
-            &serde_json::to_value(&params).expect("PermissionRequestParams serialize"),
+            &MuxParams::PermissionRequest(params.clone()),
         )
         .await;
 
@@ -737,12 +804,12 @@ impl SessionMux {
         self.broadcast_to(
             &core,
             PERMISSION_RESOLVED_METHOD,
-            &serde_json::json!({
-                // M1: snake_case `request_id`, matching
-                // `_buran/permissionRequest` (and the webui/TUI
-                // consumers, which both read the snake_case form).
-                "request_id": params.request_id,
-                "choice": settled_choice,
+            // M1: snake_case `request_id`, matching
+            // `_buran/permissionRequest` (and the webui/TUI consumers,
+            // which both read the snake_case form).
+            &MuxParams::PermissionResolved(PermissionResolvedParams {
+                request_id: params.request_id,
+                choice: settled_choice,
             }),
         )
         .await;
@@ -787,9 +854,9 @@ impl SessionMux {
     /// (final-fix B1: also the inbound-agent-request routing seam — the
     /// server's client-side ACP handlers fan hub-routed questions out
     /// through here).
-    pub async fn broadcast(&self, session_id: &str, method: &str, params: &serde_json::Value) {
+    pub async fn broadcast(&self, session_id: &str, method: &str, params: MuxParams) {
         let core = self.core(session_id).await;
-        self.broadcast_to(&core, method, params).await;
+        self.broadcast_to(&core, method, &params).await;
     }
 
     /// Fan `update` out as a NAMED envelope to every subscriber of a
@@ -805,15 +872,14 @@ impl SessionMux {
     /// server's per-connection reader can distinguish an agent's inbound
     /// ACP REQUEST (B1 routing) from a subscriber-side notification on
     /// the same wire.
-    async fn broadcast_to(&self, core: &SessionCore, method: &str, params: &serde_json::Value) {
-        let envelope = serde_json::json!({
-            "method": method,
-            "params": params,
-            // Redundant with `method` for hub-emitted notifications, but
-            // load-bearing on the agent-request path: it names the ACP
-            // method the payload answers/asks.
-            "acp_method": method,
-        });
+    async fn broadcast_to(&self, core: &SessionCore, method: &str, params: &MuxParams) {
+        let envelope = AcpEnvelope {
+            // Redundant with `method` on the wire for hub-emitted
+            // notifications, but load-bearing on the agent-request path:
+            // it names the ACP method the payload answers/asks.
+            method: method.to_string(),
+            params: params.clone(),
+        };
         let mut subscribers = core.subscribers.lock().await;
         subscribers.retain(|_, tx| !tx.is_closed());
         for tx in subscribers.values() {
@@ -843,12 +909,12 @@ impl AgentLink for NullAgent {
     fn prompt(
         &self,
         _session_id: String,
-        _blocks: Vec<serde_json::Value>,
-    ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
+        _blocks: Vec<ContentBlock>,
+    ) -> BoxedAgentFuture<Result<PromptResponse, String>> {
         Box::pin(async { Err("no agent".into()) })
     }
 
-    fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
+    fn take_updates(&self) -> Option<mpsc::Receiver<SessionNotification>> {
         None
     }
 
@@ -860,6 +926,10 @@ impl AgentLink for NullAgent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_client_protocol::v1::schema::{
+        ContentChunk, SessionId, SessionUpdate, StopReason, TextContent, ToolCallId,
+        ToolCallUpdate, ToolCallUpdateFields,
+    };
     use std::sync::Mutex as StdMutex;
     use std::time::Duration;
 
@@ -867,8 +937,8 @@ mod tests {
     /// stop reason (with a small delay so the busy-prompt race is
     /// observable), permission outcomes are recorded for assertions.
     struct MockAgent {
-        updates_tx: mpsc::Sender<serde_json::Value>,
-        updates_rx: StdMutex<Option<mpsc::Receiver<serde_json::Value>>>,
+        updates_tx: mpsc::Sender<SessionNotification>,
+        updates_rx: StdMutex<Option<mpsc::Receiver<SessionNotification>>>,
         turn_delay: Duration,
         /// Cancel flag: `prompt` polls it to end its turn early. Arc'd so
         /// the prompt future can own a handle across awaits.
@@ -891,8 +961,8 @@ mod tests {
         fn prompt(
             &self,
             _session_id: String,
-            _blocks: Vec<serde_json::Value>,
-        ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
+            _blocks: Vec<ContentBlock>,
+        ) -> BoxedAgentFuture<Result<PromptResponse, String>> {
             let tx = self.updates_tx.clone();
             let delay = self.turn_delay;
             // The flag lives behind an Arc so the prompt future can own a
@@ -902,25 +972,27 @@ mod tests {
             Box::pin(async move {
                 for i in 1..=3 {
                     if *cancelled.lock().unwrap() {
-                        return Ok(serde_json::json!({ "stopReason": "cancelled" }));
+                        return Ok(PromptResponse::new(StopReason::Cancelled));
                     }
                     let _ = tx
-                        .send(serde_json::json!({
-                            "sessionUpdate": "agent_message_chunk",
-                            "content": { "type": "text", "text": format!("chunk {i}") },
-                        }))
+                        .send(SessionNotification::new(
+                            SessionId::new("mock-session"),
+                            SessionUpdate::AgentMessageChunk(ContentChunk::new(
+                                ContentBlock::Text(TextContent::new(format!("chunk {i}"))),
+                            )),
+                        ))
                         .await;
                 }
                 tokio::time::sleep(delay).await;
                 // A cancel that lands during the delay ends the turn early.
                 if *cancelled.lock().unwrap() {
-                    return Ok(serde_json::json!({ "stopReason": "cancelled" }));
+                    return Ok(PromptResponse::new(StopReason::Cancelled));
                 }
-                Ok(serde_json::json!({ "stopReason": "end_turn" }))
+                Ok(PromptResponse::new(StopReason::EndTurn))
             })
         }
 
-        fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
+        fn take_updates(&self) -> Option<mpsc::Receiver<SessionNotification>> {
             self.updates_rx.lock().unwrap().take()
         }
 
@@ -957,12 +1029,12 @@ mod tests {
         fn prompt(
             &self,
             _session_id: String,
-            _blocks: Vec<serde_json::Value>,
-        ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
+            _blocks: Vec<ContentBlock>,
+        ) -> BoxedAgentFuture<Result<PromptResponse, String>> {
             Box::pin(async { Err("unused".into()) })
         }
 
-        fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
+        fn take_updates(&self) -> Option<mpsc::Receiver<SessionNotification>> {
             None
         }
 
@@ -978,8 +1050,8 @@ mod tests {
             Box::pin(async move { Ok(()) })
         })
     }
-    fn text_block(text: &str) -> serde_json::Value {
-        serde_json::json!({ "type": "text", "text": text })
+    fn text_block(text: &str) -> ContentBlock {
+        ContentBlock::Text(TextContent::new(text))
     }
 
     fn params(request_id: i64) -> PermissionRequestParams {
@@ -987,7 +1059,11 @@ mod tests {
             request_id,
             agent_request_id: None,
             session_id: "s1".into(),
-            request: serde_json::json!({ "title": "run tool" }),
+            request: RequestPermissionRequest::new(
+                SessionId::new("s1"),
+                ToolCallUpdate::new(ToolCallId::new("tc1"), ToolCallUpdateFields::default()),
+                Vec::new(),
+            ),
         }
     }
 
@@ -1000,7 +1076,7 @@ mod tests {
     }
 
     /// Drain exactly `n` updates with a timeout (test failure, not hang).
-    async fn collect(stream: &mut UpdateStream, n: usize) -> Vec<serde_json::Value> {
+    async fn collect(stream: &mut UpdateStream, n: usize) -> Vec<AcpEnvelope> {
         let mut updates = Vec::new();
         for _ in 0..n {
             let update = tokio::time::timeout(Duration::from_secs(2), stream.recv())
@@ -1014,16 +1090,20 @@ mod tests {
 
     /// Wait until a `_buran/permissionResolved` marker for `request_id`
     /// arrives; returns the marker.
-    async fn wait_for_resolved(stream: &mut UpdateStream, request_id: i64) -> serde_json::Value {
+    async fn wait_for_resolved(
+        stream: &mut UpdateStream,
+        request_id: i64,
+    ) -> PermissionResolvedParams {
         loop {
             let update = tokio::time::timeout(Duration::from_secs(2), stream.recv())
                 .await
                 .expect("timed out waiting for permissionResolved")
                 .expect("update stream closed early");
-            if update["method"] == PERMISSION_RESOLVED_METHOD
-                && update["params"]["request_id"] == request_id
+            if update.method == PERMISSION_RESOLVED_METHOD
+                && let MuxParams::PermissionResolved(marker) = update.params
+                && marker.request_id == request_id
             {
-                return update;
+                return marker;
             }
         }
     }
@@ -1036,8 +1116,10 @@ mod tests {
                 .await
                 .expect("timed out waiting for permissionRequest")
                 .expect("update stream closed early");
-            if update["method"] == "_buran/permissionRequest" {
-                return update["params"]["request_id"].as_i64().expect("id");
+            if update.method == "_buran/permissionRequest"
+                && let MuxParams::PermissionRequest(question) = update.params
+            {
+                return question.request_id;
             }
         }
     }
@@ -1051,7 +1133,13 @@ mod tests {
         let u1 = collect(&mut s1, 3).await;
         let u2 = collect(&mut s2, 3).await;
         assert_eq!(u1, u2);
-        assert_eq!(u1[0]["params"]["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(
+            u1[0].params,
+            MuxParams::Update(SessionNotification::new(
+                SessionId::new("mock-session"),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(text_block("chunk 1"))),
+            ))
+        );
     }
 
     #[tokio::test]
@@ -1097,7 +1185,7 @@ mod tests {
 
         // The other subscriber is told the question is settled.
         let resolved = wait_for_resolved(&mut s2, id).await;
-        assert_eq!(resolved["params"]["choice"], allow_once());
+        assert_eq!(resolved.choice, allow_once());
 
         // A late reply for the same id is rejected.
         let err = mux.permission_reply(id, deny()).await.unwrap_err();
@@ -1130,8 +1218,8 @@ mod tests {
         // an error marker instead of a choice — no forever-pending prompt.
         let resolved = wait_for_resolved(&mut s1, id).await;
         assert!(
-            resolved["params"]["choice"].get("error").is_some(),
-            "expected error marker, got {resolved}"
+            resolved.choice.get("error").is_some(),
+            "expected error marker, got {resolved:?}"
         );
     }
 
@@ -1146,7 +1234,13 @@ mod tests {
             .await
             .unwrap();
         let updates = collect(&mut s1, 3).await;
-        assert_eq!(updates[0]["params"]["sessionUpdate"], "agent_message_chunk");
+        assert_eq!(
+            updates[0].params,
+            MuxParams::Update(SessionNotification::new(
+                SessionId::new("mock-session"),
+                SessionUpdate::AgentMessageChunk(ContentChunk::new(text_block("chunk 1"))),
+            ))
+        );
     }
 
     #[tokio::test]
@@ -1166,7 +1260,7 @@ mod tests {
             .await
             .unwrap();
         let result = turn.await.unwrap().unwrap();
-        assert_eq!(result["stopReason"], "cancelled");
+        assert_eq!(result.stop_reason, StopReason::Cancelled);
     }
 
     #[tokio::test]
@@ -1181,14 +1275,21 @@ mod tests {
         let mux = SessionMux::unattached();
         let mut s1 = mux.subscribe_direct("a", client_ref("c1")).await;
         let mut s2 = mux.subscribe_direct("b", client_ref("c2")).await;
-        mux.broadcast("a", "_buran/testNote", &serde_json::json!({ "note": 1 }))
-            .await;
+        mux.broadcast(
+            "a",
+            "_buran/testNote",
+            MuxParams::Other(serde_json::json!({ "note": 1 })),
+        )
+        .await;
         let got = tokio::time::timeout(Duration::from_millis(200), s1.recv())
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(got["method"], "_buran/testNote");
-        assert_eq!(got["params"]["note"], 1);
+        assert_eq!(got.method, "_buran/testNote");
+        assert_eq!(
+            got.params,
+            MuxParams::Other(serde_json::json!({ "note": 1 }))
+        );
         // Session b heard nothing.
         let quiet = tokio::time::timeout(Duration::from_millis(50), s2.recv()).await;
         assert!(quiet.is_err());
@@ -1215,13 +1316,13 @@ mod tests {
         let u2 = collect(&mut s2, 1).await;
         for (u, name) in [(u1[0].clone(), "c1"), (u2[0].clone(), "c2")] {
             assert_eq!(
-                u["method"],
+                u.method,
                 SessionMux::SESSION_UPDATED_METHOD,
                 "{name} saw {u:?}"
             );
             assert_eq!(
-                u["params"],
-                SessionMux::restored_marker("s1"),
+                u.params,
+                MuxParams::SessionUpdated(SessionMux::restored_marker("s1")),
                 "{name} saw {u:?}"
             );
         }
@@ -1276,18 +1377,18 @@ mod tests {
             fn prompt(
                 &self,
                 _session_id: String,
-                _blocks: Vec<serde_json::Value>,
-            ) -> BoxedAgentFuture<Result<serde_json::Value, String>> {
+                _blocks: Vec<ContentBlock>,
+            ) -> BoxedAgentFuture<Result<PromptResponse, String>> {
                 let cancelled = Arc::clone(&self.cancelled);
                 Box::pin(async move {
                     while !*cancelled.lock().unwrap() {
                         tokio::time::sleep(Duration::from_millis(10)).await;
                     }
-                    Ok(serde_json::json!({ "stopReason": "cancelled" }))
+                    Ok(PromptResponse::new(StopReason::Cancelled))
                 })
             }
 
-            fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
+            fn take_updates(&self) -> Option<mpsc::Receiver<SessionNotification>> {
                 None
             }
 
@@ -1345,7 +1446,14 @@ mod tests {
             tokio::spawn(async move {
                 mux.agent_request_permission(
                     "s1",
-                    serde_json::json!({ "title": "agent asks" }),
+                    RequestPermissionRequest::new(
+                        SessionId::new("s1"),
+                        ToolCallUpdate::new(
+                            ToolCallId::new("tc9"),
+                            ToolCallUpdateFields::default(),
+                        ),
+                        Vec::new(),
+                    ),
                     // A deliberately colliding agent id: correlation must
                     // survive even when it matches a subscriber id space.
                     1,
@@ -1361,7 +1469,7 @@ mod tests {
         // The resolved marker carries the hub id under the M1 snake_case
         // key (the same casing the TUI/webui consumers read).
         let resolved = wait_for_resolved(&mut s, id).await;
-        assert_eq!(resolved["params"]["request_id"], id);
+        assert_eq!(resolved.request_id, id);
     }
 
     /// M5: a client registered through `subscribe_updates` receives each
@@ -1373,13 +1481,20 @@ mod tests {
         let client = mux.register_client("c1").await;
         let mut all = mux.subscribe_updates(&client).await.expect("stream");
         let _session_handle = mux.subscribe("s1", client).await;
-        mux.broadcast("s1", "_buran/testNote", &serde_json::json!({ "n": 1 }))
-            .await;
+        mux.broadcast(
+            "s1",
+            "_buran/testNote",
+            MuxParams::Other(serde_json::json!({ "n": 1 })),
+        )
+        .await;
         let first = tokio::time::timeout(Duration::from_secs(2), all.recv())
             .await
             .expect("timed out")
             .expect("stream closed");
-        assert_eq!(first["params"]["n"], 1);
+        assert_eq!(
+            first.params,
+            MuxParams::Other(serde_json::json!({ "n": 1 }))
+        );
         // No duplicate: the next envelope (if any) must not be a second
         // copy of the same broadcast.
         let dup = tokio::time::timeout(Duration::from_millis(150), all.recv()).await;

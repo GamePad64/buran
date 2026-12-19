@@ -24,10 +24,10 @@ use agent_client_protocol::schema::ProtocolVersion;
 use agent_client_protocol::v1::ConnectionTo;
 use agent_client_protocol::v1::schema::{
     CancelNotification, ContentBlock, CreateTerminalRequest, CreateTerminalResponse,
-    InitializeRequest, NewSessionRequest, PromptRequest, ReadTextFileRequest, ReadTextFileResponse,
-    RequestPermissionOutcome, RequestPermissionRequest, RequestPermissionResponse,
-    SelectedPermissionOutcome, SessionId, SessionNotification, WriteTextFileRequest,
-    WriteTextFileResponse,
+    InitializeRequest, NewSessionRequest, PromptRequest, PromptResponse, ReadTextFileRequest,
+    ReadTextFileResponse, RequestPermissionOutcome, RequestPermissionRequest,
+    RequestPermissionResponse, SelectedPermissionOutcome, SessionId, SessionNotification,
+    WriteTextFileRequest, WriteTextFileResponse,
 };
 use agent_client_protocol::{AcpAgent, Client, on_receive_notification, on_receive_request};
 use tokio::sync::mpsc;
@@ -221,14 +221,6 @@ pub async fn spawn_agent(
                         }
                         agent_client_protocol::RawJsonRpcId::Null => 0,
                     };
-                    let payload = match serde_json::to_value(&request) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            responder
-                                .respond_with_internal_error(format!("serialize failed: {e}"))?;
-                            return Ok(());
-                        }
-                    };
                     match (mux_for_perm.as_ref(), hub_session_for_perm.as_deref()) {
                         // Route into the mux: broadcast to subscribers,
                         // first reply wins. The winning outcome carries
@@ -236,7 +228,11 @@ pub async fn spawn_agent(
                         // shape); translate it into the typed response.
                         (Some(mux), Some(hub_session)) => {
                             match mux
-                                .agent_request_permission(hub_session, payload, agent_request_id)
+                                .agent_request_permission(
+                                    hub_session,
+                                    request.clone(),
+                                    agent_request_id,
+                                )
                                 .await
                             {
                                 Ok((outcome, _)) => {
@@ -485,51 +481,35 @@ impl crate::session_mux::AgentLink for ProcessLink {
     fn prompt(
         &self,
         session_id: String,
-        blocks: Vec<serde_json::Value>,
-    ) -> crate::session_mux::BoxedAgentFuture<Result<serde_json::Value, String>> {
+        blocks: Vec<ContentBlock>,
+    ) -> crate::session_mux::BoxedAgentFuture<Result<PromptResponse, String>> {
         let connection = self.connection.clone();
         // Hub id in, AGENT id on the wire (the child only knows its own).
         let session_id = self.wire_session(&session_id);
         Box::pin(async move {
-            // Blocks arrive as loose JSON; v1 prompts are text-content
-            // blocks, so re-shape with the typed constructor where the
-            // shape matches and pass anything else through raw (a
-            // non-text block would have been rejected upstream).
-            let prompt = blocks
-                .into_iter()
-                .map(serde_json::from_value::<ContentBlock>)
-                .collect::<Result<Vec<_>, _>>()
-                .map_err(|e| format!("malformed prompt block: {e}"))?;
             let response = connection
-                .send_request(PromptRequest::new(SessionId::new(session_id), prompt))
+                .send_request(PromptRequest::new(SessionId::new(session_id), blocks))
                 .block_task()
                 .await
                 .map_err(|e| e.to_string())?;
-            serde_json::to_value(&response).map_err(|e| e.to_string())
+            Ok(response)
         })
     }
 
-    fn take_updates(&self) -> Option<mpsc::Receiver<serde_json::Value>> {
+    fn take_updates(&self) -> Option<mpsc::Receiver<SessionNotification>> {
         let mut rx = self.updates.lock().expect("updates lock").take()?;
         let (tx, out) = mpsc::channel(256);
         // Namespace translation (Task 13): the agent signs every
-        // notification with ITS session id; subscribers filtered by the
-        // HUB id. Rewrite `sessionId` (flat `SessionNotification`
-        // serialization) to the hub id — one fixed mapping per link.
+        // notification with ITS session id; subscribers filter by the
+        // HUB id. Rewrite `sessionId` — one fixed mapping per link.
         let hub_session_id = self.hub_session_id.clone();
         tokio::spawn(async move {
-            while let Some(notification) = rx.recv().await {
-                // A serialize failure drops one update rather than
-                // killing the pump; a closed sink means the owner
-                // stopped reading (pump replaced after a load) — stop.
-                match serde_json::to_value(&notification) {
-                    Ok(mut value) => {
-                        value["sessionId"] = serde_json::json!(hub_session_id.clone());
-                        if tx.send(value).await.is_err() {
-                            break;
-                        }
-                    }
-                    Err(_) => continue,
+            while let Some(mut notification) = rx.recv().await {
+                notification.session_id = SessionId::new(hub_session_id.clone());
+                if tx.send(notification).await.is_err() {
+                    // A closed sink means the owner stopped reading
+                    // (pump replaced after a load) — stop.
+                    break;
                 }
             }
         });

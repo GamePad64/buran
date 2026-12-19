@@ -22,6 +22,7 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixListener;
 use tokio::sync::Mutex;
 
+use agent_client_protocol::v1::schema::ContentBlock;
 use buran_hub_client::framing;
 
 use crate::registry::{RegistryHandle, SessionEntry, SessionState};
@@ -465,15 +466,16 @@ where
         };
         tokio::spawn(async move {
             while let Some(update) = updates.recv().await {
-                // Every mux envelope is now NAMED (`{method, params,
-                // acp_method}` — final-fix M5/B1), so reshaping is just
-                // adding the `jsonrpc` field. The agent's flat
-                // `SessionNotification` form was pre-named by the pump
-                // (`session/update`).
+                // Every mux envelope is NAMED (`{method, params}` —
+                // final-fix M5/B1), so reshaping is just adding the
+                // `jsonrpc` field; `acp_method` (redundant with `method`
+                // here) is dropped. The untagged `MuxParams` serializes
+                // to its inner value verbatim, so the wire shape is
+                // unchanged.
                 let envelope = serde_json::json!({
                     "jsonrpc": "2.0",
-                    "method": update["method"],
-                    "params": update.get("params").cloned().unwrap_or(serde_json::Value::Null),
+                    "method": update.method,
+                    "params": update.params,
                 });
                 let frame = match serde_json::to_vec(&envelope) {
                     Ok(f) => f,
@@ -920,11 +922,19 @@ async fn dispatch(
                 .and_then(|s| s.as_str())
                 .unwrap_or_default()
                 .to_string();
-            let blocks = params
+            // Blocks arrive as loose JSON; ACP prompts are typed
+            // content blocks, so parse here (one honest error at the
+            // boundary) instead of shipping Values through the mux.
+            let blocks: Vec<ContentBlock> = params
                 .get("blocks")
                 .and_then(|b| b.as_array())
-                .cloned()
-                .unwrap_or_default();
+                .map(|list| {
+                    list.iter()
+                        .map(|b| serde_json::from_value::<ContentBlock>(b.clone()))
+                        .collect::<Result<Vec<_>, _>>()
+                })
+                .unwrap_or_else(|| Ok(Vec::new()))
+                .map_err(|e| format!("malformed prompt block: {e}"))?;
             let client_label = conn.lock().await.client_label.clone();
             // Live streaming (Task 13): the connection that prompts a
             // session is auto-subscribed BEFORE the turn spawns — the
