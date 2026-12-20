@@ -1612,8 +1612,9 @@ fn text_of(chunk: &agent_client_protocol::v1::schema::ContentChunk) -> String {
     }
 }
 
-/// Unknown session id and cwd mismatch both fail `session/load`; the errors
-/// name what went wrong (the id) and, for a cwd mismatch, both paths.
+/// Unknown session id and foreign-project mismatch both fail
+/// `session/load`; the errors name what went wrong (the id) and, for a
+/// project mismatch, the conflicting project ids.
 #[tokio::test(flavor = "current_thread")]
 async fn load_session_unknown_id_errors_and_cwd_mismatch_names_both_paths() {
     let dir = tempfile::tempdir().unwrap();
@@ -1669,26 +1670,191 @@ async fn load_session_unknown_id_errors_and_cwd_mismatch_names_both_paths() {
                 "{err}"
             );
 
-            // Real id, wrong cwd: the error must name both paths. The id
-            // is cloned out of the guard BEFORE the await (a std
-            // MutexGuard held across an await point is a clippy lint and,
-            // under a multi-thread runtime, a real deadlock risk).
+            // Real id, foreign project: the session is pinned to its
+            // project (ADR 0020), so a load from a different project —
+            // a fresh directory whose marker resolve_or_create mints
+            // here — must fail. The id is cloned out of the guard
+            // BEFORE the await (a std MutexGuard held across an await
+            // point is a clippy lint and, under a multi-thread runtime,
+            // a real deadlock risk).
             let stored = stored_id.lock().unwrap().clone().unwrap();
+            let foreign = tempfile::tempdir().unwrap();
+            seed_marker(foreign.path(), "01940000-0000-7000-8000-00000000000f");
             let wrong = cx
-                .load_session(stored, std::path::PathBuf::from("/some/other/cwd"))
+                .load_session(stored, foreign.path())
                 .block_task()
                 .start_session()
                 .await;
             let err = match wrong {
                 Err(e) => e.to_string(),
-                Ok(_) => panic!("cwd mismatch must fail the load"),
+                Ok(_) => panic!("foreign-project load must fail"),
             };
             assert!(
-                err.contains("/some/other/cwd"),
-                "must name request cwd: {err}"
+                err.contains("project mismatch"),
+                "must name the project conflict: {err}"
             );
-            let real_cwd = cwd.display().to_string();
-            assert!(err.contains(&real_cwd), "must name session cwd: {err}");
+            Ok(())
+        }
+    });
+    tokio::time::timeout(TIMEOUT, client)
+        .await
+        .expect("timed out")
+        .expect("conn failed");
+}
+
+/// Seeds a fixed `.agents/project-id` marker. Explicit seeding keeps the
+/// tests hermetic: `project::resolve` walks ancestors, so an unseeded
+/// tempdir could inherit a stray marker above it (e.g. one in `/tmp`
+/// from a crashed run) and make distinct projects collide.
+fn seed_marker(dir: &std::path::Path, id: &str) {
+    std::fs::create_dir_all(dir.join(".agents")).unwrap();
+    std::fs::write(dir.join(".agents/project-id"), format!("{id}\n")).unwrap();
+}
+
+/// The pin check is project identity (ADR 0020), not cwd equality: a
+/// session created in proj_a loads from proj_b after the project
+/// directory (with its `.agents/project-id` marker) is renamed.
+#[tokio::test(flavor = "current_thread")]
+async fn load_session_moves_with_project_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("proj_a");
+    seed_marker(&a, "01940000-0000-7000-8000-00000000000a");
+    let m = MockTransport::new();
+    let turn1 = format!("data: {}\n\n{}", text_chunk("x"), stop_and_done());
+    m.push_response_frames(sse(vec![Box::leak(turn1.into_boxed_str())]));
+    let m2 = m.clone();
+    let mut config = test_config(Vec::new());
+    config.sessions_dir = Some(dir.path().to_path_buf());
+    let agent = buran::acp::agent_builder_with_config(config, move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let stored_id = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let stored_id1 = stored_id.clone();
+    let a1 = a.clone();
+    let client1 = Client.v1().connect_with(agent, move |cx| {
+        let stored_id = stored_id1.clone();
+        let a = a1.clone();
+        async move {
+            initialize(&cx).await?;
+            let SessionSetup {
+                mut session,
+                response,
+                ..
+            } = cx
+                .build_session(a.clone())
+                .block_task()
+                .start_session()
+                .await?;
+            *stored_id.lock().unwrap() = Some(response.session_id.0.to_string());
+            session.send_prompt("x")?;
+            let _ = session.read_to_string().await?;
+            Ok(())
+        }
+    });
+    tokio::time::timeout(TIMEOUT, client1)
+        .await
+        .expect("timed out")
+        .expect("conn failed");
+    let id = stored_id.lock().unwrap().clone().expect("session id");
+
+    // Move the project (marker travels with the directory).
+    let b = dir.path().join("proj_b");
+    std::fs::rename(&a, &b).unwrap();
+
+    // Load from the moved location: same project id, so it must succeed.
+    let turn2 = format!("data: {}\n\n{}", text_chunk("ok"), stop_and_done());
+    m.push_response_frames(sse(vec![Box::leak(turn2.into_boxed_str())]));
+    let m3 = m.clone();
+    let mut config = test_config(Vec::new());
+    config.sessions_dir = Some(dir.path().to_path_buf());
+    let agent = buran::acp::agent_builder_with_config(config, move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m3.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder 2");
+
+    let client2 = Client.v1().connect_with(agent, move |cx| {
+        let id = id.clone();
+        let b = b.clone();
+        async move {
+            initialize(&cx).await?;
+            let SessionSetup { mut session, .. } =
+                cx.load_session(id, b).block_task().start_session().await?;
+            session.send_prompt("still there?")?;
+            let _ = session.read_to_string().await?;
+            Ok(())
+        }
+    });
+    tokio::time::timeout(TIMEOUT, client2)
+        .await
+        .expect("timed out")
+        .expect("conn failed");
+}
+
+/// A session from another project does not resume in a foreign project
+/// (ADR 0020): the load must fail with the project-mismatch error.
+#[tokio::test(flavor = "current_thread")]
+async fn load_session_rejects_foreign_project() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = dir.path().join("proj_a");
+    seed_marker(&a, "01940000-0000-7000-8000-00000000000a");
+    let other = dir.path().join("other_proj");
+    seed_marker(&other, "01940000-0000-7000-8000-00000000000b");
+    let m = MockTransport::new();
+    let turn1 = format!("data: {}\n\n{}", text_chunk("x"), stop_and_done());
+    m.push_response_frames(sse(vec![Box::leak(turn1.into_boxed_str())]));
+    let m2 = m.clone();
+    let mut config = test_config(Vec::new());
+    config.sessions_dir = Some(dir.path().to_path_buf());
+    let agent = buran::acp::agent_builder_with_config(config, move |_provider| {
+        Ok(LlmClient::with_transport(
+            provider(),
+            hclient::Client::builder(m2.clone()).build().unwrap(),
+        ))
+    })
+    .await
+    .expect("agent builder");
+
+    let stored_id = std::sync::Arc::new(std::sync::Mutex::new(None::<String>));
+    let stored_id1 = stored_id.clone();
+    let a1 = a.clone();
+    let client = Client.v1().connect_with(agent, move |cx| {
+        let stored_id = stored_id1.clone();
+        let a = a1.clone();
+        async move {
+            initialize(&cx).await?;
+            let SessionSetup {
+                mut session,
+                response,
+                ..
+            } = cx
+                .build_session(a.clone())
+                .block_task()
+                .start_session()
+                .await?;
+            *stored_id.lock().unwrap() = Some(response.session_id.0.to_string());
+            session.send_prompt("x")?;
+            let _ = session.read_to_string().await?;
+
+            let stored = stored_id.lock().unwrap().clone().unwrap();
+            let wrong = cx
+                .load_session(stored, other)
+                .block_task()
+                .start_session()
+                .await;
+            match wrong {
+                Err(e) => assert!(e.to_string().contains("project mismatch"), "{}", e),
+                Ok(_) => panic!("foreign-project load must fail"),
+            }
             Ok(())
         }
     });
@@ -1699,8 +1865,6 @@ async fn load_session_unknown_id_errors_and_cwd_mismatch_names_both_paths() {
 }
 
 /// Usage on the final chunk is appended as a `TranscriptRecord::Usage` line
-/// after the turn's messages (hardening v1.5.1, Review Focus #3: a resumed
-/// session with a usage line must replay fine — covered by the replay test).
 #[tokio::test(flavor = "current_thread")]
 async fn usage_chunk_is_persisted_as_usage_record() {
     let dir = tempfile::tempdir().unwrap();

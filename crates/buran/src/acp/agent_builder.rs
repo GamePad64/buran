@@ -364,7 +364,37 @@ fn build_agent(
                         .store
                         .head(&req.session_id.0)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
-                    if head.cwd != req.cwd {
+                    // The resume pin is project identity (ADR 0020), not
+                    // cwd equality: the marker travels with the directory,
+                    // so a moved project keeps its sessions. The HEAD side
+                    // uses the recorded `project_id` only — the head cwd may
+                    // not exist anymore; for legacy transcripts (pre-project
+                    // id) we infer from the head cwd's marker if one is
+                    // still there, else fall back to cwd equality.
+                    let head_project = head
+                        .project_id
+                        .or_else(|| buran_core::project::resolve(&head.cwd));
+                    let current_project = buran_core::project::resolve_or_create(&req.cwd)
+                        .map_err(|e| anyhow::anyhow!("project marker resolution failed: {e}"))?;
+                    let mismatch = match head_project {
+                        Some(id) if id == current_project => None,
+                        Some(id) => Some(anyhow::anyhow!(
+                            "project mismatch: session belongs to project {id}, \
+                             the current directory is project {current_project} \
+                             (sessions resume only inside their project; move the project \
+                             directory with its .agents/project-id marker)"
+                        )),
+                        // Legacy transcript with no inferable project: keep
+                        // the old cwd pin.
+                        None if head.cwd == req.cwd => None,
+                        None => Some(anyhow::anyhow!(
+                            "cwd mismatch: session was created in {}, request is {} \
+                             (pre-project-id session)",
+                            head.cwd.display(),
+                            req.cwd.display()
+                        )),
+                    };
+                    if let Some(err) = mismatch {
                         // Read-only replay only: the mismatch error is the
                         // real cause, and a live session still holding the
                         // transcript's advisory lock (ADR 0020) must not
@@ -373,12 +403,7 @@ fn build_agent(
                             .store
                             .replay(&req.session_id.0)
                             .map_err(|e| anyhow::anyhow!("{e}"))?;
-                        anyhow::bail!(
-                            "cwd mismatch: session was created in {}, request is {} \
-                             (sessions resume only in their original directory)",
-                            head.cwd.display(),
-                            req.cwd.display()
-                        );
+                        return Err(err);
                     }
                     let (file, records) = state_load
                         .store
