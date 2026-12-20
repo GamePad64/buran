@@ -14,3 +14,4 @@ pub mod session_actor;
 pub mod sessions;
 pub mod transport;
 pub mod ui;
+pub mod view;
