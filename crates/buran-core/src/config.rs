@@ -797,6 +797,17 @@ impl Config {
         if skills_dirs.is_empty() {
             skills_dirs.push(expand_skills_dir("~/.agents/skills", home_str));
         }
+        // Project default skills dir: `<project>/.agents/skills` (ADR 0020) —
+        // mirrors the global `~/.agents/skills` default. Applies even when the
+        // global default filled the gap, but never duplicates an explicit
+        // project entry equal to the default (lists concatenate, so dedupe by
+        // resolved path after the merge).
+        if let Some(project_dir) = project_dir {
+            let project_skills = project_dir.join(".agents/skills");
+            if !skills_dirs.contains(&project_skills) {
+                skills_dirs.push(project_skills);
+            }
+        }
 
         subagents.model = resolved_subagents_model;
 
