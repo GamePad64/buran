@@ -232,11 +232,14 @@ fn skills_dirs_merge_global_then_project() {
         (name == "HOME").then(|| home.path().to_string_lossy().into_owned())
     })
     .unwrap();
+    // Explicit entries keep their merge order; the project default
+    // `<project>/.agents/skills` is appended after them.
     assert_eq!(
         cfg.skills_dirs,
         vec![
             PathBuf::from("/global/skills"),
-            PathBuf::from("/project/skills")
+            PathBuf::from("/project/skills"),
+            project.path().join(".agents/skills"),
         ]
     );
 }
