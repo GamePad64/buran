@@ -18,6 +18,10 @@ pub struct SessionHead {
     /// Parent session id for SUBAGENT transcripts (`parent_reason:
     /// "subagent"`, ADR 0011).
     pub subagent_of: Option<String>,
+    /// Stable project identity (ADR 0020): the `.agents/project-id` UUID
+    /// at creation time. `None` for transcripts written before the field
+    /// existed (pin falls back to cwd equality).
+    pub project_id: Option<uuid::Uuid>,
 }
 
 impl SessionHead {
@@ -104,6 +108,7 @@ mod tests {
             cwd: "/w".into(),
             forked_from: Some("a".into()),
             subagent_of: Some("b".into()),
+            project_id: None,
         };
         assert_eq!(head.parent_reason(), Some("fork"));
     }

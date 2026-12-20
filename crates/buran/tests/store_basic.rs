@@ -14,6 +14,7 @@ fn head() -> SessionHead {
         cwd: std::path::PathBuf::from("/tmp/proj"),
         forked_from: None,
         subagent_of: None,
+        project_id: None,
     }
 }
 

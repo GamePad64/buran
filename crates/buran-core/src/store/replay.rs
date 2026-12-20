@@ -93,6 +93,12 @@ pub(super) fn head_meta(path: &Path) -> Result<SessionHead, StoreError> {
         subagent_of: (patch.parent_reason.as_deref() == Some("subagent"))
             .then(|| patch.parent_trajectory_id.clone())
             .flatten(),
+        project_id: patch
+            .extensions
+            .as_ref()
+            .and_then(|ext| ext.get(format!("{}/project_id", crate::atif::BURAN_NS)))
+            .and_then(|v| v.as_str())
+            .and_then(|s| uuid::Uuid::parse_str(s).ok()),
     })
 }
 

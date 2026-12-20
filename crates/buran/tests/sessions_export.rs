@@ -14,6 +14,7 @@ fn head() -> SessionHead {
         cwd: "/w".into(),
         forked_from: None,
         subagent_of: None,
+        project_id: None,
     }
 }
 

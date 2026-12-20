@@ -288,6 +288,12 @@ fn build_agent(
                             // with --subagent-of <parent>; normal
                             // sessions have None.
                             subagent_of: state_new_session.config.subagent_parent.clone(),
+                            // Project identity (ADR 0020): the
+                            // `.agents/project-id` marker; persistence
+                            // failure degrades to None, never fatal.
+                            project_id: buran_core::project::resolve_or_create(&req.cwd)
+                                .inspect_err(|e| tracing::warn!(%e, "project id marker"))
+                                .ok(),
                         }) {
                         Ok(f) => Some(f),
                         Err(e) => {

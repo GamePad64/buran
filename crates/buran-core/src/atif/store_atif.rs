@@ -19,6 +19,7 @@ fn create_writes_meta_and_trajectory_head_lines() {
             cwd: "/repo".into(),
             forked_from: None,
             subagent_of: None,
+            project_id: None,
         })
         .unwrap();
     drop(file);
@@ -68,6 +69,7 @@ fn head_patch_carries_lineage() {
             cwd: "/w".into(),
             forked_from: Some("parent-id".into()),
             subagent_of: None,
+            project_id: None,
         })
         .unwrap();
     store
@@ -78,6 +80,7 @@ fn head_patch_carries_lineage() {
             cwd: "/w".into(),
             forked_from: None,
             subagent_of: Some("parent-id".into()),
+            project_id: None,
         })
         .unwrap();
 
@@ -102,6 +105,7 @@ fn appended_event_replays_back() {
             cwd: "/w".into(),
             forked_from: None,
             subagent_of: None,
+            project_id: None,
         })
         .unwrap();
     let id = file.id().to_string();

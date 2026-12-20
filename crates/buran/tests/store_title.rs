@@ -18,6 +18,7 @@ fn meta(cwd: &str) -> SessionHead {
         cwd: cwd.into(),
         forked_from: None,
         subagent_of: None,
+        project_id: None,
     }
 }
 

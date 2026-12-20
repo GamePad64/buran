@@ -4,6 +4,7 @@
 pub mod atif;
 pub mod config;
 pub mod llm_types;
+pub mod project;
 pub mod session;
 pub mod skills;
 pub mod store;

@@ -118,7 +118,19 @@ impl Store {
                         cwd: Some(head.cwd.to_string_lossy().into_owned()),
                         vcs: None,
                     }]),
-                    extensions: None,
+                    // Project identity travels in the trajectory patch's
+                    // extensions (ADR 0020); absent entirely for legacy
+                    // heads with no project id.
+                    extensions: head.project_id.map(|pid| {
+                        serde_json::Value::Object({
+                            let mut ext = serde_json::Map::new();
+                            ext.insert(
+                                format!("{}/project_id", crate::atif::BURAN_NS),
+                                serde_json::Value::String(pid.to_string()),
+                            );
+                            ext
+                        })
+                    }),
                 }),
                 step: None,
                 action: None,

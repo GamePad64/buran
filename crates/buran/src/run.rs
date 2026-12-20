@@ -54,6 +54,8 @@ pub fn serve(
                     cwd: source_head.cwd,
                     forked_from: None, // store.fork sets the lineage
                     subagent_of: None,
+                    // A fork stays in the same project (ADR 0020).
+                    project_id: source_head.project_id,
                 },
             )
             .map_err(|e| anyhow::anyhow!("{e} (see buran sessions list)"))?;
