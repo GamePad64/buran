@@ -178,14 +178,16 @@ async fn turn_ended_clears_only_own_slot_streaming() {
         .await
         .unwrap();
     manager.set_focused(Some(0));
-    // First batch: session/new + one chunk (streaming via the Client arm).
+    // First batch: session/new + one chunk (the session settles after
+    // its conn stream closes).
     pump(&mut manager, 2000).await;
+    // The prompt flips streaming immediately (client-visible turn state)
+    // and consumes batch 2: text + the turn-end marker.
+    manager.prompt(0, "go");
     assert!(
         manager.slot_view(0).unwrap().streaming,
-        "a client event marks the slot view streaming"
+        "a prompt marks the slot view streaming"
     );
-    // The prompt starts a second turn; its end marker arrives in batch 2.
-    manager.prompt(0, "go");
     pump(&mut manager, 2000).await;
     assert!(
         !manager.slot_view(0).unwrap().streaming,
@@ -207,10 +209,17 @@ async fn killed_slot_events_do_not_touch_survivor_view() {
         data(text_chunk("sess-victim", "victim text")),
     ]));
     m0.push_response(accepted());
-    // The LATE batch: a text chunk + turn-end on the victim's stream,
-    // consumed by the victim's actor only after the kill resolves (the
-    // actor drains its transport until the Kill command lands). These
-    // must be dropped by the manager.
+    // The victim's turn batch (consumed by the prompt below, BEFORE the
+    // kill).
+    m0.push_response_frames(sse(vec![
+        data(text_chunk("sess-victim", "victim turn text")),
+        data(serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "result": { "stopReason": "end_turn" }
+        })),
+    ]));
+    m0.push_response(accepted());
+    // The LATE batch: a text chunk on the victim's stream, consumed only
+    // after the kill resolves. These must be dropped by the manager.
     m0.push_response_frames(sse(vec![
         data(text_chunk("sess-victim", "victim LATE chunk")),
         data(serde_json::json!({
@@ -221,6 +230,15 @@ async fn killed_slot_events_do_not_touch_survivor_view() {
 
     let m1 = hclient::mock::MockTransport::new();
     m1.push_response_frames(sse(vec![data(session_new_response("sess-survivor"))]));
+    m1.push_response(accepted());
+    // The survivor's post-kill prompt batch (consumed only when the test
+    // prompts it after the kill): a text chunk + the turn's response.
+    m1.push_response_frames(sse(vec![
+        data(text_chunk("sess-survivor", "more")),
+        data(serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "result": { "stopReason": "end_turn" }
+        })),
+    ]));
     m1.push_response(accepted());
 
     let mk = |m: hclient::mock::MockTransport| {
@@ -242,15 +260,19 @@ async fn killed_slot_events_do_not_touch_survivor_view() {
         .await
         .unwrap();
     manager.set_focused(Some(0));
-    pump(&mut manager, 2000).await;
+    // Start the victim's turn BEFORE the kill: prompt flips streaming,
+    // and its batch 2 (text + turn-end) is queued to be consumed around
+    // the kill — part of it lands post-kill, exercising the stale-event
+    // window.
+    manager.prompt(0, "victim turn");
     assert!(
         manager.slot_view(0).unwrap().streaming,
         "victim view streamed before the kill"
     );
 
     manager.kill(0).await;
-    // The survivor now sits at index 0. Drain everything the transports
-    // still deliver — including the victim's late batch.
+    // The victim (and later the survivor's batch) may still deliver
+    // frames; the victim's late ones must be dropped.
     pump(&mut manager, 2000).await;
     let view = manager.slot_view(0).expect("survivor view exists");
     assert!(
@@ -276,6 +298,30 @@ async fn killed_slot_events_do_not_touch_survivor_view() {
         manager.entries()[0].id.as_deref(),
         Some("sess-survivor"),
         "the survivor still occupies index 0"
+    );
+
+    // The REAL contract (review round 2): after the kill, the survivor
+    // must still RECEIVE events. Its bridge still stamps the index from
+    // creation time (1), but the survivor now lives at index 0 —
+    // generation routing (not index matching) must deliver its events.
+    // A prompt turn exercises the full path: streaming true, then
+    // TurnEnded clears it.
+    // The survivor's prompt batch rides its own transport (m1). Note
+    // index space: the survivor was session 1 pre-kill, so `prompt(0, ..)`
+    // targets it NOW (current index).
+    manager.prompt(0, "post-kill");
+    pump(&mut manager, 2000).await;
+    let view = manager.slot_view(0).expect("survivor view after prompt");
+    assert!(
+        view.entries
+            .iter()
+            .any(|e| format!("{e:?}").contains("more")),
+        "the survivor's turn events still arrive after the kill: {:?}",
+        view.entries
+    );
+    assert!(
+        !view.streaming,
+        "the survivor's own TurnEnded clears its streaming"
     );
 }
 

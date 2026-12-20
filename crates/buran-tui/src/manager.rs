@@ -379,9 +379,6 @@ impl SessionManager {
         }
     }
 
-    /// Drives exactly one tagged actor event into entry state. Returns
-    /// the (index, event) pair for the UI, or None when the fan is
-    /// closed (all actors gone).
     /// Sends a user prompt to the session at `index`. Turn-end arrives
     /// as the prompt's response frame, which the actor forwards as a
     /// `TurnEnded` event. The view flips to streaming immediately: the
@@ -405,60 +402,71 @@ impl SessionManager {
         }
     }
 
+    /// Drives exactly one tagged actor event into entry state: resolves
+    /// the owning slot by generation, applies it to the entry and the
+    /// rich view, and returns (current index, event) for the UI — or
+    /// None when the fan is closed (all actors gone).
     pub async fn poll_event(&mut self) -> Option<(usize, ActorEvent)> {
-        // Stale-slot events (the slot was killed, indexes shifted) are
-        // skipped in a loop — recursion in async fn needs boxing.
+        // Stale-slot events (the slot was killed) are skipped in a loop —
+        // recursion in async fn needs boxing.
         loop {
-            let (index, generation, event) = self.events.recv().await?;
-            // Generation check first: after kill removed a slot, a late
-            // event tagged with the victim's generation must not land on
-            // the session that now occupies this index — the index
-            // matches but the slot identity does not.
-            if self.slots.get(index).map(|s| s.generation) != Some(generation) {
+            let (_tag_index, generation, event) = self.events.recv().await?;
+            // Resolve the slot by GENERATION, not by the captured index:
+            // a kill removes a slot and shifts survivors down, but the
+            // survivors' bridges keep stamping the index from creation
+            // time. Generation is per-slot identity, so it routes
+            // correctly after any shift; events whose generation matches
+            // no slot are killed-slot residue and dropped. A linear scan
+            // over a handful of slots is simpler than maintaining a
+            // generation→index map on every push/remove.
+            let Some(index) = self.slots.iter().position(|s| s.generation == generation) else {
                 continue;
-            }
-            if let Some(slot) = self.slots.get_mut(index) {
-                match &event {
-                    ActorEvent::Ready { session_id } => {
-                        slot.entry.id = Some(session_id.clone());
-                        if slot.entry.status == SessionStatus::Starting {
-                            slot.entry.status = SessionStatus::Idle;
-                        }
-                    }
-                    ActorEvent::Client(evt) => {
-                        // A permission question badges the row; the modal
-                        // opens only when the user focuses the session
-                        // (the multi loop owns that policy).
-                        let is_question =
-                            matches!(evt, crate::acp_client::ClientEvent::Question(_));
-                        // The rich view ingests the same events the single
-                        // loop does (Task 1's seam); the modal lives in the
-                        // slot's App. The event is cloned in (both halves
-                        // are `Clone`): the UI loop still needs it returned.
-                        view::apply_client_event(&mut slot.view, evt.clone());
-                        if is_question {
-                            slot.entry.status = SessionStatus::AwaitingPermission;
-                        } else {
-                            slot.entry.status = SessionStatus::Streaming;
-                            slot.view.streaming = true;
-                        }
-                    }
-                    ActorEvent::TurnEnded => {
-                        slot.view.streaming = false;
-                        // Focused sessions stay Idle (the user is
-                        // watching); background ones badge TurnDone
-                        // until visited.
-                        slot.entry.status = if self.focused == Some(index) {
-                            SessionStatus::Idle
-                        } else {
-                            SessionStatus::TurnDone
-                        };
-                    }
-                    ActorEvent::Failed(why) => {
-                        slot.entry.status = SessionStatus::Error(why.clone());
+            };
+            let slot = &mut self.slots[index];
+            match &event {
+                ActorEvent::Ready { session_id } => {
+                    slot.entry.id = Some(session_id.clone());
+                    if slot.entry.status == SessionStatus::Starting {
+                        slot.entry.status = SessionStatus::Idle;
                     }
                 }
+                ActorEvent::Client(evt) => {
+                    // A permission question badges the row; the modal
+                    // opens only when the user focuses the session
+                    // (the multi loop owns that policy).
+                    let is_question = matches!(evt, crate::acp_client::ClientEvent::Question(_));
+                    // The rich view ingests the same events the single
+                    // loop does (Task 1's seam); the modal lives in the
+                    // slot's App. The event is cloned in (both halves
+                    // are `Clone`): the UI loop still needs it returned.
+                    view::apply_client_event(&mut slot.view, evt.clone());
+                    // Streaming flips true only while a turn can be in
+                    // flight: a straggler notification after TurnEnded
+                    // must not permanently re-badge a finished session.
+                    if is_question {
+                        slot.entry.status = SessionStatus::AwaitingPermission;
+                    } else if slot.view.streaming {
+                        slot.entry.status = SessionStatus::Streaming;
+                    }
+                }
+                ActorEvent::TurnEnded => {
+                    slot.view.streaming = false;
+                    // Focused sessions stay Idle (the user is
+                    // watching); background ones badge TurnDone
+                    // until visited.
+                    slot.entry.status = if self.focused == Some(index) {
+                        SessionStatus::Idle
+                    } else {
+                        SessionStatus::TurnDone
+                    };
+                }
+                ActorEvent::Failed(why) => {
+                    slot.entry.status = SessionStatus::Error(why.clone());
+                }
             }
+            // The UI loop works in CURRENT index space (tabs, cursor);
+            // resolve at delivery so post-kill shifts are already
+            // applied.
             return Some((index, event));
         }
     }
@@ -466,11 +474,6 @@ impl SessionManager {
     /// Snapshot for the Overview render.
     pub fn entries(&self) -> Vec<SessionEntry> {
         self.slots.iter().map(|s| s.entry.clone()).collect()
-    }
-
-    /// The id of the session at `index` (the UI routes prompts by it).
-    pub fn session_id(&self, index: usize) -> Option<String> {
-        self.slots.get(index).and_then(|s| s.entry.id.clone())
     }
 
     /// Overview grouping: sessions by project cwd, groups sorted.

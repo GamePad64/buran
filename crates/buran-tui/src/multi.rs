@@ -20,7 +20,7 @@ use ratatui::layout::{Constraint, Layout};
 use tokio::sync::mpsc;
 
 use crate::hub::HubProcess;
-use crate::manager::{SessionManager, SessionStatus};
+use crate::manager::SessionManager;
 use crate::overview::{
     RowKind, TabBar, TabInfo, TabKind, layout_overview, render_overview, render_tab_bar,
 };
@@ -318,25 +318,38 @@ pub async fn run_multi(
                             } else if let Some(v) = manager.slot_view_mut(i) {
                                 let _ = v.on_key(&mut ratcn, key);
                             }
+                            MultiStep::Continue
                         } else if key.code == KeyCode::Esc || key.code == KeyCode::F(2) {
                             // Plain Esc (idle view) or F2 leaves to
                             // Overview.
                             app.screen = Screen::Overview;
+                            MultiStep::Continue
                         } else {
                             // The rich view owns the keyboard: editing runs
                             // through the shared ratcn runtime; Enter
                             // submits the turn.
-                            if let Some(ui::Action::Submit(line)) = manager
+                            let mut step = MultiStep::Continue;
+                            match manager
                                 .slot_view_mut(i)
                                 .map(|v| v.on_key(&mut ratcn, key))
                             {
-                                manager.prompt(i, &line);
-                                if let Some(v) = manager.slot_view_mut(i) {
-                                    v.clear_input();
+                                Some(ui::Action::Submit(line)) => {
+                                    manager.prompt(i, &line);
+                                    if let Some(v) = manager.slot_view_mut(i) {
+                                        v.clear_input();
+                                    }
                                 }
+                                // Quit (Ctrl+C on an empty input) must
+                                // exit cleanly through the loop's terminal
+                                // restore. OpenPicker/SwitchSession are
+                                // single-mode flows — multi's own r-picker
+                                // and load path live on Overview — so they
+                                // are consumed as no-ops here.
+                                Some(ui::Action::Quit) => step = MultiStep::Quit,
+                                _ => {}
                             }
+                            step
                         }
-                        MultiStep::Continue
                     } else {
                         on_key(&mut app, &mut manager, key)
                     }
@@ -448,25 +461,10 @@ fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> Mu
             }
             _ => MultiStep::Continue,
         },
-        Screen::Session(i) => match key.code {
-            KeyCode::F(2) | KeyCode::Esc => {
-                app.screen = Screen::Overview;
-                MultiStep::Continue
-            }
-            KeyCode::Enter
-                if manager
-                    .entries()
-                    .get(i)
-                    .map(|e| e.status == SessionStatus::AwaitingPermission)
-                    == Some(true) =>
-            {
-                // Review path: focusing clears the badge; the actor's
-                // question surfaces through the UI in Task 8's modal.
-                manager.set_focused(Some(i));
-                MultiStep::Continue
-            }
-            _ => MultiStep::Continue,
-        },
+        // Session keys never reach here: the loop handles Screen::Session
+        // inline (the rich view owns that keyboard). This arm is
+        // Overview-only.
+        Screen::Session(_) => MultiStep::Continue,
     }
 }
 
@@ -673,4 +671,29 @@ fn cursor_max(app: &MultiApp, manager: &SessionManager) -> usize {
     let groups = manager.groups_by_project();
     let rows = layout_overview(&entries, &groups, &app.collapsed);
     rows.len().saturating_sub(1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+
+    /// Ctrl+C on a session tab must surface as `Action::Quit` from the
+    /// view (the loop maps it to `MultiStep::Quit`, which runs the
+    /// terminal restore) — it must not be swallowed like the
+    /// single-mode-only picker/switch actions.
+    #[test]
+    fn ctrl_c_in_session_view_yields_quit() {
+        let mut app = App::default();
+        let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
+        let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        let theme = ratcn::Theme::default_dark();
+        ratcn.render_into(&mut buffer, area, &app, &theme, ui::declare_input_field);
+        let action = app.on_key(
+            &mut ratcn,
+            ratatui::crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        );
+        assert!(matches!(action, ui::Action::Quit));
+    }
 }

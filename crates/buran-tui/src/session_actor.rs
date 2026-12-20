@@ -74,9 +74,6 @@ pub enum StartMode {
 pub struct SessionHandle {
     cmds: mpsc::Sender<SessionCommand>,
     task: tokio::task::JoinHandle<()>,
-    /// Ids of in-flight permission requests, so the UI's answer can be
-    /// matched to its request frame. Shared with the actor task.
-    pending_questions: Arc<std::sync::Mutex<Vec<serde_json::Value>>>,
 }
 
 impl SessionHandle {
@@ -147,13 +144,9 @@ impl SessionHandle {
             cmd_tx.clone(),
             cmd_rx,
             notifications,
-            pending_questions.clone(),
-        ));
-        Ok(Self {
-            cmds: cmd_tx,
-            task,
             pending_questions,
-        })
+        ));
+        Ok(Self { cmds: cmd_tx, task })
     }
 
     /// Fire-and-forget command send (the UI never awaits the actor).
@@ -168,15 +161,6 @@ impl SessionHandle {
     pub async fn kill(self) {
         self.cmds.send(SessionCommand::Kill).await.ok();
         let _ = tokio::time::timeout(Duration::from_secs(2), self.task).await;
-    }
-
-    /// The request ids of permission questions awaiting answers (the UI
-    /// needs them to route `AnswerPermission`).
-    pub fn pending_question_ids(&self) -> Vec<serde_json::Value> {
-        self.pending_questions
-            .lock()
-            .expect("questions lock")
-            .clone()
     }
 }
 
