@@ -58,6 +58,19 @@ struct SessionSlot {
     /// slot owns it: actor events land here via `poll_event`, and the
     /// multi loop renders the focused slot through `slot_view_mut`.
     view: App,
+    /// The slot's identity across index shifts: a monotonic counter
+    /// stamped at creation and captured by the event tag bridge. After
+    /// `kill` removes a slot, its late events carry a stale generation
+    /// and are dropped instead of landing on the shifted survivor.
+    generation: u64,
+}
+
+/// Monotonic slot identity source (process-wide: identical values never
+/// recur, so a stale event can never match a newer slot).
+static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn next_generation() -> u64 {
+    NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Builds a slot's initial view: status-bar data known at start (the cwd;
@@ -77,8 +90,8 @@ pub struct SessionManager {
     slots: Vec<SessionSlot>,
     focused: Option<usize>,
     /// Tagged actor events, drained by `poll_event`.
-    events: mpsc::Receiver<(usize, ActorEvent)>,
-    event_tx: mpsc::Sender<(usize, ActorEvent)>,
+    events: mpsc::Receiver<(usize, u64, ActorEvent)>,
+    event_tx: mpsc::Sender<(usize, u64, ActorEvent)>,
     /// Test seam: transports to consume per `start_session`. When empty
     /// and `hub_base` is set, start_session dials the hub instead.
     pending_transports: Vec<Arc<HttpAcpTransport>>,
@@ -166,13 +179,18 @@ impl SessionManager {
             anyhow::bail!("no transport seam: neither test transports nor a hub base URL");
         };
         let index = self.slots.len();
+        // The slot's identity is stamped here and captured by the tag
+        // bridge: every event this actor emits carries it, and events
+        // whose generation no longer matches the slot at `index` are
+        // stale (killed-slot residue after an index shift).
+        let generation = next_generation();
         let (tx, mut rx) = mpsc::channel::<ActorEvent>(256);
         // Bridge the actor's untagged events into the manager's tagged
         // fan. Spawned before `start` so no event can race registration.
         let tag_tx = self.event_tx.clone();
         tokio::spawn(async move {
             while let Some(ev) = rx.recv().await {
-                if tag_tx.send((index, ev)).await.is_err() {
+                if tag_tx.send((index, generation, ev)).await.is_err() {
                     return;
                 }
             }
@@ -189,7 +207,8 @@ impl SessionManager {
                         status: SessionStatus::Error(format!("{e:#}")),
                     },
                     handle: None,
-                    view: App::default(),
+                    view: view_app(&cwd),
+                    generation,
                 });
                 return Ok(());
             }
@@ -203,6 +222,7 @@ impl SessionManager {
             },
             handle: Some(handle),
             view: view_app(&cwd),
+            generation,
         });
         Ok(())
     }
@@ -285,11 +305,12 @@ impl SessionManager {
         // Stale-slot events (the slot was killed, indexes shifted) are
         // skipped in a loop — recursion in async fn needs boxing.
         loop {
-            let (index, event) = self.events.recv().await?;
-            if self.slots.get(index).is_none() {
-                // The slot was killed: its late events must not land on
-                // the session that now occupies this index (review
-                // finding #4).
+            let (index, generation, event) = self.events.recv().await?;
+            // Generation check first: after kill removed a slot, a late
+            // event tagged with the victim's generation must not land on
+            // the session that now occupies this index — the index
+            // matches but the slot identity does not.
+            if self.slots.get(index).map(|s| s.generation) != Some(generation) {
                 continue;
             }
             if let Some(slot) = self.slots.get_mut(index) {

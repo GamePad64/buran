@@ -241,15 +241,26 @@ pub async fn run_multi(
                         // view's can_cancel mirrors single mode's rule:
                         // the modal/picker Esc is consumed inside
                         // App::on_key first).
-                        let cancel = key.code == KeyCode::Esc
-                            && manager
+                        let live = manager
+                            .slot_view(i)
+                            .map(|v| v.can_cancel() || v.question.is_some())
+                            .unwrap_or(false);
+                        if key.code == KeyCode::Esc && live {
+                            // Esc goes to the view: a live turn cancels,
+                            // a pending permission question routes to the
+                            // App's Esc-answers-Cancel path. Leaving to
+                            // Overview must wait.
+                            if manager
                                 .slot_view(i)
                                 .map(|v| v.can_cancel())
-                                .unwrap_or(false);
-                        if cancel {
-                            manager.cancel(i);
+                                .unwrap_or(false)
+                            {
+                                manager.cancel(i);
+                            } else if let Some(v) = manager.slot_view_mut(i) {
+                                let _ = v.on_key(&mut ratcn, key);
+                            }
                         } else if key.code == KeyCode::Esc || key.code == KeyCode::F(2) {
-                            // Plain Esc (no live turn) or F2 leaves to
+                            // Plain Esc (idle view) or F2 leaves to
                             // Overview.
                             app.screen = Screen::Overview;
                         } else {

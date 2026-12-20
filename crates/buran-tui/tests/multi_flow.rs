@@ -202,19 +202,26 @@ async fn turn_ended_clears_only_own_slot_streaming() {
 async fn killed_slot_events_do_not_touch_survivor_view() {
     // Two sessions; the first streams, the second stays quiet. Kill
     // session 0; its late events must not land in slot 0's (now session
-    // 1's) view.
+    // 1's) view. The late events exercise the collision window: after
+    // the kill the survivor occupies index 0, so a victim event tagged
+    // index 0 passes an index-only check — only the slot generation
+    // stamp drops it.
     let m0 = hclient::mock::MockTransport::new();
     m0.push_response_frames(sse(vec![
         data(session_new_response("sess-victim")),
         data(text_chunk("sess-victim", "victim text")),
     ]));
     m0.push_response(accepted());
-    // A late turn-end marker, pushed AFTER the kill (the actor task may
-    // still be draining): it must be dropped by the manager, not land on
-    // the survivor.
-    m0.push_response_frames(sse(vec![data(serde_json::json!({
-        "jsonrpc": "2.0", "id": 2, "result": { "stopReason": "end_turn" }
-    }))]));
+    // The LATE batch: a text chunk + turn-end on the victim's stream,
+    // consumed by the victim's actor only after the kill resolves (the
+    // actor drains its transport until the Kill command lands). These
+    // must be dropped by the manager.
+    m0.push_response_frames(sse(vec![
+        data(text_chunk("sess-victim", "victim LATE chunk")),
+        data(serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "result": { "stopReason": "end_turn" }
+        })),
+    ]));
     m0.push_response(accepted());
 
     let m1 = hclient::mock::MockTransport::new();
@@ -247,17 +254,33 @@ async fn killed_slot_events_do_not_touch_survivor_view() {
     );
 
     manager.kill(0).await;
-    // The survivor now sits at index 0. Drain any late victim events.
-    pump(&mut manager, 500).await;
+    // The survivor now sits at index 0. Drain everything the transports
+    // still deliver — including the victim's late batch.
+    pump(&mut manager, 2000).await;
     let view = manager.slot_view(0).expect("survivor view exists");
     assert!(
-        view.entries.is_empty(),
+        view.entries
+            .iter()
+            .all(|e| !format!("{e:?}").contains("LATE")),
         "victim's late events must not land in the survivor's view: {:?}",
+        view.entries
+    );
+    assert!(
+        !view
+            .entries
+            .iter()
+            .any(|e| format!("{e:?}").contains("victim")),
+        "no victim text at all in the survivor's view: {:?}",
         view.entries
     );
     assert!(
         !view.streaming,
         "victim's late events must not flip the survivor's streaming"
+    );
+    assert_eq!(
+        manager.entries()[0].id.as_deref(),
+        Some("sess-survivor"),
+        "the survivor still occupies index 0"
     );
 }
 
