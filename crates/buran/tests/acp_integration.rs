@@ -1693,6 +1693,77 @@ async fn load_session_unknown_id_errors_and_cwd_mismatch_names_both_paths() {
                 err.contains("project mismatch"),
                 "must name the project conflict: {err}"
             );
+            // Both sides of the conflict are named: the session's own
+            // project and the request directory's project. The session
+            // was created in the repo dir, so its id comes from resolve
+            // (not a fixed seed like the foreign side).
+            let session_project = buran_core::project::resolve(&cwd)
+                .expect("repo dir has a project marker")
+                .to_string();
+            assert!(
+                err.contains(&session_project),
+                "must name the session's project id: {err}"
+            );
+            assert!(
+                err.contains("01940000-0000-7000-8000-00000000000f"),
+                "must name the request's project id: {err}"
+            );
+
+            // Legacy head (project_id: None): the pin falls back to cwd
+            // equality, and the mismatch error names both paths.
+            let legacy_dir = tempfile::tempdir().unwrap();
+            clear_ambient_markers(legacy_dir.path());
+            let legacy_cwd = legacy_dir.path().join("legacy_proj");
+            std::fs::create_dir_all(&legacy_cwd).unwrap();
+            let head = buran_core::session::SessionHead {
+                model: "test-model".into(),
+                provider: "test".into(),
+                started_at: buran_core::store::timestamp_now(),
+                cwd: legacy_cwd.clone(),
+                forked_from: None,
+                subagent_of: None,
+                project_id: None,
+            };
+            let file = buran_core::store::Store::new(dir.path())
+                .create(head)
+                .expect("legacy transcript created");
+            let legacy_id = file.id().to_string();
+            drop(file.spawn_writer());
+
+            // Different cwd: the legacy fallback pin fires, naming both
+            // paths and the pre-project-id cause.
+            let wrong_legacy = cx
+                .load_session(legacy_id.clone(), foreign.path())
+                .block_task()
+                .start_session()
+                .await;
+            let err = match wrong_legacy {
+                Err(e) => e.to_string(),
+                Ok(_) => panic!("legacy mismatch must fail the load"),
+            };
+            assert!(err.contains("pre-project-id session"), "{err}");
+            let legacy_cwd_s = legacy_cwd.display().to_string();
+            assert!(err.contains(&legacy_cwd_s), "must name head cwd: {err}");
+            let foreign_s = foreign.path().display().to_string();
+            assert!(err.contains(&foreign_s), "must name request cwd: {err}");
+            // Same cwd: legacy load succeeds. Run AFTER the mismatch leg: a
+            // load pins its cwd by creating the marker, and a marker in
+            // head.cwd would make the legacy head resolvable (project
+            // branch) instead of exercising the cwd-equality fallback.
+            m.push_response_frames(sse(vec![Box::leak(
+                format!("data: {}\n\n{}", text_chunk("ok"), stop_and_done()).into_boxed_str(),
+            )]));
+            let legacy_ok = cx
+                .load_session(legacy_id.clone(), legacy_cwd.clone())
+                .block_task()
+                .start_session()
+                .await;
+            assert!(
+                legacy_ok.is_ok(),
+                "legacy transcript must load in its original cwd: {:?}",
+                legacy_ok.err().map(|e| e.to_string())
+            );
+
             Ok(())
         }
     });
@@ -1709,6 +1780,22 @@ async fn load_session_unknown_id_errors_and_cwd_mismatch_names_both_paths() {
 fn seed_marker(dir: &std::path::Path, id: &str) {
     std::fs::create_dir_all(dir.join(".agents")).unwrap();
     std::fs::write(dir.join(".agents/project-id"), format!("{id}\n")).unwrap();
+}
+
+/// Removes `.agents` markers at or above `dir`, up to the filesystem
+/// root. The walk-up in `project::resolve` is unbounded, and ambient
+/// markers in real ancestors of the OS temp dir DO appear in practice:
+/// hub e2e tests run `buran serve` children whose `session/new` uses
+/// `/tmp` as cwd, so `resolve_or_create` keeps (re)creating
+/// `/tmp/.agents/project-id` while this suite runs. The legacy-cwd
+/// fallback (`project_id: None` + no marker at head.cwd) is only
+/// observable with a clean ancestor chain.
+fn clear_ambient_markers(dir: &std::path::Path) {
+    let mut cur = dir.to_path_buf();
+    while let Some(parent) = cur.parent().map(std::path::Path::to_path_buf) {
+        let _ = std::fs::remove_dir_all(parent.join(".agents"));
+        cur = parent;
+    }
 }
 
 /// The pin check is project identity (ADR 0020), not cwd equality: a
