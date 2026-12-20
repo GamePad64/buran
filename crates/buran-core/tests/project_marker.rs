@@ -7,15 +7,15 @@ use std::path::Path;
 /// ancestors of the OS temp dir (e.g. `/tmp/.agents` — other buran test
 /// suites start sessions with `temp_dir` as cwd and create one) would
 /// leak into these assertions. Clear any marker at or above `dir`'s
-/// ancestors before pinning behavior. Only markers left by buran runs
-/// live there; removing them keeps the tests hermetic.
+/// ancestors before pinning behavior. Only the `project-id` FILE is
+/// removed — never a directory: TMPDIR can live under $HOME, and an
+/// ancestor there is the user's real `~/.agents` (skills live in it).
+/// Removing the file is enough for hermeticity; a stray empty `.agents/`
+/// directory is harmless.
 fn clear_ambient_markers(dir: &Path) {
     let mut cur = dir.to_path_buf();
     while let Some(parent) = cur.parent().map(std::path::Path::to_path_buf) {
-        let marker = parent.join(".agents");
-        if marker.is_dir() {
-            let _ = std::fs::remove_dir_all(&marker);
-        }
+        let _ = std::fs::remove_file(parent.join(".agents/project-id"));
         cur = parent;
     }
 }

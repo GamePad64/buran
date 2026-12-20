@@ -1790,10 +1790,13 @@ fn seed_marker(dir: &std::path::Path, id: &str) {
 /// `/tmp/.agents/project-id` while this suite runs. The legacy-cwd
 /// fallback (`project_id: None` + no marker at head.cwd) is only
 /// observable with a clean ancestor chain.
+/// Removes only the `project-id` FILE from ancestors — never a directory:
+/// TMPDIR can live under $HOME, and an ancestor there is the user's real
+/// `~/.agents` (skills live in it).
 fn clear_ambient_markers(dir: &std::path::Path) {
     let mut cur = dir.to_path_buf();
     while let Some(parent) = cur.parent().map(std::path::Path::to_path_buf) {
-        let _ = std::fs::remove_dir_all(parent.join(".agents"));
+        let _ = std::fs::remove_file(parent.join(".agents/project-id"));
         cur = parent;
     }
 }
