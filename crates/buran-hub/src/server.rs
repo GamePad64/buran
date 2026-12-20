@@ -131,6 +131,11 @@ impl HubState {
         let delegator_for_load = Arc::clone(&delegator);
         let fallback_for_load = bundled_fs_fallback;
         let death_channel = mux.death_sender();
+        // ONE store-root resolution for the whole state (ADR 0020): the
+        // loader's ATIF-id fallback scans the same directory the struct
+        // field exposes to the catalog and the children inherit.
+        let store_root = buran_core::store::Store::default_root();
+        let store_root_for_load = store_root.clone();
         // The loader closure is built BEFORE the mux is Arc'd (it belongs
         // to the mux itself), so the B1 inbound-request handlers get the
         // mux through this take-once slot, set right after `mux_arc`
@@ -139,11 +144,39 @@ impl HubState {
             let registry = registry_for_load.clone();
             let delegator = Arc::clone(&delegator_for_load);
             let death_channel = death_channel.clone();
+            let store_root = store_root_for_load.clone();
             Box::pin(async move {
-                let entry = registry
-                    .get(&session_id)
-                    .await
-                    .ok_or_else(|| format!("no registry entry for session '{session_id}'"))?;
+                // Any session on disk is loadable (ADR 0020): a transcript
+                // id with no registry entry synthesizes one from the store
+                // head and takes the normal resurrect path. Hub ids still
+                // resolve through the registry — `registry.get` hits only
+                // for them, everything else falls to the store. The entry
+                // is Dead: the fresh `--resume` child (spawned below) takes
+                // the transcript's write lock itself; the loader only reads
+                // the head (lock-free).
+                let entry = match registry.get(&session_id).await {
+                    Some(entry) => entry,
+                    None => {
+                        let head = buran_core::store::Store::new(&store_root)
+                            .head(&session_id)
+                            .map_err(|_| {
+                                format!("no registry entry or transcript for session '{session_id}'")
+                            })?;
+                        crate::registry::SessionEntry {
+                            id: session_id.clone(),
+                            store_id: Some(session_id.clone()),
+                            cwd: head.cwd.to_string_lossy().into_owned(),
+                            agent_bin: "buran serve".to_string(),
+                            state: crate::registry::SessionState::Dead {
+                                reason: "loaded from store".to_string(),
+                            },
+                        }
+                    }
+                };
+                // Record the synthesized entry: the load dispatch (and the
+                // listing) reads the registry to mirror Dead → Live after
+                // a successful resurrect.
+                registry.upsert(entry.clone()).await;
                 // Liveness authority is the mux's `agents` map (it holds
                 // the live ACP connection; the registry entry is the
                 // listing mirror). A load on a session with a live link
@@ -225,8 +258,9 @@ impl HubState {
             connectome_link: None,
             // Same env-driven resolution the children use: their
             // `Store::default_root()` respects XDG_STATE_HOME, so the
-            // hub scans exactly where their transcripts land.
-            store_root: buran_core::store::Store::default_root(),
+            // hub scans exactly where their transcripts land. Resolved
+            // ONCE above and shared with the loader.
+            store_root,
             catalog_cache: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
     }

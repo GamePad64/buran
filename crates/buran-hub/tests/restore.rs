@@ -144,9 +144,9 @@ fn seed_transcript(home: &std::path::Path, id: &str, cwd: &std::path::Path, corr
     for line in [
         // Line 1: ATIF meta header (schema pin).
         serde_json::json!({
-            "type": "metadata",
-            "meta": {"schemaVersion": "ATIF-v2.0", "documentType": "events",
-                     "createTime": ts}
+            "type": "meta",
+            "meta": {"schema_version": "ATIF-v2.0", "document_type": "events",
+                     "create_time": ts}
         }),
         // Line 2: the head trajectory patch (cwd pin the resume path
         // validates against; mirrors `Store::create`).
@@ -423,6 +423,147 @@ fn load_on_corrupt_transcript_fails_loudly() {
         reply.get("error").is_some(),
         "load on a corrupt transcript must fail: {reply}"
     );
+
+    drop(hub);
+}
+
+/// Resurrect after a hub restart (Task 6 / ADR 0020): a transcript on
+/// disk whose registry entry is GONE must still load by its ATIF id —
+/// the loader synthesizes a registry entry from the store head and takes
+/// the normal resurrect path. The hub is never restarted here; the
+/// registry miss is produced by loading a transcript id the registry
+/// has never seen (seeded directly into the store, like a session left
+/// behind by a previous hub process).
+#[test]
+#[cfg(target_os = "linux")]
+fn resurrect_from_store_scan_without_registry_entry() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let hub_home = home.path().join("hub-home");
+    std::fs::create_dir_all(&hub_home).unwrap();
+    let mut envs = agent_env(&hub_home);
+    // Pin the store root the hub (and its children) resolve: the
+    // transcript below is seeded into exactly this directory.
+    let state_dir = hub_home.join(".local/state");
+    envs.push(("XDG_STATE_HOME".into(), state_dir.display().to_string()));
+    // `seed_transcript` lays transcripts at `<arg>/.local/state/buran/
+    // sessions`, which is exactly this store root once XDG is pinned.
+
+    let socket = home.path().join("hub.sock");
+    let hub = Rpc::spawn(
+        env!("CARGO_BIN_EXE_buran-hub"),
+        &["serve", "--socket", socket.to_str().unwrap()],
+        &envs,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "hub socket never appeared");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut client = Rpc::spawn(
+        env!("CARGO_BIN_EXE_buran-hub"),
+        &["attach", "--socket", socket.to_str().unwrap()],
+        &envs,
+    );
+
+    // A transcript the FRESH registry knows nothing about: one written
+    // straight into the store (the schema the CURRENT buran writes),
+    // like a session left behind by a previous hub process — the store
+    // outlives the registry (ADR 0020).
+    let transcript_id = {
+        let store = buran_core::store::Store::new(state_dir.join("buran/sessions"));
+        let mut file = store
+            .create(buran_core::session::SessionHead {
+                model: "mock-model".into(),
+                provider: "mock".into(),
+                started_at: buran_core::store::timestamp_now(),
+                cwd: cwd.path().display().to_string().into(),
+                forked_from: None,
+                subagent_of: None,
+                project_id: None,
+            })
+            .expect("create transcript");
+        let id = file.id().to_string();
+        file.append(&buran_core::atif::AtifRecord::Event {
+            session_id: Some(id.clone()),
+            trajectory_id: Some(id.clone()),
+            event: Box::new(buran_core::atif::TrajectoryEvent {
+                event_id: "seed-user".into(),
+                timestamp: buran_core::store::timestamp_now(),
+                response_id: None,
+                branch: None,
+                trajectory: None,
+                step: Some(Box::new(buran_core::atif::Step {
+                    step_id: None,
+                    source: buran_core::atif::Source::User,
+                    start_time: None,
+                    end_time: None,
+                    content: Some(vec![buran_core::atif::ContentPart {
+                        ty: Some("text".into()),
+                        text: Some("velvet".into()),
+                    }]),
+                    actions: None,
+                    compaction: None,
+                    stop_reason: None,
+                    error: None,
+                    metrics: None,
+                })),
+                action: None,
+            }),
+        })
+        .expect("append user step");
+        id
+    };
+
+    // session/load with the transcript id alone must resurrect.
+    let reply = load(&mut client, &transcript_id, 1);
+    assert!(
+        reply.get("error").is_none(),
+        "load by bare transcript id must succeed: {reply}"
+    );
+    assert_eq!(reply["result"]["restored"], true);
+    assert_eq!(reply["result"]["sessionId"], transcript_id);
+
+    // The session is usable: a prompt reaches the fresh child. The
+    // child fast-fails on the unroutable mock provider, so the reply may
+    // be a turn result or a turn error — neither proves a regression.
+    // The regression this test guards is the LOADER miss, which surfaces
+    // as "no registry entry …".
+    let params = serde_json::json!({
+        "sessionId": transcript_id,
+        "blocks": [{"type": "text", "text": "ping"}]
+    });
+    let reply = client.request(
+        2,
+        &format!(r#"{{"jsonrpc":"2.0","id":2,"method":"session/prompt","params":{params}}}"#),
+    );
+    let text = serde_json::to_string(&reply).unwrap();
+    assert!(
+        !text.contains("no registry entry"),
+        "prompt after resurrect must not hit the registry/loader miss: {reply}"
+    );
+
+    // The synthesized entry is listed and live.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let reply = client.request(
+            3,
+            r#"{"jsonrpc":"2.0","id":3,"method":"_buran/hubListSessions","params":null}"#,
+        );
+        let listed = reply["result"]["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["hub_id"] == serde_json::json!(transcript_id) && s["state"] == "live");
+        if listed {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "synthesized session never appeared live in the listing"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
 
     drop(hub);
 }
