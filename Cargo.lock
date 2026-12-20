@@ -640,6 +640,7 @@ dependencies = [
  "agent-client-protocol",
  "anyhow",
  "buran-connectome",
+ "buran-core",
  "buran-hub-client",
  "clap",
  "getrandom 0.3.4",

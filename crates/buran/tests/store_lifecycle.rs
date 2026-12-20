@@ -59,16 +59,23 @@ fn fork_copies_records_never_touches_the_original_and_records_lineage() {
         "original untouched"
     );
 
-    let (_, fork_records) = store.open(fork.id()).unwrap();
+    // The write lock is per open-file-description: drop the handles
+    // before the reader-side opens below.
+    let fork_id = fork.id().to_string();
+    let orig_id = orig.id().to_string();
+    drop(fork);
+    drop(orig);
+
+    let (_, fork_records) = store.open(&fork_id).unwrap();
     assert_eq!(fork_records.len(), 5, "meta + fork head + q + a + branch q");
-    let head = store.head(fork.id()).unwrap();
+    let head = store.head(&fork_id).unwrap();
     assert_eq!(
         head.forked_from.as_deref(),
-        Some(orig.id()),
+        Some(orig_id.as_str()),
         "lineage recorded"
     );
 
-    let (_, orig_records) = store.open(orig.id()).unwrap();
+    let (_, orig_records) = store.open(&orig_id).unwrap();
     assert_eq!(orig_records.len(), 4, "original replay unchanged");
 }
 

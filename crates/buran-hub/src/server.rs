@@ -87,6 +87,14 @@ pub struct HubState {
     /// errors honestly rather than inventing a link (the QR payload must
     /// be the published bytes, never a reconstruction).
     pub connectome_link: Option<ConnectomeLinkInfo>,
+    /// The sessions-store root the hub scans for the catalog (ADR 0020).
+    /// The SAME resolution the spawned children inherit: they call
+    /// `Store::default_root()` (env-driven), so the hub must scan the
+    /// very directory their transcripts land in.
+    pub store_root: std::path::PathBuf,
+    /// Single-entry cache over the disk scan (`catalog::CatalogCache`);
+    /// the registry merge re-runs on every `hubListSessions` call.
+    pub catalog_cache: std::sync::Arc<tokio::sync::Mutex<Option<crate::catalog::CatalogCacheData>>>,
 }
 
 /// The `_buran/hubLink` payload: the published link verbatim (bearer
@@ -215,6 +223,11 @@ impl HubState {
             delegator,
             bundled_fs_fallback,
             connectome_link: None,
+            // Same env-driven resolution the children use: their
+            // `Store::default_root()` respects XDG_STATE_HOME, so the
+            // hub scans exactly where their transcripts land.
+            store_root: buran_core::store::Store::default_root(),
+            catalog_cache: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 }
@@ -280,7 +293,12 @@ async fn run_inner(
     state_file::write(socket, Some(record))?;
     tracing::info!(socket = %socket.display(), "hub listening");
 
-    let state = HubState::new(registry);
+    let mut state = HubState::new(registry);
+    // Hermetic scans: the state dir comes from this process's env (the
+    // same resolution children inherit), NOT the caller's live store —
+    // unit tests run against whatever XDG_STATE_HOME they set.
+    state.store_root = buran_core::store::Store::default_root();
+    state.catalog_cache = std::sync::Arc::new(tokio::sync::Mutex::new(None));
     // Moved into the accept task. Aborting that task on shutdown drops
     // the last `ConnectomeRuntime`, which closes the QUIC endpoint.
     // A start failure is the spec's degraded path: no QR, unix unaffected.
@@ -1129,10 +1147,16 @@ async fn dispatch(
                 Err(error) => Err(error.to_string()),
             }
         }
-        // The one method with real behavior already: list the registry.
+        // The catalog: disk store scan (mtime-cached) merged with the
+        // registry (ADR 0020) — the store is the record, the registry
+        // only mirrors hub-managed children.
         "_buran/hubListSessions" => {
-            let sessions = state.registry.list().await;
-            Ok(serde_json::json!({ "sessions": sessions }))
+            let rows =
+                crate::catalog::list(&state.store_root, &state.registry, &state.catalog_cache)
+                    .await;
+            // The wire shape keeps the registry-era envelope: existing
+            // clients (restore path, tests) read `result.sessions`.
+            Ok(serde_json::json!({ "sessions": rows }))
         }
         // The hub's own connectome link, for clients that render a QR for
         // OTHER devices (the requester reached this hub some other way).
@@ -1163,6 +1187,10 @@ mod tests {
 
     use buran_hub_client::framing;
     use buran_hub_client::transport::SocketConnection;
+
+    /// Serializes the tests that repoint `XDG_STATE_HOME` (Edition 2024
+    /// makes env mutation unsafe precisely because of these races).
+    static ENV_LOCK: StdMutex<()> = StdMutex::new(());
 
     /// A subscriber half speaking hub framing over an in-process socket
     /// pair (no tempdir, no real accept loop).
@@ -1242,7 +1270,23 @@ mod tests {
     /// handshake on its end.
     async fn paired_subscriber() -> (HubState, TestSubscriber) {
         let (hub_end, sub_end) = tokio::net::UnixStream::pair().unwrap();
-        let state = HubState::new(crate::registry::Registry::new().handle());
+        // Hermetic store: `session/new` here spawns a REAL `buran serve`
+        // child (whatever `buran` sits on PATH), whose transcript would
+        // land in the developer's default store and leak into other
+        // tests' catalog scans. Point XDG_STATE_HOME at a tempdir — both
+        // the state snapshot (resolved at construction) and the child
+        // inherit it. The ENV_LOCK serializes env mutation (Edition 2024
+        // unsafe-env precedent in registry.rs tests).
+        let store_dir = tempfile::tempdir().unwrap();
+        let state = {
+            let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                std::env::set_var("XDG_STATE_HOME", store_dir.path().join("state"));
+            }
+            HubState::new(crate::registry::Registry::new().handle())
+            // Guard dropped here — clippy forbids holding a std guard
+            // across await; the state snapshot above is what matters.
+        };
         let (reader, writer) = tokio::io::split(hub_end);
         tokio::spawn(serve_connection(reader, writer, state.clone()));
         let mut sub = TestSubscriber { stream: sub_end };
@@ -1500,7 +1544,19 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let socket = dir.path().join("hub.sock");
         let record = dir.path().join("hub.json");
-        let first_registry = crate::registry::Registry::new().handle();
+        // Hermetic catalog: the hub resolves its store root from
+        // XDG_STATE_HOME; point it at the tempdir so the empty-store
+        // assertions below cannot see the developer's real sessions.
+        // SAFETY: test binary; the guard serializes env mutation across
+        // the tests that read it (see ENV_LOCK below), and is dropped
+        // before the next await (clippy forbids holding it across).
+        let first_registry = {
+            let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                std::env::set_var("XDG_STATE_HOME", dir.path().join("state"));
+            }
+            crate::registry::Registry::new().handle()
+        };
         let record_clone = record.clone();
         let first = tokio::spawn({
             let socket = socket.clone();
@@ -1534,7 +1590,16 @@ mod tests {
             .send(buran_hub_client::protocol::HubRequest::ListSessions)
             .await
             .unwrap();
-        assert_eq!(result["sessions"], serde_json::json!([]));
+        // Catalog rows (ADR 0020): an empty REGISTRY still lists store
+        // rows — what must be empty is the hub-managed subset.
+        assert!(
+            result["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["hub_id"].is_null()),
+            "empty registry must list no hub-managed rows: {result}"
+        );
 
         first.abort();
     }
@@ -1545,8 +1610,17 @@ mod tests {
     #[tokio::test]
     async fn serves_list_sessions_over_socket() {
         let dir = tempfile::tempdir().unwrap();
+        // Hermetic catalog (see reject_second_hub_on_live_socket): the
+        // guard serializes env mutation against the sibling test and is
+        // dropped before the next await.
+        let registry = {
+            let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+            unsafe {
+                std::env::set_var("XDG_STATE_HOME", dir.path().join("state"));
+            }
+            crate::registry::Registry::new().handle()
+        };
         let socket = dir.path().join("hub.sock");
-        let registry = crate::registry::Registry::new().handle();
         let record = dir.path().join("hub.json");
         let registry_for_assert = registry.clone();
         let record_clone = record.clone();
@@ -1566,12 +1640,20 @@ mod tests {
         }
         let mut conn = conn.expect("hub did not accept connections");
 
-        // Empty registry lists empty.
+        // Empty registry: no hub-managed rows (store rows may still be
+        // listed — the disk store is the record, ADR 0020).
         let result = conn
             .send(buran_hub_client::protocol::HubRequest::ListSessions)
             .await
             .unwrap();
-        assert_eq!(result["sessions"], serde_json::json!([]));
+        assert!(
+            result["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|s| s["hub_id"].is_null()),
+            "empty registry must list no hub-managed rows: {result}"
+        );
 
         // A live registry entry appears in the listing.
         registry_for_assert
@@ -1587,7 +1669,16 @@ mod tests {
             .send(buran_hub_client::protocol::HubRequest::ListSessions)
             .await
             .unwrap();
-        assert_eq!(result["sessions"][0]["id"], "s1");
+        assert_eq!(
+            result["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["hub_id"] == "s1")
+                .map(|s| s["hub_id"].clone()),
+            Some(serde_json::json!("s1")),
+            "live registry entry must appear: {result}"
+        );
 
         // `session/cancel` for an unknown session answers promptly with a
         // JSON-RPC error (wired to the mux's cancel) — never a hang.

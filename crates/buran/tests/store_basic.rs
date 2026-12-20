@@ -42,8 +42,11 @@ fn create_then_append_then_replay_roundtrips_in_order() {
 
     f.append(&user_event(&id, "hi")).unwrap();
     f.append(&user_event(&id, "hello")).unwrap();
+    // The write lock is per open-file-description: the reader-side
+    // `open` below cannot take it while this handle lives.
+    drop(f);
 
-    let (_, records) = store.open(f.id()).unwrap();
+    let (_, records) = store.open(&id).unwrap();
     assert_eq!(records.len(), 4, "meta + head patch + 2 step events");
     assert!(matches!(&records[0], AtifRecord::Meta { .. }));
     // Head patch: line 2 is a trajectory event.
@@ -64,8 +67,9 @@ fn torn_final_line_is_a_warning_and_replay_stops_at_last_good_line() {
     let path = dir.path().join(format!("{id}.atif-e.jsonl"));
     let bytes = std::fs::read(&path).unwrap();
     std::fs::write(&path, &bytes[..bytes.len() - 4]).unwrap(); // cut into last record
+    drop(f); // release the write lock before the reader-side open
 
-    let (_, records) = store.open(f.id()).unwrap();
+    let (_, records) = store.open(&id).unwrap();
     assert_eq!(records.len(), 2, "meta + head only — torn line dropped");
 }
 
@@ -87,15 +91,17 @@ fn append_after_torn_tail_produces_a_valid_file() {
 
     // Re-open: replay stops at the torn line; the append handle must
     // position itself at a line boundary so the next append is clean.
-    let (mut f2, records) = store.open(f.id()).unwrap();
+    drop(f); // release the write lock before the reader-side open
+    let (mut f2, records) = store.open(&id).unwrap();
     assert_eq!(
         records.len(),
         3,
         "meta + head + one survive — only the torn fragment dropped"
     );
     f2.append(&user_event(&id, "two")).unwrap();
+    drop(f2); // release the write lock before the reader-side open
 
-    let (_, records) = store.open(f.id()).unwrap();
+    let (_, records) = store.open(&id).unwrap();
     assert_eq!(
         records.len(),
         4,
@@ -131,8 +137,9 @@ fn unknown_record_types_are_skipped_on_replay() {
     )
     .unwrap();
     drop(file);
+    drop(f); // release the write lock before the reader-side open
 
-    let (_, records) = store.open(f.id()).unwrap();
+    let (_, records) = store.open(&id).unwrap();
     assert_eq!(records.len(), 3, "unknown line skipped, step event kept");
     assert_eq!(step_text(&records[2]).as_deref(), Some("after"));
 }
@@ -165,7 +172,9 @@ fn fork_never_touches_the_original_bytes() {
         "fork must leave the source file byte-for-byte identical"
     );
     // The fork itself got the surviving records (meta + head + "one").
-    let (_, records) = store.open(forked.id()).unwrap();
+    let fork_id = forked.id().to_string();
+    drop(forked); // release the write lock before the reader-side open
+    let (_, records) = store.open(&fork_id).unwrap();
     assert_eq!(
         records.len(),
         3,
@@ -239,7 +248,8 @@ fn head_patch_step_source_round_trip() {
         }]),
     ))
     .unwrap();
-    let (_, records) = store.open(f.id()).unwrap();
+    drop(f); // release the write lock before the reader-side open
+    let (_, records) = store.open(&id).unwrap();
     let AtifRecord::Event { event, .. } = &records[2] else {
         panic!()
     };

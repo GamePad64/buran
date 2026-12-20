@@ -329,11 +329,20 @@ fn killed_agent_child_and_load_restores_from_transcript() {
             9,
             r#"{"jsonrpc":"2.0","id":9,"method":"_buran/hubListSessions","params":null}"#,
         );
+        // Catalog rows (ADR 0020): the row id is the TRANSCRIPT id once
+        // the child's transcript exists, so poll by hub_id; dead state
+        // serializes as the "dead: <reason>" string (was the enum shape
+        // `{"Dead": ...}`).
         let dead = reply["result"]["sessions"]
             .as_array()
             .unwrap()
             .iter()
-            .any(|s| s["id"] == serde_json::json!(session_id) && s["state"].get("Dead").is_some());
+            .any(|s| {
+                s["hub_id"] == serde_json::json!(session_id)
+                    && s["state"]
+                        .as_str()
+                        .is_some_and(|state| state.starts_with("dead"))
+            });
         if dead {
             break;
         }
@@ -366,10 +375,10 @@ fn killed_agent_child_and_load_restores_from_transcript() {
     let sessions = reply["result"]["sessions"].as_array().expect("sessions");
     let entry = sessions
         .iter()
-        .find(|s| s["id"] == serde_json::json!(session_id))
+        .find(|s| s["hub_id"] == serde_json::json!(session_id))
         .expect("restored session listed");
     assert_eq!(
-        entry["state"], "Live",
+        entry["state"], "live",
         "restored entry must be Live: {entry}"
     );
 

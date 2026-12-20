@@ -534,17 +534,25 @@ async fn list_sessions(conn: &mut LocatedConnection) -> anyhow::Result<Vec<HubSe
     Ok(rows
         .into_iter()
         .filter_map(|v| {
+            // The hub-level id (hub_id) drives prompt/load on the hub;
+            // fall back to the row id (plain store row, ADR 0020).
+            let id = match v.get("hub_id").and_then(|h| h.as_str()) {
+                Some(h) => h,
+                None => v.get("id")?.as_str()?,
+            };
             Some(HubSessionRow {
-                id: v.get("id")?.as_str()?.to_string(),
+                id: id.to_string(),
                 cwd: v
                     .get("cwd")
                     .and_then(|c| c.as_str())
                     .unwrap_or("")
                     .to_string(),
+                // Catalog rows (ADR 0020): state is "live"/"dead: …" or
+                // null for a plain store row (archived).
                 state: match v.get("state") {
-                    Some(serde_json::Value::String(s)) => s.clone(),
-                    Some(serde_json::Value::Object(_)) => "dead".to_string(),
-                    _ => "live".to_string(),
+                    Some(serde_json::Value::String(s)) if s.starts_with("dead") => "dead".into(),
+                    Some(serde_json::Value::String(_)) => "live".to_string(),
+                    _ => "archived".to_string(),
                 },
             })
         })

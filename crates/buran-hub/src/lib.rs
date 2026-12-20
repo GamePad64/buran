@@ -5,6 +5,7 @@
 pub mod agent;
 pub mod attach;
 pub mod capabilities;
+pub mod catalog;
 #[cfg(feature = "connectome")]
 pub mod connectome_server;
 pub mod install;
