@@ -101,8 +101,6 @@ pub enum Action {
     OpenPicker,
     /// User picked a session in the picker; the loop switches.
     SwitchSession(String),
-    /// The user asked for the hub-link QR overlay.
-    ShowQr,
     /// Nothing (consumed by the view: typing, scrolling, modal answers).
     None,
 }
@@ -189,9 +187,6 @@ pub struct App {
     pub commands: Vec<CommandRow>,
     /// Menu selection while open; `None` = closed.
     pub menu_selected: Option<usize>,
-    /// The hub-link QR overlay (pre-wrapped terminal art lines); `None` =
-    /// closed. Opened with plain `q` on an empty input, closed with Esc.
-    pub qr: Option<Vec<Line<'static>>>,
     /// The menu cursor, keyed by command name (the List's value). `None` =
     /// cursor not moved yet; the render reads the first filtered row.
     pub menu_focus: Option<String>,
@@ -445,13 +440,6 @@ impl App {
             return Action::None;
         }
 
-        // The QR overlay captures Esc only; every other key closes it so a
-        // stray press cannot double-apply to the input underneath.
-        if self.qr.is_some() {
-            self.qr = None;
-            return Action::None;
-        }
-
         // The picker captures the keyboard while open: navigation and
         // confirm/cancel are its keys; everything else is dropped so a
         // stray character cannot leak into the input buffer of a session
@@ -512,14 +500,6 @@ impl App {
             } else {
                 Action::OpenPicker
             };
-        }
-
-        // QR overlay: plain `q` on an EMPTY input only (the same rule
-        // as '/' — typing a bare "q" into a fresh line would otherwise
-        // be hijacked mid-sentence). The loop fetches the hub link and
-        // fills `qr`; see `Step::ShowQr` in main.rs.
-        if key.code == KeyCode::Char('q') && !self.streaming && self.submitted_text().is_empty() {
-            return Action::ShowQr;
         }
 
         // Slash menu: '/' opens it (empty query = all commands), Tab
@@ -956,7 +936,6 @@ pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme
         declare_input_field(ctx);
         declare_menu(ctx, theme);
         declare_picker(ctx, theme);
-        declare_qr(ctx);
         declare_modal(ctx);
     });
 }
@@ -1365,50 +1344,6 @@ fn render_input(frame: &mut Frame, app: &App, area: Rect) {
         spans.push(Span::styled(app.submitted_text(), style));
     }
     frame.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-/// The hub-link QR overlay as a popup layer: bordered box centered on
-/// screen, sized to the art (one row per art line). Esc/any key closes
-/// (see `App::on_key`); painting only — no interactive component inside.
-fn declare_qr(ctx: &mut DeclareCtx<'_, App, Msg>) {
-    let Some(lines) = ctx.state().qr.as_ref() else {
-        return;
-    };
-    let area = ctx.area();
-    let art_width = lines
-        .iter()
-        .map(|l| {
-            l.spans
-                .iter()
-                .map(|s| s.content.chars().count())
-                .sum::<usize>()
-        })
-        .max()
-        .unwrap_or(20) as u16;
-    let height = (lines.len() as u16 + 2).min(area.height);
-    let width = (art_width + 2).min(area.width);
-    let box_area = Rect {
-        x: area.x + (area.width.saturating_sub(width)) / 2,
-        y: area.y + (area.height.saturating_sub(height)) / 2,
-        width,
-        height,
-    };
-    let art: Vec<Line<'static>> = lines.clone();
-    ctx.modal_scope(
-        ChildId::Static("qr"),
-        box_area,
-        ScopeOptions::default(),
-        |ctx| {
-            ctx.paint_widget(Clear, box_area);
-            ctx.paint_widget(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .title(" hub link — scan to attach, any key closes "),
-                box_area,
-            );
-            ctx.paint_widget(Paragraph::new(art), box_area);
-        },
-    );
 }
 
 /// The permission modal as a ratcn [`Dialog`], declared as a modal layer so

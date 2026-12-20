@@ -404,36 +404,6 @@ impl AcpClient {
         list_sessions(&mut conn).await
     }
 
-    /// The hub's connectome link as terminal QR art, fetched over the
-    /// SAME connection (never reconstructed locally — the hub's
-    /// `_buran/hubLink` answer carries the published bytes including the
-    /// bearer secret). An error (connectome off) surfaces verbatim; the
-    /// caller renders it as a transcript note instead of a QR overlay.
-    pub async fn fetch_hub_qr(&self) -> anyhow::Result<String> {
-        let mut conn = self.conn.lock().await;
-        let result = conn
-            .send(HubRequest::HubLink)
-            .await
-            .map_err(|e| anyhow::anyhow!("hubLink failed: {e}"))?;
-        let link = result
-            .get("link")
-            .and_then(|l| l.as_str())
-            .ok_or_else(|| anyhow::anyhow!("hubLink response missing link"))?;
-        #[cfg(feature = "connectome")]
-        {
-            Ok(buran_connectome::qr::to_terminal(link))
-        }
-        #[cfg(not(feature = "connectome"))]
-        {
-            // The QR renderer ships with the sibling dep; without the
-            // feature the link still travels, just not drawn.
-            let _ = link;
-            Err(anyhow::anyhow!(
-                "QR rendering requires the connectome feature"
-            ))
-        }
-    }
-
     /// Sends one user line in a detached task and returns the handle the
     /// UI awaits for the stop reason. Text chunks and permission
     /// questions do NOT flow through here — they arrive via `next_event`

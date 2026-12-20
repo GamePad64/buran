@@ -1,8 +1,15 @@
 //! `buran-tui` binary: a thin driver. It parses the CLI, resolves the
-//! theme, owns the terminal (raw mode + alternate screen), and hands the
-//! whole session to `multi::run_multi` — multi (ADR 0016) is the only
-//! mode. All protocol work lives in the lib (`acp_client`, `multi`);
-//! all drawing in `ui`.
+//! theme, owns the terminal (raw mode + alternate screen), and hands
+//! everything to one loop: `multi::run_multi` (ADR 0016) is the only
+//! mode — the old single-session loop is gone. The loop runs the
+//! Overview (sessions grouped by project, `n`/`r`/`d` management) and
+//! one rich Session view per tab (transcript, input, permission
+//! question via `ui::draw`), each backed by a manager slot over its
+//! own ACP-over-HTTP connection to the TUI-owned hub child. `--hub`
+//! attaches to an external hub's catalog (socket dialect — see the
+//! attach limitation in ADR 0016); `--resume`/`--fork` open startup
+//! tabs through the session catalog. All protocol work lives in the
+//! lib (`manager`, `acp_client`, `multi`); all drawing in `ui`.
 
 use anyhow::Context;
 use buran_tui::cli::Cli;

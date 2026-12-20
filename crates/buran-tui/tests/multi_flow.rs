@@ -113,12 +113,7 @@ fn questioning_manager() -> SessionManager {
 /// would hang).
 async fn pump(manager: &mut SessionManager, budget_ms: u64) {
     let deadline = tokio::time::Instant::now() + Duration::from_millis(budget_ms);
-    loop {
-        match tokio::time::timeout_at(deadline, manager.poll_event()).await {
-            Ok(Some(_)) => continue,
-            _ => break,
-        }
-    }
+    while let Ok(Some(_)) = tokio::time::timeout_at(deadline, manager.poll_event()).await {}
 }
 
 #[tokio::test]
@@ -283,8 +278,6 @@ async fn killed_slot_events_do_not_touch_survivor_view() {
         "the survivor still occupies index 0"
     );
 }
-
-/// The highest valid cursor: the last visible row of the Overview.
 
 /// The workspace-built hub binary.
 fn hub_binary() -> String {

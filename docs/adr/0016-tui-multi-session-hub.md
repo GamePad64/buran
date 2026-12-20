@@ -40,3 +40,22 @@ client feature drags reqwest.
 - Hub death kills all sessions (TUI-owned lifecycle); attach to an
   externally-run hub is deferred to v1.5 with the session store — the
   transport needs no protocol change for it.
+
+## Amendment (2026-12-21): multi is the only mode
+
+The single-session loop is removed; `run_multi` is the only TUI mode.
+Each Overview tab owns a rich session view (transcript, input,
+permission question) through the same `ui::draw` the old loop used.
+`--resume`/`--fork` open startup tabs through the manager's
+`load_session`. `--hub` attach ships with a documented limitation: an
+external hub speaks the socket dialect, not ACP-over-HTTP, so
+attach-mode sessions cannot open new or resumed sessions yet — they
+error with actionable wording (full attach is a follow-up).
+
+The hub-link QR overlay was dropped in the same sweep: `_buran/hubLink`
+exists only on the socket-dialect hub (`buran-hub`), and the
+TUI-owned hub child is `buran serve --listen` (plain
+`agent_client_protocol_http`, no `_buran/` extensions), so no
+connection path the manager holds can serve it. Porting would require
+inventing a hub extension; the connectome QR remains available through
+the hub's own surfaces (`buran-hub --connectome`, the webui `/api/qr`).

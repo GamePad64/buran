@@ -1,7 +1,7 @@
 # buran-tui — one cycle: multi with a rich session view — design spec
 
 - Date: 2026-12-21
-- Status: draft for owner review
+- Status: implemented 2026-12-21
 - Owner: @GamePad64 (Alexander)
 - Supersedes: the single-session mode of buran-tui (pre-ADR 0016 default);
   amends ADR 0016 ("multi is opt-in")
