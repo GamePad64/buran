@@ -43,12 +43,26 @@ pub struct CatalogCacheData {
 
 type CatalogCache = tokio::sync::Mutex<Option<CatalogCacheData>>;
 
-/// Read the store listing, honoring a single-entry mtime cache. `cache`
-/// is `None` before the first call (no cache yet).
+/// Read the store listing, honoring a single-entry mtime cache: the
+/// directory mtime is checked FIRST, and the (bounded, sync-I/O) scan
+/// runs only on a mismatch or a missing/failed mtime — a cache hit pays
+/// one `stat`, never a scan. A metadata read error counts as a mismatch
+/// (rescan), so a cache that cannot be validated is never trusted.
 async fn scan_rows(store_root: &Path, cache: &CatalogCache) -> Vec<CatalogRow> {
-    // Store::list() is a bounded head-scan (sync I/O), acceptable at
-    // list-call frequency; still parked on the blocking pool so a big
-    // catalog never stalls the hub's async threads.
+    let mtime = std::fs::metadata(store_root)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    {
+        let guard = cache.lock().await;
+        if let (Some(mtime), Some(cached)) = (mtime, guard.as_ref())
+            && cached.dir_mtime == mtime
+        {
+            return cached.rows.clone();
+        }
+    }
+
+    // Parked on the blocking pool so a big catalog never stalls the
+    // hub's async threads.
     let root = store_root.to_path_buf();
     let fresh = tokio::task::spawn_blocking(move || {
         buran_core::store::Store::new(root)
@@ -58,19 +72,6 @@ async fn scan_rows(store_root: &Path, cache: &CatalogCache) -> Vec<CatalogRow> {
     .await
     .unwrap_or_default();
 
-    // Cache check happens on the async side against the CURRENT dir
-    // mtime: the scan above races the cache decision benignly (a row
-    // missed this call is caught on the next, since the mtime that moved
-    // will still mismatch the stale cache).
-    let mtime = std::fs::metadata(store_root)
-        .ok()
-        .and_then(|m| m.modified().ok());
-    let mut guard = cache.lock().await;
-    if let (Some(mtime), Some(cached)) = (mtime, guard.as_ref())
-        && cached.dir_mtime == mtime
-    {
-        return cached.rows.clone();
-    }
     let rows: Vec<CatalogRow> = fresh
         .into_iter()
         .map(|info| CatalogRow {
@@ -88,6 +89,7 @@ async fn scan_rows(store_root: &Path, cache: &CatalogCache) -> Vec<CatalogRow> {
         })
         .collect();
     if let Some(mtime) = mtime {
+        let mut guard = cache.lock().await;
         *guard = Some(CatalogCacheData {
             dir_mtime: mtime,
             rows: rows.clone(),

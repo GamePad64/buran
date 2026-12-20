@@ -293,12 +293,7 @@ async fn run_inner(
     state_file::write(socket, Some(record))?;
     tracing::info!(socket = %socket.display(), "hub listening");
 
-    let mut state = HubState::new(registry);
-    // Hermetic scans: the state dir comes from this process's env (the
-    // same resolution children inherit), NOT the caller's live store —
-    // unit tests run against whatever XDG_STATE_HOME they set.
-    state.store_root = buran_core::store::Store::default_root();
-    state.catalog_cache = std::sync::Arc::new(tokio::sync::Mutex::new(None));
+    let state = HubState::new(registry);
     // Moved into the accept task. Aborting that task on shutdown drops
     // the last `ConnectomeRuntime`, which closes the QUIC endpoint.
     // A start failure is the spec's degraded path: no QR, unix unaffected.
