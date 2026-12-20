@@ -14,6 +14,11 @@ fn cli_grammar_matches_legacy_flags() {
     assert!(Cli::try_parse_from(["tui", "--resume", "a", "--fork", "b"]).is_err());
     let parsed = Cli::try_parse_from(["tui", "--resume"]).unwrap();
     assert_eq!(parsed.resume.as_deref(), Some("latest"));
+    // Task 3 review pin: `--fork b` alone parses (fork is standalone,
+    // only the resume+fork pair conflicts).
+    let parsed = Cli::try_parse_from(["tui", "--fork", "b"]).unwrap();
+    assert_eq!(parsed.fork.as_deref(), Some("b"));
+    assert!(parsed.resume.is_none());
     let parsed = Cli::try_parse_from(["tui", "--hub", "/tmp/h.sock"]).unwrap();
     assert_eq!(
         parsed.hub.as_deref(),

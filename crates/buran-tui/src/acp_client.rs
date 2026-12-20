@@ -355,24 +355,19 @@ impl AcpClient {
         tokio::spawn(update_pump(updates, event_tx, reply_tx));
         tokio::spawn(reply_worker(Arc::clone(&conn_arc), reply_rx));
 
-        // "latest" resolves TUI-side against the hub's catalog (the same
-        // max-stem rule as before, now over `_buran/hubListSessions` —
-        // the hub's registry is the session authority, not $HOME).
+        // "latest" resolves via `resolve_target` (the shared max-stem
+        // rule over `_buran/hubListSessions` — the hub's registry is the
+        // session authority, not $HOME).
         let session_id = match (&resume, &fork) {
-            (Some(target), _) if target != "latest" => {
-                attach(&mut *conn_arc.lock().await, target).await?;
-                target.clone()
+            (Some(target), _) => {
+                let resolved = resolve_target(&mut *conn_arc.lock().await, target).await?;
+                attach(&mut *conn_arc.lock().await, &resolved).await?;
+                resolved
             }
-            (Some(_), _) | (_, Some(_)) => {
-                let catalog = list_sessions(&mut *conn_arc.lock().await).await?;
-                let latest = catalog
-                    .iter()
-                    .map(|r| r.id.as_str())
-                    .max()
-                    .ok_or_else(|| anyhow::anyhow!("no stored sessions to resume"))?
-                    .to_string();
-                attach(&mut *conn_arc.lock().await, &latest).await?;
-                latest
+            (_, Some(target)) => {
+                let resolved = resolve_target(&mut *conn_arc.lock().await, target).await?;
+                attach(&mut *conn_arc.lock().await, &resolved).await?;
+                resolved
             }
             (None, None) => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
@@ -528,6 +523,41 @@ async fn attach(conn: &mut LocatedConnection, id: &str) -> anyhow::Result<()> {
     .await
     .map_err(|e| anyhow::anyhow!("session/load failed for '{id}': {e}"))?;
     Ok(())
+}
+
+/// Resolves a `--resume`/`--fork` target against the hub's catalog: an
+/// explicit id passes through; "latest" picks the max session id over
+/// `_buran/hubListSessions` (the hub's registry is the session authority,
+/// not $HOME; uuidv7 ids sort chronologically). Extracted from `spawn`'s
+/// resume arm so the multi-mode startup path (`--resume` as a startup
+/// tab) reuses the same rule instead of copy-pasting it. On an empty
+/// catalog "latest" is an error, never a silent fresh session.
+pub(crate) async fn resolve_target(
+    conn: &mut LocatedConnection,
+    target: &str,
+) -> anyhow::Result<String> {
+    if target != "latest" {
+        return Ok(target.to_string());
+    }
+    let catalog = list_sessions(conn).await?;
+    catalog
+        .iter()
+        .map(|r| r.id.as_str())
+        .max()
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("no stored sessions to resume"))
+}
+
+/// The catalog row for a resolved id (`None` on old hubs without the
+/// enriched-catalog fields): the resumed slot's display title comes from
+/// here, falling back to the id.
+pub(crate) async fn catalog_title(conn: &mut LocatedConnection, id: &str) -> Option<String> {
+    list_sessions(conn)
+        .await
+        .ok()?
+        .into_iter()
+        .find(|r| r.id == id)
+        .and_then(|r| r.title)
 }
 
 /// The hub's catalog.

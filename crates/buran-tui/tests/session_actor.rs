@@ -56,9 +56,15 @@ async fn ready_arrives_with_hub_session_id() {
     let t = transport_with(m);
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
 
-    let handle = SessionHandle::start(t, PathBuf::from("/tmp"), None, tx)
-        .await
-        .expect("start");
+    let handle = SessionHandle::start(
+        t,
+        PathBuf::from("/tmp"),
+        None,
+        tx,
+        buran_tui::session_actor::StartMode::New,
+    )
+    .await
+    .expect("start");
     let ev = tokio::time::timeout(Duration::from_secs(2), rx.recv())
         .await
         .expect("event in time")
@@ -90,9 +96,15 @@ async fn initial_prompt_sent_only_after_ready() {
     let t = transport_with(m.clone());
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
 
-    let handle = SessionHandle::start(t, PathBuf::from("/tmp"), Some("do work".into()), tx)
-        .await
-        .expect("start");
+    let handle = SessionHandle::start(
+        t,
+        PathBuf::from("/tmp"),
+        Some("do work".into()),
+        tx,
+        buran_tui::session_actor::StartMode::New,
+    )
+    .await
+    .expect("start");
 
     // Ready first...
     match rx.recv().await.expect("event") {
@@ -155,9 +167,15 @@ async fn background_text_flows_as_client_text_event() {
     m.push_response(accepted());
     let t = transport_with(m);
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    let handle = SessionHandle::start(t, PathBuf::from("/tmp"), None, tx)
-        .await
-        .expect("start");
+    let handle = SessionHandle::start(
+        t,
+        PathBuf::from("/tmp"),
+        None,
+        tx,
+        buran_tui::session_actor::StartMode::New,
+    )
+    .await
+    .expect("start");
     let mut got_text = None;
     for _ in 0..2 {
         match tokio::time::timeout(Duration::from_secs(2), rx.recv()).await {
@@ -204,9 +222,15 @@ async fn permission_question_surfaces_and_answer_resolves() {
     m.push_response(accepted()); // the permission answer POST ack
     let t = transport_with(m.clone());
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    let handle = SessionHandle::start(t, PathBuf::from("/tmp"), None, tx)
-        .await
-        .expect("start");
+    let handle = SessionHandle::start(
+        t,
+        PathBuf::from("/tmp"),
+        None,
+        tx,
+        buran_tui::session_actor::StartMode::New,
+    )
+    .await
+    .expect("start");
 
     // Skip to the Question event.
     let mut question = None;
@@ -267,9 +291,15 @@ async fn prompt_round_trip_yields_turn_end() {
     m.push_response(accepted());
     let t = transport_with(m);
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    let handle = SessionHandle::start(t, PathBuf::from("/tmp"), None, tx)
-        .await
-        .expect("start");
+    let handle = SessionHandle::start(
+        t,
+        PathBuf::from("/tmp"),
+        None,
+        tx,
+        buran_tui::session_actor::StartMode::New,
+    )
+    .await
+    .expect("start");
     match rx.recv().await {
         Some(ActorEvent::Ready { .. }) => {}
         other => panic!("expected Ready, got {other:?}"),
@@ -313,9 +343,15 @@ async fn stream_open_failure_yields_exactly_one_failed() {
     m.push_response(accepted()); // the prompt POST ack
     let t = transport_with(m);
     let (tx, mut rx) = tokio::sync::mpsc::channel(16);
-    let handle = SessionHandle::start(t, PathBuf::from("/tmp"), Some("go".into()), tx)
-        .await
-        .expect("start");
+    let handle = SessionHandle::start(
+        t,
+        PathBuf::from("/tmp"),
+        Some("go".into()),
+        tx,
+        buran_tui::session_actor::StartMode::New,
+    )
+    .await
+    .expect("start");
     let mut failed = 0;
     let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     while tokio::time::Instant::now() < deadline {

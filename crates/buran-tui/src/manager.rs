@@ -9,7 +9,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 use crate::hub::HubProcess;
-use crate::session_actor::{ActorEvent, SessionHandle};
+use crate::session_actor::{ActorEvent, SessionHandle, StartMode};
 use crate::transport::HttpAcpTransport;
 use crate::ui::App;
 use crate::view;
@@ -100,6 +100,10 @@ pub struct SessionManager {
     hub_base: Option<String>,
     /// Production: the hub (killed on `shutdown`/drop). Tests have none.
     hub: Option<HubProcess>,
+    /// `--hub` attach mode: the external hub's socket. `start_session`
+    /// refuses to dial (no HTTP base is derivable from a dialect socket);
+    /// the startup-resume path goes through the hub client instead.
+    attached_socket: Option<std::path::PathBuf>,
 }
 
 impl SessionManager {
@@ -117,7 +121,40 @@ impl SessionManager {
             pending_transports: Vec::new(),
             hub_base: Some(base),
             hub: Some(hub),
+            attached_socket: None,
         })
+    }
+
+    /// Attach constructor (`--hub <socket>`): sessions dial an EXTERNAL
+    /// hub the TUI does not own — no `HubProcess`, no kill on drop (the
+    /// hub and its agent children outlive the TUI). Dials the locator
+    /// once for wiring sanity (a wrong socket fails here, not at the
+    /// first session); the per-session transports still use HTTP ACP.
+    ///
+    /// NOTE: the external-hub socket speaks the length-delimited JSON
+    /// dialect (`buran_hub_client`), while `start_session` dials ACP
+    /// over HTTP — the HTTP surface exists only on a `buran serve
+    /// --listen` hub, which the locator's socket precedence does not
+    /// carry (its state record holds a unix socket path only). The
+    /// dial here is the wiring sanity check; a locator-launched hub
+    /// without an HTTP listener fails the first session dial honestly
+    /// (Error row), not silently.
+    pub async fn attach_hub(socket: &std::path::Path) -> anyhow::Result<Self> {
+        let (mut conn, _provenance) = buran_hub_client::locator::locate(Some(socket))
+            .await
+            .map_err(|e| anyhow::anyhow!("hub locate failed: {e}"))?;
+        // Initialize completes the wiring check (registers capabilities
+        // with the hub's delegator, same as acp_client's path).
+        let _ = conn
+            .send(buran_hub_client::protocol::HubRequest::Initialize {
+                protocol_version: 1,
+                client_capabilities: serde_json::json!({}),
+            })
+            .await
+            .map_err(|e| anyhow::anyhow!("hub initialize failed: {e}"))?;
+        let mut manager = Self::detached();
+        manager.attached_socket = Some(socket.to_path_buf());
+        Ok(manager)
     }
 
     /// Test seam: a manager without a HubProcess — tests own the hub
@@ -132,6 +169,7 @@ impl SessionManager {
             pending_transports: Vec::new(),
             hub_base: None,
             hub: None,
+            attached_socket: None,
         }
     }
 
@@ -146,6 +184,7 @@ impl SessionManager {
             pending_transports: transports,
             hub_base: None,
             hub: None,
+            attached_socket: None,
         }
     }
 
@@ -171,6 +210,31 @@ impl SessionManager {
         cwd: PathBuf,
         initial_prompt: Option<String>,
     ) -> anyhow::Result<()> {
+        self.start_slot(cwd, initial_prompt, StartMode::New).await
+    }
+
+    /// Resumes a stored session: its own connection, `session/load
+    /// { sessionId }` as the actor's FIRST request. Replayed user turns
+    /// arrive as `UserMessageChunk` notifications and land in the slot's
+    /// view as user-styled entries (same event path as live turns). A hub
+    /// rejection ("session 'x' is already live", unknown id) surfaces as
+    /// an `Error` row carrying the message — never a silent empty tab
+    /// (Review Focus 4). `cwd` is this TUI's working directory: it is
+    /// recorded on the slot (and pinned by the agent's project check).
+    pub async fn load_session(&mut self, store_id: &str, cwd: PathBuf) -> anyhow::Result<()> {
+        self.start_slot(cwd, None, StartMode::Load(store_id.to_string()))
+            .await
+    }
+
+    /// Shared slot machinery for `start_session`/`load_session`: dial a
+    /// transport, spawn the actor with the given first-request mode, and
+    /// register the slot (`Error` row on an immediate rejection).
+    async fn start_slot(
+        &mut self,
+        cwd: PathBuf,
+        initial_prompt: Option<String>,
+        mode: StartMode,
+    ) -> anyhow::Result<()> {
         let transport = if let Some(t) = self.pending_transports.pop() {
             t
         } else if let Some(base) = self.hub_base.clone() {
@@ -195,7 +259,7 @@ impl SessionManager {
                 }
             }
         });
-        let started = SessionHandle::start(transport, cwd.clone(), initial_prompt, tx).await;
+        let started = SessionHandle::start(transport, cwd.clone(), initial_prompt, tx, mode).await;
         let handle = match started {
             Ok(h) => h,
             Err(e) => {

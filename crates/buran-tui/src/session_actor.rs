@@ -60,6 +60,16 @@ pub enum ActorEvent {
     Failed(String),
 }
 
+/// What the actor's FIRST request is: `session/new { cwd }` for a fresh
+/// session, `session/load { sessionId }` for a resume (the hub then
+/// replays prior turns as `UserMessageChunk` notifications on the same
+/// stream — `emit_client_event` already maps those to `UserText`).
+#[derive(Debug, Clone)]
+pub enum StartMode {
+    New,
+    Load(String),
+}
+
 /// A handle to one running session actor.
 pub struct SessionHandle {
     cmds: mpsc::Sender<SessionCommand>,
@@ -70,29 +80,48 @@ pub struct SessionHandle {
 }
 
 impl SessionHandle {
-    /// Starts the actor: `session/new { cwd }` → `Ready` → optional
-    /// initial prompt. Never buffers prompts before Ready (plan Review
-    /// Focus #5).
+    /// Starts the actor: first request per `mode` (`session/new` → or
+    /// `session/load`) → `Ready` → optional initial prompt. Never buffers
+    /// prompts before Ready (plan Review Focus #5). A JSON-RPC error from
+    /// the first request (e.g. the hub's "session 'x' is already live")
+    /// propagates as `Err` — the caller turns it into an Error row.
     pub async fn start(
         transport: Arc<HttpAcpTransport>,
         cwd: PathBuf,
         initial_prompt: Option<String>,
         events: mpsc::Sender<ActorEvent>,
+        mode: StartMode,
     ) -> anyhow::Result<Self> {
         // Subscribe BEFORE the first request: the stream readers open
         // with that request, and broadcast frames dispatched before this
         // subscription would be lost (broadcast has no replay).
         let notifications = transport.notifications();
-        let session_id = transport
-            .request(
-                "session/new",
-                serde_json::json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }),
-            )
-            .await?
-            .get("sessionId")
-            .and_then(|v| v.as_str())
-            .map(String::from)
-            .ok_or_else(|| anyhow::anyhow!("hub returned no sessionId"))?;
+        // The load response rides the SESSION stream (params carry
+        // sessionId), so replayed user-turn notifications queued ahead of
+        // it on the same batch are seen by the subscriber opened above.
+        let session_id = match &mode {
+            StartMode::New => transport
+                .request(
+                    "session/new",
+                    serde_json::json!({ "cwd": cwd.to_string_lossy(), "mcpServers": [] }),
+                )
+                .await?
+                .get("sessionId")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .ok_or_else(|| anyhow::anyhow!("hub returned no sessionId"))?,
+            StartMode::Load(id) => {
+                transport
+                    .request("session/load", serde_json::json!({ "sessionId": id }))
+                    .await?
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    // Older hubs answer `{restored: true}` without the id
+                    // echo: the requested id IS the session id then.
+                    .unwrap_or(id)
+                    .to_string()
+            }
+        };
         events
             .send(ActorEvent::Ready {
                 session_id: session_id.clone(),

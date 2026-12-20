@@ -129,9 +129,18 @@ pub async fn run_multi(
     theme: &ratcn::Theme,
 ) -> anyhow::Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    let hub = HubProcess::spawn(&cli.agent, &home).await?;
-    let base = hub.base_url();
-    let mut manager = SessionManager::new(hub).await?;
+    // Spawn vs attach (Task 4): `--hub <socket>` attaches to an external
+    // hub (no ownership, nothing killed on exit); otherwise spawn the
+    // TUI-owned hub as before.
+    let (mut manager, base) = if let Some(socket) = &cli.hub {
+        let manager = SessionManager::attach_hub(socket).await?;
+        (manager, None)
+    } else {
+        let hub = HubProcess::spawn(&cli.agent, &home).await?;
+        let base = hub.base_url();
+        let manager = SessionManager::new(hub).await?;
+        (manager, Some(base))
+    };
     let mut app = MultiApp {
         screen: Screen::Overview,
         cursor: 0,
@@ -149,8 +158,48 @@ pub async fn run_multi(
     spawn_key_reader(key_tx);
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
     // Session dialing seam: production start_session creates its own
-    // transport per session against the hub base URL.
-    manager.set_hub_base(base);
+    // transport per session against the hub base URL. Attach mode has no
+    // HTTP base: startup-resume works (hub client path), but `n`-overlay
+    // sessions on an attached hub dial the socket-less None base and
+    // fail the transport connect honestly.
+    if let Some(base) = &base {
+        manager.set_hub_base(base.clone());
+    }
+
+    // Startup resume (Task 4): `--resume`/`--fork` open the stored
+    // conversation as the focused tab. Resolve over a throwaway locator
+    // connection (an explicit `--hub` socket, else the locator
+    // precedence); the slot's own actor then does the real `session/load`
+    // on its per-session connection. Fork is a documented loss over the
+    // hub v1 dialect (no fork parameter on `session/load`): resume the
+    // source, note it in the transcript.
+    if cli.resume.is_some() || cli.fork.is_some() {
+        let target = cli
+            .resume
+            .clone()
+            .or_else(|| cli.fork.clone())
+            .expect("resume or fork checked above");
+        let socket: Option<&std::path::Path> = cli.hub.as_deref();
+        let (mut conn, _provenance) = buran_hub_client::locator::locate(socket)
+            .await
+            .map_err(|e| anyhow::anyhow!("hub locate failed: {e}"))?;
+        let id = crate::acp_client::resolve_target(&mut conn, &target).await?;
+        let title = crate::acp_client::catalog_title(&mut conn, &id)
+            .await
+            .unwrap_or_else(|| id.clone());
+        drop(conn);
+        manager.load_session(&id, cwd.clone()).await?;
+        manager.set_focused(Some(0));
+        manager.rename(0, title);
+        if cli.fork.is_some()
+            && let Some(view) = manager.slot_view_mut(0)
+        {
+            view.append_assistant(
+                "\n[fork unavailable: fork is not supported over the hub v1 dialect; \
+                 resumed the source]",
+            );
+        }
+    }
 
     loop {
         let entries = manager.entries();
