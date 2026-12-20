@@ -696,6 +696,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tui-markdown",
+ "uuid",
 ]
 
 [[package]]

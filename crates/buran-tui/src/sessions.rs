@@ -5,9 +5,10 @@
 //! chronologically. It reads a bounded head of each file, never a full
 //! transcript.
 //!
-//! `loadSession` only succeeds in the directory the session was created
-//! in, so the picker splits the catalog: loadable rows (cwd matches) and
-//! a count of the rest. A row you cannot open is a trap; a count is not.
+//! `loadSession` pins to project identity (ADR 0020), so the picker
+//! splits the catalog: loadable rows (same project; cwd equality when a
+//! side has no marker) and a count of the rest. A row you cannot open is
+//! a trap; a count is not.
 
 use std::path::{Path, PathBuf};
 
@@ -40,16 +41,21 @@ pub struct PickerCatalog {
 }
 
 /// The hub-backed catalog (Task 12): `_buran/hubListSessions` rows mapped
-/// into picker rows. Same split rule as `catalog`: loadable = this
-/// directory (`session/load` is cwd-pinned agent-side), everything else a
-/// hidden count. Rows carry title and start stamp from the enriched
-/// catalog (ADR 0020); the title falls back to the cwd's basename, and
-/// registry rows without a transcript (empty `started_at`) get no age —
-/// the cell stays blank rather than showing a bogus value.
+/// into picker rows. The split follows the pin rule (ADR 0020): the pin
+/// is project identity, not the path — a session created anywhere in
+/// this project loads from any of its subdirectories. When either side
+/// lacks a project id (old hub rows, registry rows without a transcript,
+/// marker-less cwd), the comparison falls back to the historical cwd
+/// equality. Everything else is a hidden count. Rows carry title and
+/// start stamp from the enriched catalog; the title falls back to the
+/// cwd's basename, and registry rows without a transcript (empty
+/// `started_at`) get no age — the cell stays blank rather than showing
+/// a bogus value.
 pub fn hub_catalog(
     rows: &[crate::acp_client::HubSessionRow],
     here: &Path,
 ) -> (Vec<SessionRow>, usize) {
+    let here_project = buran_core::project::resolve(here);
     let mut loadable = Vec::new();
     let mut hidden = 0usize;
     let mut sorted = rows.to_vec();
@@ -59,7 +65,13 @@ pub fn hub_catalog(
     sorted.sort_by(|a, b| b.id.cmp(&a.id));
     for row in sorted {
         let cwd = PathBuf::from(&row.cwd);
-        if cwd == here {
+        let row_project: Option<uuid::Uuid> =
+            row.project_id.as_deref().and_then(|s| s.parse().ok());
+        let loadable_here = match (row_project, here_project) {
+            (Some(row_id), Some(here_id)) => row_id == here_id,
+            _ => cwd == here,
+        };
+        if loadable_here {
             // Title fallback: the project directory name — enough for
             // recognition when no first user message exists yet.
             let title = row
@@ -327,6 +339,7 @@ mod tests {
             title: title.map(str::to_owned),
             started_at: started_at.map(str::to_owned),
             archived,
+            project_id: None,
         }
     }
 
@@ -367,6 +380,71 @@ mod tests {
         );
         assert_eq!(loadable[0].started_at, None);
         assert!(loadable[0].archived);
+    }
+
+    #[test]
+    fn hub_catalog_splits_by_project_identity_with_cwd_fallback() {
+        // Project marker in a tempdir; the session was created in a
+        // SIBLING subdirectory of the same project — cwd differs, project
+        // id matches, so the row is loadable ("projects move, history
+        // follows the marker", ADR 0020).
+        let dir = tempfile::tempdir().unwrap();
+        let proj = dir.path().join("proj");
+        std::fs::create_dir_all(proj.join(".agents")).unwrap();
+        std::fs::write(
+            proj.join(".agents/project-id"),
+            "01940000-0000-7000-8000-00000000aaaa\n",
+        )
+        .unwrap();
+        let sub = proj.join("src/deep");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let same_project = crate::acp_client::HubSessionRow {
+            cwd: proj.join("src").to_string_lossy().into_owned(),
+            project_id: Some("01940000-0000-7000-8000-00000000aaaa".into()),
+            ..hub_row("01940000-0000-7000-8000-000000000001", "", None, None, true)
+        };
+        let other_project = crate::acp_client::HubSessionRow {
+            cwd: dir.path().join("elsewhere").to_string_lossy().into_owned(),
+            project_id: Some("01940000-0000-7000-8000-00000000bbbb".into()),
+            ..hub_row("01940000-0000-7000-8000-000000000002", "", None, None, true)
+        };
+        // No ids on either side -> cwd equality fallback.
+        let no_ids = hub_row(
+            "01940000-0000-7000-8000-000000000003",
+            "/elsewhere",
+            None,
+            None,
+            false,
+        );
+
+        let (loadable, hidden) = hub_catalog(&[other_project, same_project, no_ids], &sub);
+        assert_eq!(
+            loadable.iter().map(|r| r.id.as_str()).collect::<Vec<_>>(),
+            ["01940000-0000-7000-8000-000000000001"]
+        );
+        assert_eq!(hidden, 2, "other project + cwd fallback mismatch");
+    }
+
+    /// Raw old-hub JSON (no title/started_at/archived/project_id fields):
+    /// the mapping must default every missing field without panicking.
+    #[test]
+    fn list_sessions_defaults_old_hub_rows() {
+        let raw = serde_json::json!({
+            "sessions": [
+                {"id": "01940000-0000-7000-8000-000000000001", "cwd": "/proj"},
+                {"hub_id": "s1", "cwd": "/tmp/proj", "state": "live"}
+            ]
+        });
+        let rows = crate::acp_client::rows_from_catalog(&raw);
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].id, "01940000-0000-7000-8000-000000000001");
+        assert_eq!(rows[0].title, None);
+        assert_eq!(rows[0].started_at, None);
+        assert!(!rows[0].archived);
+        assert_eq!(rows[0].project_id, None);
+        assert_eq!(rows[1].id, "s1");
+        assert_eq!(rows[1].state, "live");
     }
 
     #[test]

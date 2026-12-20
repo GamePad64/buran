@@ -11,6 +11,7 @@ description = "TUI client for buran over the hub"
 # the TUI consumes only its `[tui]` section, not the harness runtime.
 buran = { path = "../buran" }
 buran-core = { path = "../buran-core" }
+uuid.workspace = true
 jiff.workspace = true
 tokio.workspace = true
 serde.workspace = true

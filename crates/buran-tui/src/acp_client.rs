@@ -159,6 +159,9 @@ pub struct HubSessionRow {
     pub started_at: Option<String>,
     /// True when no hub-managed child exists (plain store row).
     pub archived: bool,
+    /// Project identity from the catalog head (ADR 0020); `None` on old
+    /// hubs and registry rows without a transcript.
+    pub project_id: Option<String>,
 }
 
 /// One protocol event (a text chunk or a permission question);
@@ -533,13 +536,20 @@ async fn list_sessions(conn: &mut LocatedConnection) -> anyhow::Result<Vec<HubSe
         .send(HubRequest::ListSessions)
         .await
         .map_err(|e| anyhow::anyhow!("hubListSessions failed: {e}"))?;
+    Ok(rows_from_catalog(&result))
+}
+
+/// Maps the hub's catalog envelope into picker rows. Old hubs omit the
+/// enriched-catalog fields (title/started_at/archived/project_id), so
+/// every read defaults — a bare `{id, cwd}` row must still map. Split
+/// out from `list_sessions` so the defaults are directly testable.
+pub(crate) fn rows_from_catalog(result: &serde_json::Value) -> Vec<HubSessionRow> {
     let rows = result
         .get("sessions")
         .and_then(|s| s.as_array())
         .cloned()
         .unwrap_or_default();
-    Ok(rows
-        .into_iter()
+    rows.into_iter()
         .filter_map(|v| {
             // The hub-level id (hub_id) drives prompt/load on the hub;
             // fall back to the row id (plain store row, ADR 0020).
@@ -571,9 +581,14 @@ async fn list_sessions(conn: &mut LocatedConnection) -> anyhow::Result<Vec<HubSe
                     .filter(|s| !s.is_empty())
                     .map(str::to_owned),
                 archived: v.get("archived").and_then(|a| a.as_bool()).unwrap_or(false),
+                project_id: v
+                    .get("project_id")
+                    .and_then(|p| p.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
             })
         })
-        .collect())
+        .collect()
 }
 
 /// Long-running pump: broadcast updates → UI events. Exits when the
