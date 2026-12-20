@@ -11,7 +11,7 @@
 One TUI. `buran tui` starts the multi-session app (ADR 0016: TUI-owned
 hub, one actor per session, Overview + tab bar). Focused sessions render
 with the RICH single-mode view — markdown transcript, status bar, mouse
-scroll, permission modal, spinner, QR overlay — instead of today's
+scroll, permission modal, spinner — instead of today's
 plain-text session skeleton. The old single-session event loop is
 deleted.
 
@@ -62,9 +62,11 @@ rich view is a drop-in on top of actors, not a protocol rewrite.
   catalog exactly as the single-mode client does (reuse the
   `AcpClient::spawn` resolve logic — "latest" → max-stem rule), then
   open as the focused session.
-- **QR overlay and OSC progress escapes:** carried per focused session
-  (QR from `fetch_hub_qr` on the hub connection; OSC 9;4 emitted on
-  the focused session's streaming transitions).
+- **OSC progress escapes:** carried per focused session (OSC 9;4
+  emitted on the focused session's streaming transitions). The QR
+  overlay was dropped during implementation: `_buran/hubLink` lives on
+  the socket-dialect hub only, unreachable from the TUI-owned HTTP hub
+  child (rationale in the ADR 0016 amendment).
 
 ## Deleted
 
