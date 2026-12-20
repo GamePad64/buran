@@ -16,8 +16,16 @@ fn row(id: &str, title: Option<&str>, cwd: &str) -> SessionRow {
     SessionRow {
         id: id.into(),
         title: title.map(str::to_owned),
-        started_at: "2026-11-12T00:00:00Z".parse().unwrap(),
+        started_at: Some("2026-11-12T00:00:00Z".parse().unwrap()),
         cwd: cwd.into(),
+        archived: false,
+    }
+}
+
+fn archived_row(id: &str, title: Option<&str>, cwd: &str) -> SessionRow {
+    SessionRow {
+        archived: true,
+        ..row(id, title, cwd)
     }
 }
 
@@ -206,6 +214,27 @@ fn picker_keyboard_navigation_scrolls_the_window() {
     assert!(
         !screen.contains(" t0  "),
         "window did not snap back to the top: {screen}"
+    );
+}
+
+#[test]
+fn picker_marks_archived_rows() {
+    let mut app = App {
+        picker: Some(Picker {
+            rows: vec![
+                row("b", Some("live one"), "/proj"),
+                archived_row("a", Some("old friend"), "/proj"),
+            ],
+            hidden: 0,
+            ..Picker::default()
+        }),
+        ..App::default()
+    };
+    let screen = render_to_string(&mut app, 90, 16);
+    assert!(screen.contains("live one"), "{screen}");
+    assert!(
+        screen.contains("[archived]") && screen.contains("old friend"),
+        "archived row shows its tag: {screen}"
     );
 }
 

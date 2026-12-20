@@ -961,9 +961,14 @@ pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme
     });
 }
 
-/// One picker row: `age  dir  title`.
+/// One picker row: `age  dir  title [archived]`.
 fn picker_row_label(row: &crate::sessions::SessionRow) -> String {
-    let age = crate::sessions::relative_age(row.started_at, jiff::Timestamp::now());
+    // Registry rows without a transcript carry no stamp: the age cell
+    // stays blank instead of showing a bogus bucket.
+    let age = row
+        .started_at
+        .map(|t| crate::sessions::relative_age(t, jiff::Timestamp::now()))
+        .unwrap_or_default();
     // cwd shortened to its last component: the picker is filtered to
     // one directory anyway, and the full path eats the title.
     let dir = row
@@ -972,7 +977,8 @@ fn picker_row_label(row: &crate::sessions::SessionRow) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| row.cwd.display().to_string());
     let title = row.title.clone().unwrap_or_else(|| "(empty)".into());
-    format!("{age:>4}  {dir}  {title}")
+    let tag = if row.archived { " [archived]" } else { "" };
+    format!("{age:>4}  {dir}  {title}{tag}")
 }
 
 /// The slash menu's List, declared as a popup layer so it paints above the

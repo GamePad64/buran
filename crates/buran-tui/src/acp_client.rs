@@ -152,6 +152,13 @@ pub struct HubSessionRow {
     pub cwd: String,
     /// "live" or "dead".
     pub state: String,
+    /// First user message (enriched catalog, ADR 0020); `None` on old hubs.
+    pub title: Option<String>,
+    /// RFC 3339 start stamp; empty string on registry rows without a
+    /// transcript, normalized to `None` here.
+    pub started_at: Option<String>,
+    /// True when no hub-managed child exists (plain store row).
+    pub archived: bool,
 }
 
 /// One protocol event (a text chunk or a permission question);
@@ -554,6 +561,16 @@ async fn list_sessions(conn: &mut LocatedConnection) -> anyhow::Result<Vec<HubSe
                     Some(serde_json::Value::String(_)) => "live".to_string(),
                     _ => "archived".to_string(),
                 },
+                // Enriched catalog fields (ADR 0020): old hubs omit them,
+                // so every read defaults. An empty started_at (registry
+                // row with no transcript) carries no parseable instant.
+                title: v.get("title").and_then(|t| t.as_str()).map(str::to_owned),
+                started_at: v
+                    .get("started_at")
+                    .and_then(|t| t.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+                archived: v.get("archived").and_then(|a| a.as_bool()).unwrap_or(false),
             })
         })
         .collect())

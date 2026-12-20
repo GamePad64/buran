@@ -20,10 +20,15 @@ pub struct SessionRow {
     /// First user message, whitespace-collapsed and ellipsis-capped.
     /// `None` while the session has no user message.
     pub title: Option<String>,
-    /// Session start instant, typed (jiff serde parses any RFC 3339 form
-    /// the store may have written).
-    pub started_at: jiff::Timestamp,
+    /// Session start instant (RFC 3339 as the hub catalog carries it).
+    /// `None` for registry rows that have no transcript yet — the age
+    /// cell stays blank.
+    pub started_at: Option<jiff::Timestamp>,
     pub cwd: PathBuf,
+    /// True when no hub-managed child exists for this row; such rows are
+    /// still selectable (loading goes through `session/load` with the
+    /// transcript id), just tagged in the picker.
+    pub archived: bool,
 }
 
 /// What the picker shows: loadable rows (newest first) and how many
@@ -37,10 +42,10 @@ pub struct PickerCatalog {
 /// The hub-backed catalog (Task 12): `_buran/hubListSessions` rows mapped
 /// into picker rows. Same split rule as `catalog`: loadable = this
 /// directory (`session/load` is cwd-pinned agent-side), everything else a
-/// hidden count. Hub rows carry no title/timestamp (the registry stores
-/// id/cwd/state only), so the title falls back to the id and the age cell
-/// stays blank — recognition by id is what the hub offers today; when the
-/// registry grows titles this mapping picks them up.
+/// hidden count. Rows carry title and start stamp from the enriched
+/// catalog (ADR 0020); the title falls back to the cwd's basename, and
+/// registry rows without a transcript (empty `started_at`) get no age —
+/// the cell stays blank rather than showing a bogus value.
 pub fn hub_catalog(
     rows: &[crate::acp_client::HubSessionRow],
     here: &Path,
@@ -55,11 +60,18 @@ pub fn hub_catalog(
     for row in sorted {
         let cwd = PathBuf::from(&row.cwd);
         if cwd == here {
+            // Title fallback: the project directory name — enough for
+            // recognition when no first user message exists yet.
+            let title = row
+                .title
+                .clone()
+                .or_else(|| cwd.file_name().map(|n| n.to_string_lossy().into_owned()));
             loadable.push(SessionRow {
                 id: row.id.clone(),
-                title: None,
-                started_at: jiff::Timestamp::MIN,
+                title,
+                started_at: row.started_at.as_deref().and_then(|s| s.parse().ok()),
                 cwd,
+                archived: row.archived,
             });
         } else {
             hidden += 1;
@@ -211,8 +223,9 @@ fn read_row(path: &Path, id: String) -> Option<SessionRow> {
     Some(SessionRow {
         id,
         title,
-        started_at: started_at?,
+        started_at: Some(started_at?),
         cwd: cwd?,
+        archived: false,
     })
 }
 
@@ -298,6 +311,62 @@ mod tests {
         let cat = catalog(Path::new("/no/such/store"), Path::new("/proj"));
         assert!(cat.rows.is_empty());
         assert_eq!(cat.hidden, 0);
+    }
+
+    fn hub_row(
+        id: &str,
+        cwd: &str,
+        title: Option<&str>,
+        started_at: Option<&str>,
+        archived: bool,
+    ) -> crate::acp_client::HubSessionRow {
+        crate::acp_client::HubSessionRow {
+            id: id.into(),
+            cwd: cwd.into(),
+            state: "live".into(),
+            title: title.map(str::to_owned),
+            started_at: started_at.map(str::to_owned),
+            archived,
+        }
+    }
+
+    #[test]
+    fn hub_catalog_maps_title_stamp_and_archived_flag() {
+        let rows = [
+            hub_row(
+                "01940000-0000-7000-8000-000000000001",
+                "/proj",
+                Some("the question"),
+                Some("2026-12-20T00:00:00Z"),
+                false,
+            ),
+            hub_row(
+                "01940000-0000-7000-8000-000000000002",
+                "/proj",
+                None,
+                Some(""),
+                true,
+            ),
+        ];
+        let (loadable, hidden) = hub_catalog(&rows, Path::new("/proj"));
+        assert_eq!(hidden, 0);
+        // Newest first: the registry row (empty stamp) sorts after the
+        // transcript row but still lists, tagged archived.
+        assert_eq!(loadable[1].title.as_deref(), Some("the question"));
+        assert_eq!(
+            loadable[1].started_at.map(|t| t.to_string()),
+            Some("2026-12-20T00:00:00Z".to_string())
+        );
+        assert!(!loadable[1].archived);
+        // No title in the catalog: fall back to the cwd basename; no
+        // transcript: no parseable instant (None, blank age later).
+        assert_eq!(
+            loadable[0].title.as_deref(),
+            Some("proj"),
+            "cwd basename fallback"
+        );
+        assert_eq!(loadable[0].started_at, None);
+        assert!(loadable[0].archived);
     }
 
     #[test]
