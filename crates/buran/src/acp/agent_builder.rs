@@ -355,15 +355,24 @@ fn build_agent(
                 let load_result = (|| -> anyhow::Result<SessionHandle> {
                     // Store read happens BEFORE the sessions lock: file I/O must
                     // not hold the lock; it guards only the map insert.
-                    let (file, records) = state_load
-                        .store
-                        .open(&req.session_id.0)
-                        .map_err(|e| anyhow::anyhow!("{e}"))?;
+                    // Head validation comes before the write open: the
+                    // transcript's advisory lock (ADR 0020) is held by the
+                    // live session that owns this id, and a rejected load
+                    // (unknown id, cwd mismatch) must not depend on — or
+                    // report — a lock error instead of its real cause.
                     let head = state_load
                         .store
                         .head(&req.session_id.0)
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
                     if head.cwd != req.cwd {
+                        // Read-only replay only: the mismatch error is the
+                        // real cause, and a live session still holding the
+                        // transcript's advisory lock (ADR 0020) must not
+                        // mask it with a lock error.
+                        state_load
+                            .store
+                            .replay(&req.session_id.0)
+                            .map_err(|e| anyhow::anyhow!("{e}"))?;
                         anyhow::bail!(
                             "cwd mismatch: session was created in {}, request is {} \
                              (sessions resume only in their original directory)",
@@ -371,6 +380,10 @@ fn build_agent(
                             req.cwd.display()
                         );
                     }
+                    let (file, records) = state_load
+                        .store
+                        .open(&req.session_id.0)
+                        .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let (history, compaction_points, compaction_summaries) =
                         buran_core::atif::fold::fold_history(&records);
                     Ok(SessionHandle {

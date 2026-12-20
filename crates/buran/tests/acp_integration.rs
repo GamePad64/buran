@@ -1211,9 +1211,7 @@ async fn a_turns_messages_are_persisted_in_history_order() {
         assert_eq!(text, "Hello from buran");
         // The ACP session id must equal the transcript filename stem.
         let id = response.session_id.0.to_string();
-        let (_, records) = buran_core::store::Store::new(dir.path())
-            .open(&id)
-            .expect("transcript exists under the ACP session id");
+        let records = replay_read_only(&dir.path().join(format!("{id}.atif-e.jsonl")));
         let head = buran_core::store::Store::new(dir.path()).head(&id).unwrap();
         assert_eq!(head.model, "test-model", "head metadata recorded");
         let messages = fold_messages(&records);
@@ -1586,6 +1584,25 @@ async fn load_session_replays_conversation_to_the_client_before_the_response() {
         .expect("conn failed");
 }
 
+/// Read-only transcript replay for test assertions: parses complete
+/// lines on a plain read-only handle and drops a torn final line. This
+/// never takes the transcript's advisory write lock (ADR 0020), so it
+/// can read while the agent-side writer holds the lock — unlike
+/// `Store::open`, which is a write open and would fail with
+/// `StoreError::Locked`.
+fn replay_read_only(path: &std::path::Path) -> Vec<buran_core::atif::AtifRecord> {
+    let raw = std::fs::read_to_string(path).expect("transcript readable");
+    let mut records = Vec::new();
+    let mut lines = raw.lines().peekable();
+    while let Some(line) = lines.next() {
+        if lines.peek().is_none() && !raw.ends_with('\n') {
+            break; // torn final line (crash tolerance): not parseable yet
+        }
+        records.push(serde_json::from_str(line).expect("valid ATIF record"));
+    }
+    records
+}
+
 /// The text carried by a message-chunk update (helper; chunks are
 /// ContentChunk with a text ContentBlock).
 fn text_of(chunk: &agent_client_protocol::v1::schema::ContentChunk) -> String {
@@ -1722,9 +1739,7 @@ async fn usage_chunk_is_persisted_as_usage_record() {
         let _ = session.read_to_string().await?;
 
         let id = response.session_id.0.to_string();
-        let (_, records) = buran_core::store::Store::new(&dir_path)
-            .open(&id)
-            .expect("transcript exists");
+        let records = replay_read_only(&dir_path.join(format!("{id}.atif-e.jsonl")));
         let usage = records.iter().find_map(|r| {
             let AtifRecord::Event { event, .. } = r else {
                 return None;
@@ -2109,10 +2124,9 @@ async fn server_path_transcript_matches_direct_append_shape() {
         // Fire-and-forget appends: poll until the writer has flushed the
         // turn's records (bounded wait, not a sleep guess).
         let id = response.session_id.0.to_string();
-        let store = buran_core::store::Store::new(&dir_path);
         let mut records = Vec::new();
         for _ in 0..50 {
-            let (_, replayed) = store.open(&id).expect("transcript exists");
+            let replayed = replay_read_only(&dir_path.join(format!("{id}.atif-e.jsonl")));
             let has_usage = replayed.iter().any(|r| record_kind(r) == "usage");
             if has_usage {
                 records = replayed;
@@ -2239,10 +2253,9 @@ async fn resumed_session_appends_after_existing_records_in_order() {
 
             // Poll until the resumed writer flushed turn 2's usage, then
             // check the whole-file record order across the boundary.
-            let store = buran_core::store::Store::new(&dir_path);
             let mut records = Vec::new();
             for _ in 0..50 {
-                let (_, replayed) = store.open(&id).expect("transcript readable");
+                let replayed = replay_read_only(&dir_path.join(format!("{id}.atif-e.jsonl")));
                 let usage_count = replayed
                     .iter()
                     .filter(|r| record_kind(r) == "usage")
@@ -2328,10 +2341,9 @@ async fn production_turn_cuts_runaway_tool_loop_after_four_identical_rounds() {
         // Poll the transcript for the cut: the guard appends a system
         // note naming the loop guard.
         let id = response.session_id.0.to_string();
-        let store = buran_core::store::Store::new(&dir_path);
         let mut cut_note = false;
         for _ in 0..50 {
-            let (_, records) = store.open(&id).expect("transcript readable");
+            let records = replay_read_only(&dir_path.join(format!("{id}.atif-e.jsonl")));
             cut_note = fold_messages(&records).iter().any(|msg| {
                 msg.role == buran_core::llm::Role::System
                     && msg.content.as_deref().unwrap_or("").contains("loop guard")
@@ -2346,7 +2358,7 @@ async fn production_turn_cuts_runaway_tool_loop_after_four_identical_rounds() {
             "production turn must cut the runaway loop with a system note"
         );
         // The cut means exactly 4 tool executions ran, not 5.
-        let (_, records) = store.open(&id).unwrap();
+        let records = replay_read_only(&dir_path.join(format!("{id}.atif-e.jsonl")));
         let user_turns = fold_messages(&records).len();
         assert!(
             user_turns < 12,

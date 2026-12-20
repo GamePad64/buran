@@ -225,6 +225,15 @@ impl Store {
         replay::head_meta(&self.path_for(id))
     }
 
+    /// Read-only replay of the whole transcript: no write open, no lock,
+    /// no torn-tail repair. For inspection paths that must succeed while
+    /// a writer holds the advisory lock (e.g. a `loadSession` rejected
+    /// for a cwd mismatch, where the real error must not be masked by a
+    /// lock error).
+    pub fn replay(&self, id: &str) -> Result<Vec<AtifRecord>, StoreError> {
+        replay::replay(&self.path_for(id))
+    }
+
     /// Copies all records except the head; writes a fresh head carrying
     /// `forked_from`. The original file is never opened for writing —
     /// existence is checked on the path and replay runs on a read-only
