@@ -31,6 +31,8 @@ pub enum StoreError {
     Io(#[from] std::io::Error),
     #[error("corrupt transcript {path}: {reason}")]
     Corrupt { path: PathBuf, reason: String },
+    #[error("transcript {} is locked by another writer", .path.display())]
+    Locked { path: PathBuf },
 }
 
 pub struct SessionInfo {
@@ -84,6 +86,9 @@ impl Store {
             .create_new(true)
             .write(true)
             .open(&path)?;
+        // Fresh file: nothing else can hold the lock yet, but the handle
+        // must carry it from birth so every writer path is symmetric.
+        let lock = acquire_write_lock(&path)?;
         let meta = AtifRecord::Meta {
             meta: crate::atif::DocumentMeta {
                 schema_version: "ATIF-v2.0".into(),
@@ -138,7 +143,12 @@ impl Store {
         };
         write_line(&mut file, &meta)?;
         write_line(&mut file, &patch)?;
-        Ok(SessionFile { id, path, file })
+        Ok(SessionFile {
+            id,
+            path,
+            file,
+            lock,
+        })
     }
 
     /// Replays the transcript and returns an append handle positioned
@@ -149,6 +159,11 @@ impl Store {
         if !path.exists() {
             return Err(StoreError::NotFound(id.to_string()));
         }
+        // Lock FIRST, mutate second: replay and torn-tail truncation only
+        // happen once this handle owns the write lock — a Locked contender
+        // must never truncate anything.
+        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let lock = acquire_write_lock(&path)?;
         let records = replay::replay(&path)?;
         // Truncate any torn tail so the next append starts on a clean
         // line boundary (Review Focus #5: torn tail + append must stay
@@ -156,7 +171,6 @@ impl Store {
         // cannot coexist with the seek below — then position the cursor
         // at the append point: `append` is write_all on this cursor.
         let good_len = replay::good_prefix_len(&path)?;
-        let mut file = OpenOptions::new().read(true).write(true).open(&path)?;
         let current_len = file.metadata()?.len();
         if current_len > good_len {
             tracing::warn!(?path, torn = current_len - good_len, "truncating torn tail");
@@ -168,6 +182,7 @@ impl Store {
                 id: id.to_string(),
                 path: path.clone(),
                 file,
+                lock,
             },
             records,
         ))
@@ -273,11 +288,62 @@ pub struct SessionFile {
     id: String,
     path: PathBuf,
     file: File,
+    /// Advisory write lock (`flock`/`OFD`) held for the handle's entire
+    /// lifetime. Never read directly — its purpose is the OS-level guard:
+    /// dropping the `SessionFile` (or its `spawn_writer` owner) releases
+    /// the lock. Readers take no lock.
+    #[allow(dead_code)]
+    lock: fd_lock::RwLock<File>,
+}
+
+/// Takes the advisory write lock on `path`'s transcript. Non-blocking: a
+/// contended transcript surfaces as [`StoreError::Locked`] instead of
+/// hanging the caller.
+///
+/// The guard is intentionally forgotten rather than stored: `fd_lock`'s
+/// write guard borrows the `RwLock`, so it cannot live inside the returned
+/// struct. An `flock` persists until *every* fd of the owning open file
+/// description closes — skipping the guard's `unlock` keeps the lock held
+/// for as long as the returned `RwLock` (which owns the locked fd) stays
+/// alive; dropping it closes the fd and releases the lock.
+fn acquire_write_lock(path: &std::path::Path) -> Result<fd_lock::RwLock<File>, StoreError> {
+    // Read+write so the lock works on every platform fd-lock supports
+    // (Windows' LockFileEx wants a writable handle).
+    let mut lock = fd_lock::RwLock::new(OpenOptions::new().read(true).write(true).open(path)?);
+    try_write_lock(&mut lock, path)?;
+    Ok(lock)
+}
+
+/// Non-blocking write-lock attempt; `WouldBlock` maps to
+/// [`StoreError::Locked`]. The guard is forgotten rather than stored —
+/// `fd_lock`'s write guard borrows the `RwLock`, so it cannot live inside
+/// the owning struct. An `flock` persists until *every* fd of the owning
+/// open file description closes, so forgetting the guard keeps the lock
+/// held for as long as the `RwLock` (which owns the locked fd) stays
+/// alive; dropping it closes the fd and releases the lock.
+fn try_write_lock(
+    lock: &mut fd_lock::RwLock<File>,
+    path: &std::path::Path,
+) -> Result<(), StoreError> {
+    match lock.try_write() {
+        Ok(guard) => {
+            std::mem::forget(guard);
+            Ok(())
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => Err(StoreError::Locked {
+            path: path.to_path_buf(),
+        }),
+        Err(e) => Err(e.into()),
+    }
 }
 
 impl SessionFile {
     pub fn id(&self) -> &str {
         &self.id
+    }
+
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
     }
 
     /// One record, one line, written immediately (no BufWriter — records
