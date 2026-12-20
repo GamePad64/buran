@@ -11,6 +11,8 @@ use tokio::sync::mpsc;
 use crate::hub::HubProcess;
 use crate::session_actor::{ActorEvent, SessionHandle};
 use crate::transport::HttpAcpTransport;
+use crate::ui::App;
+use crate::view;
 
 /// Overview-visible session status.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -52,6 +54,22 @@ struct SessionSlot {
     /// None when session/new failed before any actor existed: the row is
     /// Error-only and `kill` just removes it.
     handle: Option<SessionHandle>,
+    /// The rich session view (transcript, input, question modal). The
+    /// slot owns it: actor events land here via `poll_event`, and the
+    /// multi loop renders the focused slot through `slot_view_mut`.
+    view: App,
+}
+
+/// Builds a slot's initial view: status-bar data known at start (the cwd;
+/// provider/model and context fill from protocol events).
+fn view_app(cwd: &std::path::Path) -> App {
+    App {
+        session_info: Some(crate::ui::SessionInfo {
+            cwd: cwd.to_path_buf(),
+            ..Default::default()
+        }),
+        ..Default::default()
+    }
 }
 
 /// Owns all sessions for one hub.
@@ -167,10 +185,11 @@ impl SessionManager {
                     entry: SessionEntry {
                         id: None,
                         title: None,
-                        cwd,
+                        cwd: cwd.clone(),
                         status: SessionStatus::Error(format!("{e:#}")),
                     },
                     handle: None,
+                    view: App::default(),
                 });
                 return Ok(());
             }
@@ -179,12 +198,23 @@ impl SessionManager {
             entry: SessionEntry {
                 id: None,
                 title: None,
-                cwd,
+                cwd: cwd.clone(),
                 status: SessionStatus::Starting,
             },
             handle: Some(handle),
+            view: view_app(&cwd),
         });
         Ok(())
+    }
+
+    /// The focused slot's rich view, for rendering.
+    pub fn slot_view(&self, index: usize) -> Option<&App> {
+        self.slots.get(index).map(|s| &s.view)
+    }
+
+    /// Mutable access to the focused slot's view (key routing, drawing).
+    pub fn slot_view_mut(&mut self, index: usize) -> Option<&mut App> {
+        self.slots.get_mut(index).map(|s| &mut s.view)
     }
 
     pub async fn kill(&mut self, index: usize) {
@@ -230,12 +260,24 @@ impl SessionManager {
     /// closed (all actors gone).
     /// Sends a user prompt to the session at `index`. Turn-end arrives
     /// as the prompt's response frame, which the actor forwards as a
-    /// `TurnEnded` event.
-    pub fn prompt(&self, index: usize, text: &str) {
-        if let Some(Some(handle)) = self.slots.get(index).map(|s| s.handle.as_ref()) {
+    /// `TurnEnded` event. The view flips to streaming immediately: the
+    /// turn is client-visible state, same as single mode's TurnHandle.
+    pub fn prompt(&mut self, index: usize, text: &str) {
+        if let Some(slot) = self.slots.get_mut(index)
+            && let Some(handle) = slot.handle.as_ref()
+        {
+            slot.view.streaming = true;
             handle.send(crate::session_actor::SessionCommand::Prompt(
                 text.to_string(),
             ));
+        }
+    }
+
+    /// Cancels the in-flight turn at `index` (`session/cancel` via the
+    /// actor's existing Cancel command).
+    pub fn cancel(&self, index: usize) {
+        if let Some(Some(handle)) = self.slots.get(index).map(|s| s.handle.as_ref()) {
+            handle.send(crate::session_actor::SessionCommand::Cancel);
         }
     }
 
@@ -262,13 +304,22 @@ impl SessionManager {
                         // A permission question badges the row; the modal
                         // opens only when the user focuses the session
                         // (the multi loop owns that policy).
-                        if matches!(evt, crate::acp_client::ClientEvent::Question(_)) {
+                        let is_question =
+                            matches!(evt, crate::acp_client::ClientEvent::Question(_));
+                        // The rich view ingests the same events the single
+                        // loop does (Task 1's seam); the modal lives in the
+                        // slot's App. The event is cloned in (both halves
+                        // are `Clone`): the UI loop still needs it returned.
+                        view::apply_client_event(&mut slot.view, evt.clone());
+                        if is_question {
                             slot.entry.status = SessionStatus::AwaitingPermission;
                         } else {
                             slot.entry.status = SessionStatus::Streaming;
+                            slot.view.streaming = true;
                         }
                     }
                     ActorEvent::TurnEnded => {
+                        slot.view.streaming = false;
                         // Focused sessions stay Idle (the user is
                         // watching); background ones badge TurnDone
                         // until visited.

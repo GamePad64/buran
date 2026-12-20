@@ -8,6 +8,260 @@ use std::time::Duration;
 
 use buran_tui::manager::{SessionManager, SessionStatus};
 use buran_tui::session_actor::ActorEvent;
+use ratatui::Terminal;
+use ratatui::backend::TestBackend;
+
+// ---------------------------------------------------------------------------
+// Rich-session-view fixtures (plan Task 2): mock transports scripting
+// session/new + notifications, same seam as tests/manager.rs.
+// ---------------------------------------------------------------------------
+
+fn sse(frames: Vec<String>) -> http::Response<Vec<&'static str>> {
+    let leaked: Vec<&'static str> = frames
+        .into_iter()
+        .map(|s| Box::leak(s.into_boxed_str()) as &'static str)
+        .collect();
+    http::Response::builder()
+        .status(200)
+        .header("content-type", "text/event-stream")
+        .body(leaked)
+        .unwrap()
+}
+
+fn accepted() -> http::Response<&'static str> {
+    http::Response::builder().status(202).body("").unwrap()
+}
+
+fn data(msg: serde_json::Value) -> String {
+    format!("data: {msg}\n\n")
+}
+
+fn session_new_response(session_id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": 1,
+        "result": { "sessionId": session_id }
+    })
+}
+
+fn text_chunk(session_id: &str, text: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "session/update",
+        "params": { "sessionId": session_id, "update": { "sessionUpdate": "agent_message_chunk", "content": { "type": "text", "text": text } } }
+    })
+}
+
+fn permission_request(session_id: &str, id: &str) -> serde_json::Value {
+    serde_json::json!({
+        "jsonrpc": "2.0", "id": id,
+        "method": "session/request_permission",
+        "params": { "sessionId": session_id, "options": [
+            { "optionId": "allow-once", "name": "Allow", "kind": "allow_once" } ],
+        "toolCall": { "toolCallId": "t", "title": "write" } }
+    })
+}
+
+fn mock_transport(
+    frames: Vec<serde_json::Value>,
+) -> std::sync::Arc<buran_tui::transport::HttpAcpTransport> {
+    let mock = hclient::mock::MockTransport::new();
+    mock.push_response_frames(sse(frames.into_iter().map(data).collect()));
+    mock.push_response(accepted());
+    std::sync::Arc::new(buran_tui::transport::HttpAcpTransport::with_client(
+        hclient::Client::builder(mock).build().unwrap(),
+        "http://127.0.0.1:1".to_string(),
+        "conn-mock".to_string(),
+    ))
+}
+
+/// One session whose conn stream carries session/new, one text chunk, and
+/// the prompt turn-end marker (the prompt POST's SSE batch).
+fn streaming_manager() -> SessionManager {
+    let mock = hclient::mock::MockTransport::new();
+    mock.push_response_frames(sse(vec![
+        data(session_new_response("sess-stream")),
+        data(text_chunk("sess-stream", "hello")),
+    ]));
+    mock.push_response(accepted());
+    // Prompt batch: text + the turn's JSON-RPC response (stopReason).
+    mock.push_response_frames(sse(vec![
+        data(text_chunk("sess-stream", "more")),
+        data(serde_json::json!({
+            "jsonrpc": "2.0", "id": 2, "result": { "stopReason": "end_turn" }
+        })),
+    ]));
+    mock.push_response(accepted());
+    let transport = std::sync::Arc::new(buran_tui::transport::HttpAcpTransport::with_client(
+        hclient::Client::builder(mock).build().unwrap(),
+        "http://127.0.0.1:1".to_string(),
+        "conn-mock".to_string(),
+    ));
+    SessionManager::with_transports(vec![transport])
+}
+
+/// One session that asks a permission question right after session/new.
+fn questioning_manager() -> SessionManager {
+    let transport = mock_transport(vec![
+        session_new_response("sess-q"),
+        permission_request("sess-q", "p1"),
+    ]);
+    SessionManager::with_transports(vec![transport])
+}
+
+/// Drains events with a per-event timeout (the mock streams close after
+/// their batch; a closed stream produces no event, so an unbounded loop
+/// would hang).
+async fn pump(manager: &mut SessionManager, budget_ms: u64) {
+    let deadline = tokio::time::Instant::now() + Duration::from_millis(budget_ms);
+    loop {
+        match tokio::time::timeout_at(deadline, manager.poll_event()).await {
+            Ok(Some(_)) => continue,
+            _ => break,
+        }
+    }
+}
+
+#[tokio::test]
+async fn client_events_fill_the_focused_slots_view() {
+    let mut manager = streaming_manager();
+    manager
+        .start_session(PathBuf::from("/p/stream"), None)
+        .await
+        .unwrap();
+    manager.set_focused(Some(0));
+    pump(&mut manager, 2000).await;
+    let view = manager.slot_view(0).expect("view exists");
+    assert!(
+        !view.entries.is_empty(),
+        "text chunk must land in the slot view"
+    );
+}
+
+#[tokio::test]
+async fn background_question_badges_overview_and_modals_only_when_focused() {
+    let mut manager = questioning_manager();
+    manager
+        .start_session(PathBuf::from("/p/q"), None)
+        .await
+        .unwrap();
+    // Focus is elsewhere (None): the question must park in ITS slot's App
+    // only, and Overview still badges AwaitingPermission.
+    pump(&mut manager, 2000).await;
+    let view = manager.slot_view(0).expect("view");
+    assert!(
+        view.question.is_some(),
+        "the question parks in its OWN slot's app"
+    );
+    assert_eq!(
+        manager.entries()[0].status,
+        SessionStatus::AwaitingPermission,
+        "overview still badges AwaitingPermission"
+    );
+    // Offscreen Overview render must not draw the modal (the modal lives
+    // in the slot's App; Overview never touches slot views).
+    let mut terminal = Terminal::new(TestBackend::new(100, 30)).unwrap();
+    terminal
+        .draw(|frame| {
+            let entries = manager.entries();
+            let groups = manager.groups_by_project();
+            let rows = buran_tui::overview::layout_overview(&entries, &groups, &Default::default());
+            buran_tui::overview::render_overview(frame, frame.area(), &rows, 0, ".");
+        })
+        .unwrap();
+    let screen = format!("{:?}", terminal.backend());
+    assert!(
+        !screen.contains("write"),
+        "the modal text must not render on Overview: {screen}"
+    );
+}
+
+#[tokio::test]
+async fn turn_ended_clears_only_own_slot_streaming() {
+    let mut manager = streaming_manager();
+    manager
+        .start_session(PathBuf::from("/p/stream"), None)
+        .await
+        .unwrap();
+    manager.set_focused(Some(0));
+    // First batch: session/new + one chunk (streaming via the Client arm).
+    pump(&mut manager, 2000).await;
+    assert!(
+        manager.slot_view(0).unwrap().streaming,
+        "a client event marks the slot view streaming"
+    );
+    // The prompt starts a second turn; its end marker arrives in batch 2.
+    manager.prompt(0, "go");
+    pump(&mut manager, 2000).await;
+    assert!(
+        !manager.slot_view(0).unwrap().streaming,
+        "TurnEnded clears only the owning slot's streaming"
+    );
+}
+
+#[tokio::test]
+async fn killed_slot_events_do_not_touch_survivor_view() {
+    // Two sessions; the first streams, the second stays quiet. Kill
+    // session 0; its late events must not land in slot 0's (now session
+    // 1's) view.
+    let m0 = hclient::mock::MockTransport::new();
+    m0.push_response_frames(sse(vec![
+        data(session_new_response("sess-victim")),
+        data(text_chunk("sess-victim", "victim text")),
+    ]));
+    m0.push_response(accepted());
+    // A late turn-end marker, pushed AFTER the kill (the actor task may
+    // still be draining): it must be dropped by the manager, not land on
+    // the survivor.
+    m0.push_response_frames(sse(vec![data(serde_json::json!({
+        "jsonrpc": "2.0", "id": 2, "result": { "stopReason": "end_turn" }
+    }))]));
+    m0.push_response(accepted());
+
+    let m1 = hclient::mock::MockTransport::new();
+    m1.push_response_frames(sse(vec![data(session_new_response("sess-survivor"))]));
+    m1.push_response(accepted());
+
+    let mk = |m: hclient::mock::MockTransport| {
+        std::sync::Arc::new(buran_tui::transport::HttpAcpTransport::with_client(
+            hclient::Client::builder(m).build().unwrap(),
+            "http://127.0.0.1:1".to_string(),
+            "conn-x".to_string(),
+        ))
+    };
+    // LIFO pop: start order 0 -> m1 first pushed? transports.pop() takes
+    // the LAST element for session 0, so survivor first, victim second.
+    let mut manager = SessionManager::with_transports(vec![mk(m1), mk(m0)]);
+    manager
+        .start_session(PathBuf::from("/p/victim"), None)
+        .await
+        .unwrap();
+    manager
+        .start_session(PathBuf::from("/p/survivor"), None)
+        .await
+        .unwrap();
+    manager.set_focused(Some(0));
+    pump(&mut manager, 2000).await;
+    assert!(
+        manager.slot_view(0).unwrap().streaming,
+        "victim view streamed before the kill"
+    );
+
+    manager.kill(0).await;
+    // The survivor now sits at index 0. Drain any late victim events.
+    pump(&mut manager, 500).await;
+    let view = manager.slot_view(0).expect("survivor view exists");
+    assert!(
+        view.entries.is_empty(),
+        "victim's late events must not land in the survivor's view: {:?}",
+        view.entries
+    );
+    assert!(
+        !view.streaming,
+        "victim's late events must not flip the survivor's streaming"
+    );
+}
+
+/// The highest valid cursor: the last visible row of the Overview.
 
 /// The workspace-built hub binary.
 fn hub_binary() -> String {

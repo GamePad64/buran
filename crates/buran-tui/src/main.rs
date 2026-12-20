@@ -92,7 +92,7 @@ async fn main() -> anyhow::Result<()> {
 
     let mut terminal = setup_terminal().context("failed to enter TUI mode")?;
     let result = if cli.multi {
-        buran_tui::multi::run_multi(&mut terminal, &cli.agent).await
+        buran_tui::multi::run_multi(&mut terminal, &cli.agent, &theme).await
     } else {
         run_app(
             &mut terminal,

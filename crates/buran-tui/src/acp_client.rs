@@ -42,7 +42,7 @@ pub(crate) type ReplySink = mpsc::Sender<(i64, serde_json::Value, Answer)>;
 /// until the user answers; `answer` forwards the choice to the client's
 /// reply task, which sends `_buran/permissionReply` on the shared
 /// connection.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct PermissionQuestion {
     /// Hub-wide request id — the `_buran/permissionReply` correlation key.
     request_id: i64,
@@ -111,7 +111,7 @@ impl PermissionQuestion {
 /// One UI event: assistant text, replayed user text, or a permission
 /// question. The UI is a plain `select!` over this stream, key events,
 /// and the turn handle.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ClientEvent {
     /// Assistant message text.
     Text(String),

@@ -23,7 +23,8 @@ use crate::manager::{SessionManager, SessionStatus};
 use crate::overview::{
     RowKind, TabBar, TabInfo, TabKind, layout_overview, render_overview, render_tab_bar,
 };
-use crate::session_actor::ActorEvent;
+use crate::ui::{self, App, Msg};
+use ratcn::runtime::Ratcn;
 
 /// Which screen the user is on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,15 +38,14 @@ enum MultiStep {
     Continue,
 }
 
-/// Everything view-side the loop owns. Sessions' data lives in the
-/// manager; this is cursor + screen + view buffers only.
+/// Everything view-side the loop owns. Sessions' rich views (transcript,
+/// input, question) live in the manager's slots; this is cursor + screen +
+/// overlays only. One ratcn runtime is shared: only the focused slot is
+/// interactive at a time, so it borrows the runtime while focused.
 struct MultiApp {
     screen: Screen,
     cursor: usize,
     collapsed: HashSet<PathBuf>,
-    /// Background transcripts: text buffered while the user is on
-    /// another screen. `Screen::Session(i)` renders from here.
-    transcripts: std::collections::HashMap<usize, Vec<String>>,
     /// `n` overlay while open.
     new_overlay: Option<NewOverlay>,
     /// A submitted (cwd, prompt) waiting for the loop to start it —
@@ -57,9 +57,6 @@ struct MultiApp {
     rename_input: Option<RenameInput>,
     /// A confirmed kill deferred to the loop (async).
     pending_kill: Option<usize>,
-    /// The Session view's single-line input (the focused session's
-    /// prompt). Cleared on submit.
-    input: String,
 }
 
 /// The `n` overlay: project path + optional initial prompt.
@@ -129,6 +126,7 @@ impl NewOverlay {
 pub async fn run_multi(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
     agent_command: &str,
+    theme: &ratcn::Theme,
 ) -> anyhow::Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     let hub = HubProcess::spawn(agent_command, &home).await?;
@@ -138,14 +136,15 @@ pub async fn run_multi(
         screen: Screen::Overview,
         cursor: 0,
         collapsed: HashSet::new(),
-        transcripts: Default::default(),
         new_overlay: None,
         pending_start: None,
         confirm_kill: None,
         rename_input: None,
         pending_kill: None,
-        input: String::new(),
     };
+    // The ratcn component runtime is shared by the focused session's rich
+    // view (one interactive view at a time); the theme renders it.
+    let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
     let (key_tx, mut key_rx) = mpsc::channel::<Event>(32);
     spawn_key_reader(key_tx);
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
@@ -192,7 +191,9 @@ pub async fn run_multi(
                     Screen::Overview => {
                         render_overview(frame, body, &rows, app.cursor, &cwd.to_string_lossy())
                     }
-                    Screen::Session(i) => render_session_view(frame, body, &manager, i, &app),
+                    Screen::Session(i) => {
+                        render_session_view(frame, &mut manager, i, &mut ratcn, theme)
+                    }
                 }
                 if let Some(draft) = &app.new_overlay {
                     render_new_overlay(frame, frame.area(), draft);
@@ -214,25 +215,9 @@ pub async fn run_multi(
         }
         if let Some(i) = app.pending_kill.take() {
             manager.kill(i).await;
-            // Indexes shifted below `i`: re-key the view buffers so no
-            // session renders a dead neighbour's transcript (review
-            // finding #4). Stale events for killed indexes are dropped
-            // by the manager.
-            let rekeyed: std::collections::HashMap<usize, Vec<String>> = app
-                .transcripts
-                .drain()
-                .filter_map(|(k, v)| {
-                    let nk = if k == i {
-                        None
-                    } else if k > i {
-                        Some(k - 1)
-                    } else {
-                        Some(k)
-                    };
-                    nk.map(|k| (k, v))
-                })
-                .collect();
-            app.transcripts = rekeyed;
+            // The killed slot's view dies with it (views live in the
+            // slots); stale events for the killed index are dropped by
+            // the manager's skip loop.
             // The cursor may point past the (shorter) list now.
             app.cursor = app.cursor.saturating_sub(1);
         }
@@ -252,34 +237,36 @@ pub async fn run_multi(
                         }
                         MultiStep::Continue
                     } else if let Screen::Session(i) = app.screen {
-                        // Session view: the input line owns typing; Enter
-                        // submits the turn, Esc/F2 still leave.
-                        match key.code {
-                            KeyCode::Esc => {
-                                app.screen = Screen::Overview;
-                                MultiStep::Continue
-                            }
-                            KeyCode::F(2) => {
-                                app.screen = Screen::Overview;
-                                MultiStep::Continue
-                            }
-                            KeyCode::Enter => {
-                                let text = std::mem::take(&mut app.input);
-                                if !text.is_empty() {
-                                    manager.prompt(i, &text);
+                        // Esc during a live turn cancels it (the rich
+                        // view's can_cancel mirrors single mode's rule:
+                        // the modal/picker Esc is consumed inside
+                        // App::on_key first).
+                        let cancel = key.code == KeyCode::Esc
+                            && manager
+                                .slot_view(i)
+                                .map(|v| v.can_cancel())
+                                .unwrap_or(false);
+                        if cancel {
+                            manager.cancel(i);
+                        } else if key.code == KeyCode::Esc || key.code == KeyCode::F(2) {
+                            // Plain Esc (no live turn) or F2 leaves to
+                            // Overview.
+                            app.screen = Screen::Overview;
+                        } else {
+                            // The rich view owns the keyboard: editing runs
+                            // through the shared ratcn runtime; Enter
+                            // submits the turn.
+                            if let Some(ui::Action::Submit(line)) = manager
+                                .slot_view_mut(i)
+                                .map(|v| v.on_key(&mut ratcn, key))
+                            {
+                                manager.prompt(i, &line);
+                                if let Some(v) = manager.slot_view_mut(i) {
+                                    v.clear_input();
                                 }
-                                MultiStep::Continue
                             }
-                            KeyCode::Backspace => {
-                                app.input.pop();
-                                MultiStep::Continue
-                            }
-                            KeyCode::Char(c) => {
-                                app.input.push(c);
-                                MultiStep::Continue
-                            }
-                            _ => MultiStep::Continue,
                         }
+                        MultiStep::Continue
                     } else {
                         on_key(&mut app, &mut manager, key)
                     }
@@ -288,10 +275,8 @@ pub async fn run_multi(
                 None => MultiStep::Quit,
             },
             tagged = manager.poll_event() => match tagged {
-                Some((index, ActorEvent::Client(evt))) => {
-                    ingest_client_event(&mut app, index, evt);
-                    MultiStep::Continue
-                }
+                // Client events land in their slot's view inside
+                // `poll_event` itself; the loop just redraws.
                 Some(_) => MultiStep::Continue,
                 None => MultiStep::Quit,
             },
@@ -306,57 +291,17 @@ pub async fn run_multi(
     Ok(())
 }
 
-/// Session screen: buffered transcript (background text included) plus
-/// a status line. Input wiring lands in Task 8.
+/// Session screen: the slot's rich view (transcript, input, question
+/// modal) through the same `ui::draw` the single loop uses.
 fn render_session_view(
     frame: &mut ratatui::Frame,
-    area: ratatui::layout::Rect,
-    manager: &SessionManager,
+    manager: &mut SessionManager,
     index: usize,
-    app: &MultiApp,
+    ratcn: &mut Ratcn<App, Msg>,
+    theme: &ratcn::Theme,
 ) {
-    let entries = manager.entries();
-    let Some(entry) = entries.get(index) else {
-        return;
-    };
-    let title = entry.title.clone().unwrap_or_else(|| "(starting)".into());
-    let mut lines = vec![ratatui::text::Line::from(format!("── {title} ──"))];
-    if let Some(buf) = app.transcripts.get(&index) {
-        for chunk in buf {
-            for l in chunk.lines() {
-                lines.push(ratatui::text::Line::from(l.to_string()));
-            }
-        }
-    }
-    lines.push(ratatui::text::Line::from(""));
-    let status_line = match &entry.status {
-        SessionStatus::AwaitingPermission => "⏸ permission pending — Enter reviews it",
-        SessionStatus::TurnDone => "✓ turn done",
-        _ => "",
-    };
-    if !status_line.is_empty() {
-        lines.push(ratatui::text::Line::from(status_line));
-    }
-    frame.render_widget(ratatui::widgets::Paragraph::new(lines), area);
-    // Input line pinned to the bottom row: type a prompt, Enter sends.
-    let input_area = ratatui::layout::Rect {
-        y: area.bottom().saturating_sub(1),
-        height: 1,
-        ..area
-    };
-    frame.render_widget(
-        ratatui::widgets::Paragraph::new(format!("❯ {}", app.input)),
-        input_area,
-    );
-}
-
-/// Ingests one client event: text buffers to the per-session transcript.
-/// A Question never opens a modal here — the manager's AwaitingPermission
-/// badge + the Enter-to-review path carry it (Review Focus #2).
-fn ingest_client_event(app: &mut MultiApp, index: usize, evt: crate::acp_client::ClientEvent) {
-    use crate::acp_client::ClientEvent;
-    if let ClientEvent::Text(t) = evt {
-        app.transcripts.entry(index).or_default().push(t);
+    if let Some(view) = manager.slot_view_mut(index) {
+        ui::draw(frame, view, ratcn, theme);
     }
 }
 
