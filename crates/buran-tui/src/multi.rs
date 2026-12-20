@@ -125,11 +125,11 @@ impl NewOverlay {
 
 pub async fn run_multi(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    agent_command: &str,
+    cli: &crate::cli::Cli,
     theme: &ratcn::Theme,
 ) -> anyhow::Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
-    let hub = HubProcess::spawn(agent_command, &home).await?;
+    let hub = HubProcess::spawn(&cli.agent, &home).await?;
     let base = hub.base_url();
     let mut manager = SessionManager::new(hub).await?;
     let mut app = MultiApp {
