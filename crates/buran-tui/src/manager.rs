@@ -173,6 +173,15 @@ impl SessionManager {
         }
     }
 
+    /// Test seam: an attach-mode manager (socket recorded, no HTTP base)
+    /// with pre-built (mock) transports — pins the attach-mode Error
+    /// wording without a live hub.
+    pub fn attach_sockets(sockets: Vec<std::path::PathBuf>) -> Self {
+        let mut manager = Self::with_transports(Vec::new());
+        manager.attached_socket = sockets.first().cloned();
+        manager
+    }
+
     /// Test seam: manage sessions over pre-built (mock) transports.
     pub fn with_transports(transports: Vec<Arc<HttpAcpTransport>>) -> Self {
         let (event_tx, events) = mpsc::channel(256);
@@ -235,12 +244,43 @@ impl SessionManager {
         initial_prompt: Option<String>,
         mode: StartMode,
     ) -> anyhow::Result<()> {
-        let transport = if let Some(t) = self.pending_transports.pop() {
-            t
-        } else if let Some(base) = self.hub_base.clone() {
-            Arc::new(HttpAcpTransport::connect(&base).await?)
-        } else {
-            anyhow::bail!("no transport seam: neither test transports nor a hub base URL");
+        // Transport failures BEFORE any slot exists (attach-mode
+        // limitation, unreachable hub) must still land in an Error row —
+        // never abort the loop or leave a silent empty tab (Review
+        // Focus 4), so they funnel through the same slot-creation path
+        // as actor-level `start` failures below.
+        let transport: anyhow::Result<Arc<HttpAcpTransport>> =
+            if let Some(t) = self.pending_transports.pop() {
+                Ok(t)
+            } else {
+                match self.hub_base.clone() {
+                    Some(base) => HttpAcpTransport::connect(&base).await.map(Arc::new),
+                    None if self.attached_socket.is_some() => Err(anyhow::anyhow!(
+                        "attach mode cannot open new or resumed sessions yet: an external hub \
+                         speaks the socket dialect, not ACP-over-HTTP; run the TUI without \
+                         --hub to spawn an HTTP hub"
+                    )),
+                    None => Err(anyhow::anyhow!(
+                        "no transport seam: neither test transports nor a hub base URL"
+                    )),
+                }
+            };
+        let transport = match transport {
+            Ok(t) => t,
+            Err(e) => {
+                self.slots.push(SessionSlot {
+                    entry: SessionEntry {
+                        id: None,
+                        title: None,
+                        cwd: cwd.clone(),
+                        status: SessionStatus::Error(format!("{e:#}")),
+                    },
+                    handle: None,
+                    view: view_app(&cwd),
+                    generation: next_generation(),
+                });
+                return Ok(());
+            }
         };
         let index = self.slots.len();
         // The slot's identity is stamped here and captured by the tag

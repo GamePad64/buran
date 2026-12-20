@@ -115,3 +115,23 @@ async fn successful_load_replays_user_turns_into_the_view() {
         "the loaded id becomes the slot's session id"
     );
 }
+
+#[tokio::test]
+async fn attach_mode_without_http_base_errors_with_actionable_wording() {
+    // Attach mode (`--hub`): no hub_base, an attached socket only. The
+    // Error row must name the limitation and the user's way out — not
+    // developer jargon about transport seams.
+    let mut manager = SessionManager::attach_sockets(vec![std::path::PathBuf::from("/tmp/x.sock")]);
+    manager
+        .load_session("x", PathBuf::from("/p"))
+        .await
+        .expect("slot created");
+    let entries = manager.entries();
+    assert!(
+        matches!(&entries[0].status, SessionStatus::Error(msg)
+            if msg.contains("attach mode cannot open new or resumed sessions yet")
+                && msg.contains("without --hub")),
+        "attach-mode wording must be user-actionable: {:?}",
+        entries[0].status
+    );
+}

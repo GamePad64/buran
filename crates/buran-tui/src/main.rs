@@ -40,6 +40,20 @@ async fn main() -> anyhow::Result<()> {
             .map_err(|e| anyhow::anyhow!("failed to resolve [tui] theme: {e}"))?
     };
 
+    // Attach-mode caveat, surfaced BEFORE the terminal is taken (stderr
+    // after setup would be hidden behind the alternate screen): with
+    // `--hub`, new/resumed sessions cannot open yet — the external hub
+    // speaks the socket dialect, not ACP-over-HTTP. The TUI still starts
+    // (the Overview renders, the hub catalog is reachable for listing);
+    // this names the loss instead of a surprise Error tab later.
+    if cli.hub.is_some() && (cli.resume.is_some() || cli.fork.is_some()) {
+        eprintln!(
+            "warning: --hub attach mode cannot open new or resumed sessions yet: an external \
+             hub speaks the socket dialect, not ACP-over-HTTP; the session tab will show the \
+             attach limitation. Run without --hub to spawn an HTTP hub."
+        );
+    }
+
     let mut terminal = setup_terminal().context("failed to enter TUI mode")?;
     let result = buran_tui::multi::run_multi(&mut terminal, &cli, &theme).await;
     restore_terminal(&mut terminal)?;

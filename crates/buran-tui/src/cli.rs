@@ -12,6 +12,9 @@ use clap::Parser;
 pub struct Cli {
     /// Hub socket path override. Given: attach to that hub instead of
     /// spawning one.
+    ///
+    /// Note: attach mode cannot open new/resumed sessions yet (external
+    /// hubs speak the socket dialect, not HTTP).
     #[arg(long)]
     pub hub: Option<std::path::PathBuf>,
     /// Resume a stored session: an id, or "latest"; bare `--resume`

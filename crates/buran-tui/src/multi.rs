@@ -11,6 +11,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::time::Duration;
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -191,6 +192,15 @@ pub async fn run_multi(
         manager.load_session(&id, cwd.clone()).await?;
         manager.set_focused(Some(0));
         manager.rename(0, title);
+        // Drain the load replay BEFORE the fork note, so the loss note
+        // reads after the history, not interleaved above it. Bounded:
+        // the replay is a handful of notifications on the slot's stream.
+        for _ in 0..50 {
+            match tokio::time::timeout(Duration::from_millis(100), manager.poll_event()).await {
+                Ok(Some(_)) => continue,
+                _ => break,
+            }
+        }
         if cli.fork.is_some()
             && let Some(view) = manager.slot_view_mut(0)
         {
