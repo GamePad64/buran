@@ -157,6 +157,23 @@ impl HubState {
                 let entry = match registry.get(&session_id).await {
                     Some(entry) => entry,
                     None => {
+                        // The id may be a LIVE hub child's transcript id
+                        // (its registry entry is keyed by the hub id, not
+                        // this id): a hit with a live link means the mux's
+                        // own already-live gate never fired (it keys on the
+                        // load argument). Mirror its error rather than
+                        // double-spawning a second child on the transcript.
+                        if registry
+                            .list()
+                            .await
+                            .iter()
+                            .any(|e| {
+                                e.store_id.as_deref() == Some(session_id.as_str())
+                                    && e.state == crate::registry::SessionState::Live
+                            })
+                        {
+                            return Err(format!("session '{session_id}' is already live"));
+                        }
                         let head = buran_core::store::Store::new(&store_root)
                             .head(&session_id)
                             .map_err(|_| {
@@ -173,10 +190,6 @@ impl HubState {
                         }
                     }
                 };
-                // Record the synthesized entry: the load dispatch (and the
-                // listing) reads the registry to mirror Dead → Live after
-                // a successful resurrect.
-                registry.upsert(entry.clone()).await;
                 // Liveness authority is the mux's `agents` map (it holds
                 // the live ACP connection; the registry entry is the
                 // listing mirror). A load on a session with a live link
@@ -194,7 +207,7 @@ impl HubState {
                         "session '{session_id}' has no recorded transcript id; its agent died before answering session/new"
                     )
                 })?;
-                let mut entry_for_spawn = entry;
+                let mut entry_for_spawn = entry.clone();
                 entry_for_spawn.id = resume;
                 let spawned = crate::agent::spawn_process(
                     &entry_for_spawn,
@@ -210,6 +223,15 @@ impl HubState {
                 .await;
                 match spawned {
                     Ok(link) => {
+                        // Record the synthesized entry ONLY on a successful
+                        // spawn: the load dispatch (and the listing) reads
+                        // the registry to mirror Dead → Live, and a failed
+                        // resurrect must not leave a stale Dead row keyed by
+                        // a transcript id no hub child owns. The ORIGINAL
+                        // entry (hub id intact) is what gets stored — for
+                        // registry-backed loads the entry is already there,
+                        // and the dispatch's mirror upsert rewrites Live.
+                        registry.upsert(entry).await;
                         // The spawner cannot reach the mux (it is inside
                         // the loader closure the mux owns); attachment
                         // happens in `SessionMux::load` after the loader

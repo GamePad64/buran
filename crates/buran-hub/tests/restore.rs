@@ -427,6 +427,91 @@ fn load_on_corrupt_transcript_fails_loudly() {
     drop(hub);
 }
 
+/// Fix round 1 (Task 6 review): loading a LIVE hub child by its
+/// TRANSCRIPT id must not double-spawn. The mux's already-live gate keys
+/// on the load argument (hub id); the transcript id falls to the loader,
+/// which must recognize the live child through the registry's store_id
+/// and refuse with the mux's already-live error.
+#[test]
+#[cfg(target_os = "linux")]
+fn load_by_live_child_transcript_id_is_rejected() {
+    let home = tempfile::tempdir().unwrap();
+    let cwd = tempfile::tempdir().unwrap();
+    let hub_home = home.path().join("hub-home");
+    std::fs::create_dir_all(&hub_home).unwrap();
+    let envs = agent_env(&hub_home);
+
+    let socket = home.path().join("hub.sock");
+    let hub = Rpc::spawn(
+        env!("CARGO_BIN_EXE_buran-hub"),
+        &["serve", "--socket", socket.to_str().unwrap()],
+        &envs,
+    );
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !socket.exists() {
+        assert!(Instant::now() < deadline, "hub socket never appeared");
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let mut client = Rpc::spawn(
+        env!("CARGO_BIN_EXE_buran-hub"),
+        &["attach", "--socket", socket.to_str().unwrap()],
+        &envs,
+    );
+
+    // A LIVE hub child: session/new spawns it and its transcript lands
+    // in the store (the transcript id is stamped into the registry as
+    // store_id). Wait for the file — it IS the id under test.
+    let session_id = new_session(&mut client, cwd.path(), 1);
+    let store_dir = hub_home.join(".local/state/buran/sessions");
+    let transcript_id = loop {
+        let entries = std::fs::read_dir(&store_dir)
+            .expect("store dir exists once the child created its transcript")
+            .filter_map(|e| e.ok())
+            .find(|e| e.file_name().to_string_lossy().ends_with(".atif-e.jsonl"));
+        if let Some(entry) = entries {
+            break entry
+                .file_name()
+                .to_string_lossy()
+                .trim_end_matches(".atif-e.jsonl")
+                .to_string();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "live child never wrote a transcript"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    assert_ne!(transcript_id, session_id, "hub id vs ATIF id differ");
+
+    // Load by the CHILD'S transcript id: the child is live, so this must
+    // be refused with the already-live error, not spawn a second child.
+    let reply = load(&mut client, &transcript_id, 2);
+    let text = serde_json::to_string(&reply).unwrap();
+    assert!(
+        text.contains("already live"),
+        "load by a live child's transcript id must be rejected: {reply}"
+    );
+
+    // Exactly ONE registry row backs the child (no stale synthesized
+    // row keyed by the transcript id).
+    let reply = client.request(
+        3,
+        r#"{"jsonrpc":"2.0","id":3,"method":"_buran/hubListSessions","params":null}"#,
+    );
+    let rows: Vec<&serde_json::Value> = reply["result"]["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| {
+            s["hub_id"] == serde_json::json!(session_id)
+                || s["hub_id"] == serde_json::json!(transcript_id)
+        })
+        .collect();
+    assert_eq!(rows.len(), 1, "exactly one row for the child: {rows:?}");
+
+    drop(hub);
+}
+
 /// Resurrect after a hub restart (Task 6 / ADR 0020): a transcript on
 /// disk whose registry entry is GONE must still load by its ATIF id —
 /// the loader synthesizes a registry entry from the store head and takes
