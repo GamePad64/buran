@@ -82,6 +82,18 @@ convenience):
   the release ships it only linked into the monolith via `buran tool
   shell`.
 
+### Tools and skills stay outside the agent by construction
+
+- Tools are MCP children (tier-3 fallback: the bundled `buran tool
+  shell`; the recommended tier-1/2 broker is act-toolserver via the
+  `acts` stdio client — ADR 0023). The agent binary contains no tool
+  code either way; the isolation story is unaffected by packaging.
+- Skills are data on disk (`~/.agents/skills`, `<project>/.agents/
+  skills`) read by the agent directly; no skill server until skills
+  become live (remote sources, secrets, cross-agent sharing — see the
+  native-skill-tool design). Extracting one now would be cost without
+  an isolation contract (skills are text, not code execution).
+
 ### Release matrix
 
 - Standard archive per target: `buran` + `buran-agent` (+ `bu` symlink
