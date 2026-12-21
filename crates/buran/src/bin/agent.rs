@@ -1,65 +1,32 @@
 //! The thin agent main (ADR 0022): serve/doctor/subagents/mcp/sessions
-//! dispatch only. Builds with `--no-default-features` — it must not
-//! pull any client-side dep (the `client-full` feature stays off). The
-//! monolith `buran` binary lives in `bin/buran.rs`.
+//! dispatch only, via the shared `cli::dispatch_command` (same lib code
+//! as the monolith — one dispatch, no drift). Builds with
+//! `--no-default-features` — it must not pull any client-side dep (the
+//! `client-full` feature stays off). The monolith `buran` binary lives
+//! in `bin/buran.rs`.
 
-use buran::cli::{Cli, Command, McpCommand, SessionsCommand};
+use buran::cli::{Cli, DefaultChoice, dispatch_command, dispatch_default};
 use clap::Parser;
+use std::io::IsTerminal;
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
-    match cli.command.unwrap_or(Command::Serve {
-        resume: None,
-        fork: None,
-        listen: None,
-        subagent: false,
-        subagent_of: None,
-        subagent_provider: None,
-    }) {
-        Command::Serve {
-            resume,
-            fork,
-            listen,
-            subagent,
-            subagent_of,
-            subagent_provider,
-        } => buran::run::serve(
-            resume,
-            fork,
-            listen,
-            subagent,
-            subagent_of,
-            subagent_provider,
-        ),
-        Command::Doctor { add_act } => {
-            if add_act {
-                buran::run::doctor_add_act()?;
+    match cli.command {
+        Some(cmd) => dispatch_command(cmd),
+        // Default (no subcommand) mirrors the monolith: a piped caller
+        // gets the attach stub (Task 4); a terminal pair has no business
+        // on the thin agent — the monolith owns the TUI.
+        None => match dispatch_default(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        ) {
+            DefaultChoice::Attach => {
+                eprintln!("attach: wired in task 4");
+                std::process::exit(1);
             }
-            let rt = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            rt.block_on(buran::run::doctor())
-        }
-        Command::Subagents => {
-            let project = std::env::current_dir().ok();
-            let config =
-                buran_core::config::Config::load(project.as_deref(), |v| std::env::var(v).ok())
-                    .map_err(|e| anyhow::anyhow!("{e}"))?;
-            buran::subagents::run(config)
-        }
-        Command::Mcp { cmd } => match cmd {
-            McpCommand::List => buran::run::mcp_list(),
-        },
-        Command::Sessions { cmd } => match cmd {
-            SessionsCommand::List => buran::run::sessions_list(),
-            SessionsCommand::Rm { id } => buran::run::sessions_rm(&id),
-            SessionsCommand::Export { id, out } => {
-                buran::run::sessions_export(&id, out.map(std::path::PathBuf::from))
+            DefaultChoice::Tui => {
+                anyhow::bail!("tui: this binary is the thin agent; run `buran tui`")
             }
         },
-        // The monolith-only subcommands are parsed by the shared grammar
-        // but dispatched over in `bin/buran.rs`; the thin agent binary
-        // must reject them loudly, not silently do nothing.
-        Command::Tui(_) => anyhow::bail!("tui: this binary is the thin agent; run `buran tui`"),
     }
 }

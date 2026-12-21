@@ -3,6 +3,8 @@
 
 use clap::{Parser, Subcommand};
 
+use crate as buran;
+
 #[derive(Parser, Debug)]
 #[command(
     name = "buran",
@@ -16,44 +18,11 @@ pub struct Cli {
 
 #[derive(Subcommand, Debug)]
 pub enum Command {
-    /// Run the headless ACP agent server on stdio (default)
-    Serve {
-        /// Resume a stored session: an id, or "latest". Bare `--resume`
-        /// means "latest".
-        #[arg(
-            long,
-            default_missing_value = "latest",
-            require_equals = false,
-            num_args = 0..=1
-        )]
-        resume: Option<String>,
-        /// Fork a stored session (copy-on-start) and resume the fork.
-        /// Conflicts with `--resume` (they are two spellings of "which
-        /// conversation to attach to").
-        #[arg(long, conflicts_with = "resume")]
-        fork: Option<String>,
-        /// Serve ACP over HTTP/1.1 + WebSocket on this address instead
-        /// of stdio (ADR 0010): `--listen 127.0.0.1:8080`. Bind is the
-        /// caller's business: loopback by default, a reverse proxy owns
-        /// TLS/auth beyond it. Without the flag, stdio.
-        #[arg(long)]
-        listen: Option<std::net::SocketAddr>,
-        /// Marks this server as a SUBAGENT (ADR 0011): the `subagents`
-        /// MCP entry is filtered from the config (depth ≤ 2 — a child
-        /// cannot spawn children), and the transcript is marked
-        /// `subagent_of` the parent session. Set by `buran subagents`,
-        /// not by humans.
-        #[arg(long)]
-        subagent: bool,
-        /// Parent session id for `subagent_of` marking (ADR 0011). Set
-        /// by `buran subagents` alongside --subagent, not by humans.
-        #[arg(long)]
-        subagent_of: Option<String>,
-        /// Child provider override from `[subagents].provider` (ADR 0011):
-        /// base_url, model, api_key_env — set by `buran subagents`.
-        #[arg(long)]
-        subagent_provider: Option<String>,
-    },
+    /// Run the headless ACP agent server (requires --acp; bare `serve`
+    /// is deprecated and behaves as --acp with a stderr hint)
+    Serve(ServeArgs),
+    /// Alias of `serve --acp` (ADR 0022): same handler, same flags.
+    Agent(ServeArgs),
     /// Probe config and MCP servers, offer ACT on first run
     Doctor {
         /// Write the ACT filesystem server into the global config.toml
@@ -78,6 +47,50 @@ pub enum Command {
     /// The TUI client (today's `buran-tui` binary, folded into the
     /// monolith by ADR 0022)
     Tui(TuiArgs),
+}
+
+#[derive(clap::Args, Debug)]
+pub struct ServeArgs {
+    /// Dialect flag (required-visible this cycle): `serve --acp` runs
+    /// the headless ACP agent. Bare `serve` is deprecated — it prints a
+    /// stderr hint and then behaves exactly as `--acp`.
+    #[arg(long)]
+    pub acp: bool,
+    /// Resume a stored session: an id, or "latest". Bare `--resume`
+    /// means "latest".
+    #[arg(
+        long,
+        default_missing_value = "latest",
+        require_equals = false,
+        num_args = 0..=1
+    )]
+    pub resume: Option<String>,
+    /// Fork a stored session (copy-on-start) and resume the fork.
+    /// Conflicts with `--resume` (they are two spellings of "which
+    /// conversation to attach to").
+    #[arg(long, conflicts_with = "resume")]
+    pub fork: Option<String>,
+    /// Serve ACP over HTTP/1.1 + WebSocket on this address instead
+    /// of stdio (ADR 0010): `--listen 127.0.0.1:8080`. Bind is the
+    /// caller's business: loopback by default, a reverse proxy owns
+    /// TLS/auth beyond it. Without the flag, stdio.
+    #[arg(long)]
+    pub listen: Option<std::net::SocketAddr>,
+    /// Marks this server as a SUBAGENT (ADR 0011): the `subagents`
+    /// MCP entry is filtered from the config (depth ≤ 2 — a child
+    /// cannot spawn children), and the transcript is marked
+    /// `subagent_of` the parent session. Set by `buran subagents`,
+    /// not by humans.
+    #[arg(long)]
+    pub subagent: bool,
+    /// Parent session id for `subagent_of` marking (ADR 0011). Set
+    /// by `buran subagents` alongside --subagent, not by humans.
+    #[arg(long)]
+    pub subagent_of: Option<String>,
+    /// Child provider override from `[subagents].provider` (ADR 0011):
+    /// base_url, model, api_key_env — set by `buran subagents`.
+    #[arg(long)]
+    pub subagent_provider: Option<String>,
 }
 
 #[derive(clap::Args, Debug)]
@@ -108,6 +121,81 @@ pub struct TuiArgs {
     /// is the `buran-agent` binary.
     #[arg(long, default_value = "buran-agent serve")]
     pub agent: String,
+}
+
+/// Where the no-args default dispatch sends the caller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DefaultChoice {
+    /// Both stdin and stdout are TTYs: run the interactive TUI.
+    Tui,
+    /// At least one stream is piped: run (once wired) the attach path.
+    Attach,
+}
+
+/// Pure decision for the no-args dispatch, pinned by tests because CI
+/// cannot force a real TTY: interactive only when BOTH streams are
+/// terminals — a piped stdout would corrupt a TUI, and piped stdin
+/// means the caller drives the process.
+pub fn dispatch_default(stdin_tty: bool, stdout_tty: bool) -> DefaultChoice {
+    if stdin_tty && stdout_tty {
+        DefaultChoice::Tui
+    } else {
+        DefaultChoice::Attach
+    }
+}
+
+/// Shared dispatch of the agent-side subcommands (serve/doctor/
+/// subagents/mcp/sessions): both binaries run the same lib code, so the
+/// thin `buran-agent` and the monolith cannot drift. Returns `Err(cmd)`
+/// for anything the caller does not handle (monolith-only surfaces like
+/// `tui`).
+pub fn dispatch_command(cmd: Command) -> anyhow::Result<()> {
+    match cmd {
+        Command::Serve(args) | Command::Agent(args) => {
+            if !args.acp {
+                eprintln!(
+                    "note: bare `serve` is deprecated; use `serve --acp` (behaving as --acp)"
+                );
+            }
+            buran::run::serve(
+                args.resume,
+                args.fork,
+                args.listen,
+                args.subagent,
+                args.subagent_of,
+                args.subagent_provider,
+            )
+        }
+        Command::Doctor { add_act } => {
+            if add_act {
+                buran::run::doctor_add_act()?;
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(buran::run::doctor())
+        }
+        Command::Subagents => {
+            let project = std::env::current_dir().ok();
+            let config =
+                buran_core::config::Config::load(project.as_deref(), |v| std::env::var(v).ok())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            buran::subagents::run(config)
+        }
+        Command::Mcp { cmd } => match cmd {
+            buran::cli::McpCommand::List => buran::run::mcp_list(),
+        },
+        Command::Sessions { cmd } => match cmd {
+            buran::cli::SessionsCommand::List => buran::run::sessions_list(),
+            buran::cli::SessionsCommand::Rm { id } => buran::run::sessions_rm(&id),
+            buran::cli::SessionsCommand::Export { id, out } => {
+                buran::run::sessions_export(&id, out.map(std::path::PathBuf::from))
+            }
+        },
+        other => {
+            anyhow::bail!("{other:?}: not an agent-side subcommand (dispatch it in the binary)")
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]

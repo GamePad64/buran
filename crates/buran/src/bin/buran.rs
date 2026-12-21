@@ -1,18 +1,28 @@
 //! The `buran` monolith main (ADR 0022): one binary, every surface as a
-//! subcommand. Task 2 sorts the bin names: this is now `buran`, the
-//! thin agent is `buran-agent`. Wired so far: `tui` (today's
-//! `buran-tui` binary, `client-full`-gated); every other monolith-only
-//! path is a loud "not wired yet" error so nothing silently does
-//! nothing. Default dispatch (TTY detection, serve/attach) is Task 3.
+//! subcommand. The agent-side surfaces (serve/doctor/subagents/mcp/
+//! sessions) dispatch through the shared `cli::dispatch_command` — the
+//! same lib code the thin `buran-agent` runs, so the two binaries cannot
+//! drift. Monolith-only: `tui` and the no-args default dispatch.
 
 #[cfg(feature = "client-full")]
 use anyhow::Context;
-use buran::cli::{Cli, Command};
+use buran::cli::{Cli, Command, DefaultChoice, dispatch_command, dispatch_default};
 use clap::Parser;
+use std::io::IsTerminal;
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        // Explicit subcommands always win over the default dispatch.
+        // Agent-side surfaces share the thin agent's handler.
+        Some(
+            cmd @ (Command::Serve(_)
+            | Command::Agent(_)
+            | Command::Doctor { .. }
+            | Command::Subagents
+            | Command::Mcp { .. }
+            | Command::Sessions { .. }),
+        ) => dispatch_command(cmd),
         #[cfg(feature = "client-full")]
         Some(Command::Tui(args)) => {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -20,50 +30,44 @@ fn main() -> anyhow::Result<()> {
                 .build()?;
             rt.block_on(run_tui(args))
         }
-        #[cfg(feature = "client-full")]
-        Some(cmd) => not_wired_yet(&cmd),
         // Thin build (`--no-default-features`): no client surfaces are
         // compiled in — every command names the binary that handles it.
         #[cfg(not(feature = "client-full"))]
-        Some(cmd) => thin_reject(&cmd),
-        // Default (no subcommand) is `serve` on the thin agent binary;
-        // the monolith's default dispatch (TTY detection, serve/attach)
-        // is Task 3 — fail loudly until it exists.
-        None => anyhow::bail!("default dispatch: wired in task 3 (run a subcommand for now)"),
+        Some(Command::Tui(_)) => {
+            anyhow::bail!("tui: this `buran` binary was built without the client-full feature")
+        }
+        // No args: a real terminal on both streams means a human — TUI;
+        // anything piped means a caller — the attach path (Task 4).
+        None => match dispatch_default(
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        ) {
+            DefaultChoice::Tui => {
+                #[cfg(feature = "client-full")]
+                {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(run_tui(buran::cli::TuiArgs {
+                        hub: None,
+                        resume: None,
+                        fork: None,
+                        agent: "buran-agent serve".to_string(),
+                    }))
+                }
+                #[cfg(not(feature = "client-full"))]
+                {
+                    anyhow::bail!(
+                        "tui: this `buran` binary was built without the client-full feature"
+                    )
+                }
+            }
+            DefaultChoice::Attach => {
+                eprintln!("attach: wired in task 4");
+                std::process::exit(1);
+            }
+        },
     }
-}
-
-/// Names the task that wires the given subcommand, so a caller of a
-/// not-yet-migrated surface gets a pointer instead of silence.
-#[cfg(feature = "client-full")]
-fn not_wired_yet(cmd: &Command) -> anyhow::Result<()> {
-    let name = match cmd {
-        Command::Serve { .. } => "serve",
-        Command::Doctor { .. } => "doctor",
-        Command::Subagents => "subagents",
-        Command::Mcp { .. } => "mcp",
-        Command::Sessions { .. } => "sessions",
-        Command::Tui(_) => unreachable!("tui is dispatched above"),
-    };
-    anyhow::bail!("{name}: wired in task 3 (the thin agent binary still handles it)")
-}
-
-/// The monolith built without `client-full` has no surfaces compiled
-/// in; every command names the binary that actually handles it.
-#[cfg(not(feature = "client-full"))]
-fn thin_reject(cmd: &Command) -> anyhow::Result<()> {
-    let name = match cmd {
-        Command::Serve { .. } => "serve",
-        Command::Doctor { .. } => "doctor",
-        Command::Subagents => "subagents",
-        Command::Mcp { .. } => "mcp",
-        Command::Sessions { .. } => "sessions",
-        Command::Tui(_) => "tui",
-    };
-    anyhow::bail!(
-        "{name}: this `buran` binary was built without the client-full feature; \
-         run `buran-agent` for {name}"
-    )
 }
 
 #[cfg(feature = "client-full")]
@@ -88,8 +92,6 @@ async fn run_tui(args: buran::cli::TuiArgs) -> anyhow::Result<()> {
     // The theme comes from the shared config ([tui] theme, global file
     // with project override). Resolved before the terminal is taken over
     // so a bad theme name fails like any other startup error, on stderr.
-    // Theme resolution lives in the buran-tui lib (Task 2 carry-over):
-    // it was previously duplicated as an orphaned copy in this crate.
     let theme = {
         let cwd = std::env::current_dir().ok();
         let config =
@@ -100,11 +102,7 @@ async fn run_tui(args: buran::cli::TuiArgs) -> anyhow::Result<()> {
     };
 
     // Attach-mode caveat, surfaced BEFORE the terminal is taken (stderr
-    // after setup would be hidden behind the alternate screen): with
-    // `--hub`, new/resumed sessions cannot open yet — the external hub
-    // speaks the socket dialect, not ACP-over-HTTP. The TUI still starts
-    // (the Overview renders, the hub catalog is reachable for listing);
-    // this names the loss instead of a surprise Error tab later.
+    // after setup would be hidden behind the alternate screen).
     if options.hub.is_some() && (options.resume.is_some() || options.fork.is_some()) {
         eprintln!(
             "warning: --hub attach mode cannot open new or resumed sessions yet: an external \
