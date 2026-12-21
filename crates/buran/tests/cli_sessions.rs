@@ -2,12 +2,12 @@
 //! `Store::default_root()`, which reads `$HOME`. The test overrides HOME
 //! for the child binary — the same env-isolation pattern as the
 //! `serve_child_stdout_purity` test (acp_integration.rs), which already
-//! spawns `env!("CARGO_BIN_EXE_buran")`.
+//! spawns `env!("CARGO_BIN_EXE_buran-agent")`.
 
 use std::process::{Command, Stdio};
 
 fn run_buran_with_home(home: &std::path::Path, args: &[&str]) -> String {
-    let out = Command::new(env!("CARGO_BIN_EXE_buran"))
+    let out = Command::new(env!("CARGO_BIN_EXE_buran-agent"))
         .args(args)
         .env("HOME", home)
         .stdin(Stdio::null())
@@ -148,7 +148,7 @@ fn sessions_list_on_empty_store_says_so() {
 #[test]
 fn sessions_rm_unknown_id_fails_with_hint() {
     let home = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_buran"))
+    let out = Command::new(env!("CARGO_BIN_EXE_buran-agent"))
         .args(["sessions", "rm", "01940000-0000-7000-8000-000000000009"])
         .env("HOME", home.path())
         .output()
@@ -170,7 +170,7 @@ fn serve_fork_creates_the_branch_file_then_serves() {
     let home = tempfile::tempdir().unwrap();
     let id = seed_session(home.path());
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_buran"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_buran-agent"))
         .args(["serve", "--fork", id])
         .env("HOME", home.path())
         .stdin(Stdio::null())
@@ -258,7 +258,7 @@ fn serve_resume_unknown_id_fails_fast() {
     // serve --resume with a garbage id must exit with an error naming the
     // list command — before speaking ACP on stdout.
     let home = tempfile::tempdir().unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_buran"))
+    let out = Command::new(env!("CARGO_BIN_EXE_buran-agent"))
         .args(["serve", "--resume", "01940000-0000-7000-8000-000000000009"])
         .env("HOME", home.path())
         .output()

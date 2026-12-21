@@ -331,7 +331,7 @@ fn hub_binary() -> String {
         .ancestors()
         .nth(2)
         .expect("workspace root")
-        .join("target/debug/buran")
+        .join("target/debug/buran-agent")
         .to_str()
         .expect("utf8 path")
         .to_string()

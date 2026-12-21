@@ -85,16 +85,16 @@ async fn wait_health(port: u16) {
     panic!("hub never became healthy");
 }
 
-/// CARGO_BIN_EXE_buran is set only for the binary's own crate, so tests
+/// CARGO_BIN_EXE_buran-agent is set only for the binary's own crate, so tests
 /// here resolve the workspace build: the workspace target dir is three
 /// levels up from the package manifest.
 fn hub_binary() -> String {
-    std::env::var("CARGO_BIN_EXE_buran").unwrap_or_else(|_| {
+    std::env::var("CARGO_BIN_EXE_buran-agent").unwrap_or_else(|_| {
         std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
             .ancestors()
             .nth(2)
             .expect("workspace root")
-            .join("target/debug/buran")
+            .join("target/debug/buran-agent")
             .to_str()
             .expect("utf8 path")
             .to_string()
@@ -105,7 +105,7 @@ fn hub_binary() -> String {
 #[ignore = "spike: needs a built buran binary; run with `cargo test -p buran-tui --test acp_http_spike -- --ignored`"]
 async fn full_acp_round_trip_over_hclient() {
     let port = free_port();
-    // CARGO_BIN_EXE_buran is set only for the binary's own crate, so fall
+    // CARGO_BIN_EXE_buran-agent is set only for the binary's own crate, so fall
     // back through the workspace target dirs: this worktree's first, the
     // main checkout's second (cargo test may build either).
     let hub_bin = hub_binary();

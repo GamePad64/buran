@@ -104,7 +104,9 @@ pub struct TuiArgs {
     #[arg(long, conflicts_with = "resume")]
     pub fork: Option<String>,
     /// Agent command to spawn (multi mode spawns the hub with it).
-    #[arg(long, default_value = "buran serve")]
+    /// Since the binary consolidation (ADR 0022) the ACP serve surface
+    /// is the `buran-agent` binary.
+    #[arg(long, default_value = "buran-agent serve")]
     pub agent: String,
 }
 

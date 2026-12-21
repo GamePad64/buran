@@ -242,7 +242,7 @@ fn buran_bin() -> std::path::PathBuf {
     let candidate = std::path::Path::new(hub_exe)
         .parent()
         .expect("hub exe parent")
-        .join("buran");
+        .join("buran-agent");
     assert!(
         candidate.exists(),
         "buran binary not found at {} (build the workspace first)",

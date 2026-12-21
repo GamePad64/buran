@@ -990,7 +990,7 @@ fn serve_child_stdout_purity() {
     use std::io::Write as _;
     use std::process::{Command, Stdio};
 
-    let bin = env!("CARGO_BIN_EXE_buran");
+    let bin = env!("CARGO_BIN_EXE_buran-agent");
     let mut child = Command::new(bin)
         .arg("serve")
         .env("HOME", "/nonexistent-buran-home")

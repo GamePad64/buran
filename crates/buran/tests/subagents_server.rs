@@ -1,5 +1,5 @@
 //! `buran subagents` server tests: speak MCP-over-stdio to a REAL child
-//! process (`env!("CARGO_BIN_EXE_buran")` + `subagents` subcommand) and
+//! process (`env!("CARGO_BIN_EXE_buran-agent")` + `subagents` subcommand) and
 //! exercise the lifecycle. The spawned GRANDchild (`buran serve
 //! --subagent`) gets an unreachable provider URL — lifecycle (spawn id,
 //! wait status, cap) is testable without an LLM; final-text correctness
@@ -34,7 +34,7 @@ impl McpProc {
     }
 
     fn spawn_home(args: &[&str], home: &std::path::Path, held: tempfile::TempDir) -> Self {
-        let mut child = Command::new(env!("CARGO_BIN_EXE_buran"))
+        let mut child = Command::new(env!("CARGO_BIN_EXE_buran-agent"))
             .args(args)
             .env("HOME", home)
             .stdin(Stdio::piped())

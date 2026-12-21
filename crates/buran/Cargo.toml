@@ -6,15 +6,16 @@ license.workspace = true
 repository.workspace = true
 description = "Lightweight ACP agent harness: one binary, zero built-in tools, everything via MCP"
 
+# The thin agent binary (ADR 0022): serve/doctor/mcp/sessions/subagents
+# only. Builds with --no-default-features; pulls no client-side deps.
+[[bin]]
+name = "buran-agent"
+path = "src/bin/agent.rs"
+
+# The monolith (ADR 0022): every surface as a subcommand. Client-side
+# deps (TUI stack) come in only through the `client-full` feature.
 [[bin]]
 name = "buran"
-path = "src/main.rs"
-
-# The monolith main (ADR 0022). Temporarily named `buran-full` so the
-# existing `buran` bin — and the tests that spawn it — keep the serve
-# behavior until Task 2 sorts the bin names.
-[[bin]]
-name = "buran-full"
 path = "src/bin/buran.rs"
 
 [dependencies]
@@ -46,11 +47,21 @@ toml_edit.workspace = true
 tokio-util.workspace = true
 tracing-appender.workspace = true
 # The monolith's tui subcommand drives buran-tui directly (ADR 0022);
-# the thin agent bin does not touch any of these.
-buran-tui = { path = "../buran-tui" }
-ratatui = "0.30"
-crossterm = "0.29"
-ratcn = { version = "=0.2.0", features = ["crossterm"] }
+# the thin agent bin does not touch any of these. Optional: pulled in
+# only through the `client-full` feature below.
+buran-tui = { path = "../buran-tui", optional = true }
+ratatui = { version = "0.30", optional = true }
+crossterm = { version = "0.29", optional = true }
+ratcn = { version = "=0.2.0", features = ["crossterm"], optional = true }
+
+[features]
+# Default ON so plain `cargo build/test/clippy` in the workspace sees
+# the full monolith (dev UX unchanged); the thin agent bin is the
+# `--no-default-features` path and must carry none of these deps.
+default = ["client-full"]
+# Client-side surfaces of the monolith (ADR 0022): the TUI stack only —
+# hub/webui/shell-mcp are separate crates and stay out of this graph.
+client-full = ["dep:buran-tui", "dep:ratatui", "dep:crossterm", "dep:ratcn"]
 
 [dev-dependencies]
 assert_cmd.workspace = true

@@ -1,6 +1,7 @@
-//! The thin agent main (ADR 0022): today's serve/doctor/subagents/mcp/
-//! sessions dispatch, unchanged. The monolith `buran` binary lives in
-//! `bin/buran.rs`; Task 2 renames this bin to `buran-agent`.
+//! The thin agent main (ADR 0022): serve/doctor/subagents/mcp/sessions
+//! dispatch only. Builds with `--no-default-features` — it must not
+//! pull any client-side dep (the `client-full` feature stays off). The
+//! monolith `buran` binary lives in `bin/buran.rs`.
 
 use buran::cli::{Cli, Command, McpCommand, SessionsCommand};
 use clap::Parser;

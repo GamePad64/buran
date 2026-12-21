@@ -1,34 +1,31 @@
 //! The `buran` monolith main (ADR 0022): one binary, every surface as a
-//! subcommand. Task 1 wires only `tui` (today's `buran-tui` binary);
-//! every other monolith-only path is a loud "not wired yet" error so
-//! nothing silently does nothing. The thin agent dispatch lives in
-//! `src/main.rs` until Task 2 sorts the bin names (this bin is
-//! temporarily named `buran-full` to keep the existing `buran` bin —
-//! and the tests that spawn it — on the serve behavior).
+//! subcommand. Task 2 sorts the bin names: this is now `buran`, the
+//! thin agent is `buran-agent`. Wired so far: `tui` (today's
+//! `buran-tui` binary, `client-full`-gated); every other monolith-only
+//! path is a loud "not wired yet" error so nothing silently does
+//! nothing. Default dispatch (TTY detection, serve/attach) is Task 3.
 
-mod tui {
-    pub mod theme;
-}
-
+#[cfg(feature = "client-full")]
 use anyhow::Context;
 use buran::cli::{Cli, Command};
-use buran_tui::cli::TuiOptions;
 use clap::Parser;
-use ratatui::Terminal;
-use ratatui::backend::CrosstermBackend;
-use ratatui::crossterm::event::{self};
-use ratatui::crossterm::{execute, terminal};
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
     match cli.command {
+        #[cfg(feature = "client-full")]
         Some(Command::Tui(args)) => {
             let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
             rt.block_on(run_tui(args))
         }
+        #[cfg(feature = "client-full")]
         Some(cmd) => not_wired_yet(&cmd),
+        // Thin build (`--no-default-features`): no client surfaces are
+        // compiled in — every command names the binary that handles it.
+        #[cfg(not(feature = "client-full"))]
+        Some(cmd) => thin_reject(&cmd),
         // Default (no subcommand) is `serve` on the thin agent binary;
         // the monolith's default dispatch (TTY detection, serve/attach)
         // is Task 3 — fail loudly until it exists.
@@ -38,6 +35,7 @@ fn main() -> anyhow::Result<()> {
 
 /// Names the task that wires the given subcommand, so a caller of a
 /// not-yet-migrated surface gets a pointer instead of silence.
+#[cfg(feature = "client-full")]
 fn not_wired_yet(cmd: &Command) -> anyhow::Result<()> {
     let name = match cmd {
         Command::Serve { .. } => "serve",
@@ -50,8 +48,27 @@ fn not_wired_yet(cmd: &Command) -> anyhow::Result<()> {
     anyhow::bail!("{name}: wired in task 3 (the thin agent binary still handles it)")
 }
 
+/// The monolith built without `client-full` has no surfaces compiled
+/// in; every command names the binary that actually handles it.
+#[cfg(not(feature = "client-full"))]
+fn thin_reject(cmd: &Command) -> anyhow::Result<()> {
+    let name = match cmd {
+        Command::Serve { .. } => "serve",
+        Command::Doctor { .. } => "doctor",
+        Command::Subagents => "subagents",
+        Command::Mcp { .. } => "mcp",
+        Command::Sessions { .. } => "sessions",
+        Command::Tui(_) => "tui",
+    };
+    anyhow::bail!(
+        "{name}: this `buran` binary was built without the client-full feature; \
+         run `buran-agent` for {name}"
+    )
+}
+
+#[cfg(feature = "client-full")]
 async fn run_tui(args: buran::cli::TuiArgs) -> anyhow::Result<()> {
-    let options = TuiOptions {
+    let options = buran_tui::cli::TuiOptions {
         hub: args.hub,
         resume: args.resume,
         fork: args.fork,
@@ -71,12 +88,14 @@ async fn run_tui(args: buran::cli::TuiArgs) -> anyhow::Result<()> {
     // The theme comes from the shared config ([tui] theme, global file
     // with project override). Resolved before the terminal is taken over
     // so a bad theme name fails like any other startup error, on stderr.
+    // Theme resolution lives in the buran-tui lib (Task 2 carry-over):
+    // it was previously duplicated as an orphaned copy in this crate.
     let theme = {
         let cwd = std::env::current_dir().ok();
         let config =
             buran_core::config::Config::load(cwd.as_deref(), |name| std::env::var(name).ok())
                 .context("failed to load config")?;
-        tui::theme::resolve_theme(config.tui.theme.as_deref())
+        buran_tui::theme::resolve_theme(config.tui.theme.as_deref())
             .map_err(|e| anyhow::anyhow!("failed to resolve [tui] theme: {e}"))?
     };
 
@@ -101,7 +120,11 @@ async fn run_tui(args: buran::cli::TuiArgs) -> anyhow::Result<()> {
     result
 }
 
-fn setup_terminal() -> anyhow::Result<Terminal<CrosstermBackend<std::io::Stdout>>> {
+#[cfg(feature = "client-full")]
+fn setup_terminal()
+-> anyhow::Result<ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>> {
+    use ratatui::crossterm::{event, execute, terminal};
+
     terminal::enable_raw_mode().context("enable raw mode")?;
     let mut stdout = std::io::stdout();
     execute!(
@@ -110,13 +133,16 @@ fn setup_terminal() -> anyhow::Result<Terminal<CrosstermBackend<std::io::Stdout>
         event::EnableMouseCapture
     )
     .context("enter alternate screen")?;
-    let backend = CrosstermBackend::new(stdout);
-    Terminal::new(backend).context("create terminal")
+    let backend = ratatui::backend::CrosstermBackend::new(stdout);
+    ratatui::Terminal::new(backend).context("create terminal")
 }
 
+#[cfg(feature = "client-full")]
 fn restore_terminal(
-    terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
+    terminal: &mut ratatui::Terminal<ratatui::backend::CrosstermBackend<std::io::Stdout>>,
 ) -> anyhow::Result<()> {
+    use ratatui::crossterm::{event, execute, terminal};
+
     terminal.show_cursor().ok();
     execute!(
         terminal.backend_mut(),

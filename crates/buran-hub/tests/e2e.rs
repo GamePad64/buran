@@ -128,13 +128,13 @@ impl HubClient {
 }
 
 /// The `buran` binary sits next to `buran-hub` in the shared target dir
-/// (`CARGO_BIN_EXE_buran` is not a target of this crate).
+/// (`CARGO_BIN_EXE_buran-agent` is not a target of this crate).
 fn buran_bin() -> std::path::PathBuf {
     let hub_exe = env!("CARGO_BIN_EXE_buran-hub");
     let candidate = std::path::Path::new(hub_exe)
         .parent()
         .expect("hub exe parent")
-        .join("buran");
+        .join("buran-agent");
     assert!(
         candidate.exists(),
         "buran binary not found at {} (build the workspace first)",
@@ -202,10 +202,11 @@ fn spawn_hub(
 }
 
 /// The registry entry the hub's spawner reads: it points the agent_bin
-/// override at the real `buran` binary with the isolated HOME. The hub's
-/// `session/new` hard-codes `"buran serve"` (v1 registry shape), so the
-/// tests run `buran` from a PATH stub directory instead: a `buran`
-/// wrapper script that execs the real binary with the env we set.
+/// override at the real `buran-agent` binary with the isolated HOME. The
+/// hub's `session/new` hard-codes `"buran serve"` (v1 registry shape), so
+/// the tests run `buran` from a PATH stub directory instead: a `buran`
+/// wrapper script that execs the real thin-agent binary with the env we
+/// set.
 fn stub_path(root: &std::path::Path, real_buran: &std::path::Path) -> std::path::PathBuf {
     let stub_dir = root.join("stub-bin");
     std::fs::create_dir_all(&stub_dir).unwrap();
@@ -222,7 +223,7 @@ fn stub_path(root: &std::path::Path, real_buran: &std::path::Path) -> std::path:
         real_buran.display(),
         child_log.display()
     );
-    let stub = stub_dir.join("buran");
+    let stub = stub_dir.join("buran"); // the spawner's hard-coded `"buran serve"` name
     std::fs::write(&stub, script).unwrap();
     #[cfg(unix)]
     {

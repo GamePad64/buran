@@ -15,7 +15,7 @@ fn home_with_empty_store() -> tempfile::TempDir {
 fn subagent_provider_flag_is_accepted() {
     // The triple form from the spawner parses (no clap error).
     let home = home_with_empty_store();
-    let out = Command::new(env!("CARGO_BIN_EXE_buran"))
+    let out = Command::new(env!("CARGO_BIN_EXE_buran-agent"))
         .args([
             "serve",
             "--subagent",
@@ -50,7 +50,7 @@ fn provider_override_reaches_the_child_provider() {
     )
     .unwrap();
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_buran"))
+    let mut child = Command::new(env!("CARGO_BIN_EXE_buran-agent"))
         .args([
             "serve",
             "--subagent",
