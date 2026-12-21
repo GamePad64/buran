@@ -75,14 +75,12 @@ jobs:
         with:
           tool: cargo-zigbuild
 
+      # One package: `buran` carries both bins (the monolith and the
+      # thin buran-agent) — there is no buran-agent *crate* to -p.
       - name: Build (musl via cargo-zigbuild)
         if: runner.os == 'Linux' && contains(matrix.target, 'musl')
         shell: bash
-        env:
-          # Release builds run the agent-purity size check
-          # (crates/buran/tests/agent_purity.rs skips it without this).
-          BURAN_PURITY_RELEASE: '1'
-        run: cargo zigbuild --release --target ${{ matrix.target }} -p buran -p buran-agent
+        run: cargo zigbuild --release --target ${{ matrix.target }} -p buran
 
       - name: Build
         if: runner.os != 'Linux' || !contains(matrix.target, 'musl')
@@ -91,18 +89,29 @@ jobs:
           # gnu cross targets: point rust at the GNU cross linker.
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
+        run: cargo build --release --target ${{ matrix.target }} -p buran
+
+      # Thin-agent purity enforcement (ADR 0022's 25 MB budget) runs
+      # ONLY on the native host leg: the test builds the thin agent
+      # itself (host triple, target/release/) and greps + size-checks
+      # the artifact, so it needs no awareness of this workflow's
+      # target/<triple>/release layout on cross legs. Cross legs build
+      # the same feature-gated graph, so the symbol check is still
+      # exercised; only the size number is host-leg-only.
+      - name: Test (thin-agent purity, host leg)
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        shell: bash
         env:
-          # Release builds run the agent-purity size check
-          # (crates/buran/tests/agent_purity.rs skips it without this).
           BURAN_PURITY_RELEASE: '1'
-        run: cargo build --release --target ${{ matrix.target }} -p buran -p buran-agent
+        run: cargo test -p buran --test agent_purity
 
       # ADR 0022 release matrix: archive = `buran` + `buran-agent`
-      # (+ `bu` symlink on Unix; on Windows the symlink becomes a real
-      # `buran-agent.exe` copy — no symlink support). The deprecated
-      # wrapper binaries (buran-hub / buran-webui / shell-mcp) stay OUT
-      # of the archives: they are dev-transition builds for one release
-      # cycle, installed via `cargo install --path crates/...` only.
+      # (+ `bu` symlink on Unix; on Windows the alias becomes a real
+      # `bu.exe` copy OF THE MONOLITH — no symlink support). The
+      # deprecated wrapper binaries (buran-hub / buran-webui /
+      # shell-mcp) stay OUT of the archives: they are dev-transition
+      # builds for one release cycle, installed via
+      # `cargo install --path crates/...` only.
       - name: Package
         shell: bash
         run: |
@@ -113,7 +122,7 @@ jobs:
               || cp "target/${{ matrix.target }}/release/$bin.exe" "$dir/"
           done
           if [[ "${{ matrix.archive }}" == zip ]]; then
-            cp "$dir/buran-agent.exe" "$dir/bu.exe"
+            cp "$dir/buran.exe" "$dir/bu.exe"
           else
             ln -s buran "$dir/bu"
           fi

@@ -114,7 +114,11 @@ convenience):
   → `buran`). One tarball, one unpack.
 - webui builds keep the node SPA preprocessing on CI (rust-embed);
   a build without node yields a monolith whose `buran webui` says
-  "built without webui" honestly.
+  "built without webui" honestly. Recorded decision (review round,
+  Dec 2026): the no-node fallback build is intentionally NOT added to
+  release.yml — every GitHub-hosted runner has node, so the fallback
+  would be dead code; `buran webui` still degrades honestly for local
+  no-node builds.
 - One-transition deprecation: `buran-tui` / `buran-hub` wrappers print
   "use `buran tui` / `buran hub`" and exec it, for one release cycle.
 
