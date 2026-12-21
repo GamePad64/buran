@@ -7,10 +7,29 @@ use buran_hub::install::{InstallEnv, install_with_env, unit_content};
 
 #[test]
 fn unit_content_uses_absolute_binary_path() {
+    // No `buran` monolith next to the binary: the legacy standalone
+    // `buran-hub serve` unit (test dirs have no sibling `buran`).
     let unit = unit_content(Path::new("/home/u/.local/bin/buran-hub"));
     assert!(unit.contains("ExecStart=/home/u/.local/bin/buran-hub serve"));
     assert!(unit.contains("[Service]"));
     assert!(unit.contains("Restart=on-failure"));
+}
+
+#[test]
+fn unit_content_prefers_monolith_hub_subcommand() {
+    // ADR 0022: when the `buran` monolith sits next to buran-hub, the
+    // unit runs `buran hub` (Task 5).
+    let tmp = tempfile::tempdir().unwrap();
+    std::fs::write(tmp.path().join("buran"), b"").unwrap();
+    let hub = tmp.path().join("buran-hub");
+    let unit = unit_content(&hub);
+    assert!(
+        unit.contains(&format!(
+            "ExecStart={} hub",
+            tmp.path().join("buran").display()
+        )),
+        "unit: {unit}"
+    );
 }
 
 /// The install flow must land the unit at

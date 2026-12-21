@@ -314,3 +314,111 @@ async fn buran_url_dispatch_dials_connectome_and_returns_provenance() {
     assert_eq!(result["link"], url);
     served.expect("hub half");
 }
+
+// --- Task 5: agent-first resolver + `serve --acp --socket` with legacy retry ---
+
+/// Stub that RECORDS the full argument vector it was invoked with (into
+/// `<argv-file>.1`, `.2`, ...), binds the socket, and answers the
+/// handshake — the shape probe for the consolidated `serve --acp
+/// --socket` spawn.
+fn write_recording_stub(dir: &Path) -> PathBuf {
+    let bin = dir.join("recording-hub.py");
+    std::fs::write(
+        &bin,
+        r#"#!/usr/bin/python3
+import socket, os, sys, time, json
+with open(os.environ['ARGV_LOG'], 'a') as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+p = sys.argv[sys.argv.index('--socket') + 1]
+if os.path.exists(p): os.unlink(p)
+s = socket.socket(socket.AF_UNIX)
+s.bind(p)
+s.listen(1)
+while True:
+    c, _ = s.accept()
+    b = c.recv(1)
+    if b == b'J': c.sendall(b'J')
+    time.sleep(60)
+"#,
+    )
+    .unwrap();
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+    bin
+}
+
+#[tokio::test]
+async fn private_spawn_uses_acp_shape() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("argv.log");
+    unsafe { std::env::set_var("ARGV_LOG", &log) };
+    let stub = write_recording_stub(tmp.path());
+    // The override hook is spawn-only; no state record participates.
+    let (conn, prov) = buran_hub_client::locator::test_hooks::spawn_resolved_with_override(&stub)
+        .await
+        .unwrap();
+    assert!(matches!(prov, HubProvenance::PrivateHub(_)));
+    conn.close();
+    let lines = std::fs::read_to_string(&log).unwrap();
+    let args: Vec<Vec<String>> = lines
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(args.len(), 1, "one spawn, no retry: {args:?}");
+    assert_eq!(args[0][0], "serve");
+    assert_eq!(args[0][1], "--acp");
+    assert_eq!(args[0][2], "--socket");
+    unsafe { std::env::remove_var("ARGV_LOG") };
+}
+
+#[tokio::test]
+async fn private_spawn_retries_legacy_when_acp_rejected() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("argv.log");
+    unsafe { std::env::set_var("ARGV_LOG", &log) };
+    // Legacy stub: exit(2) (clap's unknown-argument code) when --acp is
+    // present; otherwise behave like a hub.
+    let bin = tmp.path().join("legacy-hub.py");
+    std::fs::write(
+        &bin,
+        r#"#!/usr/bin/python3
+import socket, os, sys, time, json
+with open(os.environ['ARGV_LOG'], 'a') as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+if '--acp' in sys.argv:
+    sys.exit(2)
+p = sys.argv[sys.argv.index('--socket') + 1]
+if os.path.exists(p): os.unlink(p)
+s = socket.socket(socket.AF_UNIX)
+s.bind(p)
+s.listen(1)
+while True:
+    c, _ = s.accept()
+    b = c.recv(1)
+    if b == b'J': c.sendall(b'J')
+    time.sleep(60)
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+
+    let (conn, prov) = buran_hub_client::locator::test_hooks::spawn_resolved_with_override(&bin)
+        .await
+        .unwrap();
+    assert!(matches!(prov, HubProvenance::PrivateHub(_)));
+    conn.close();
+    let lines = std::fs::read_to_string(&log).unwrap();
+    let args: Vec<Vec<String>> = lines
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(args.len(), 2, "probe + legacy retry: {args:?}");
+    assert!(args[0].contains(&"--acp".to_string()));
+    assert!(!args[1].contains(&"--acp".to_string()));
+    assert_eq!(args[1][0], "serve");
+    unsafe { std::env::remove_var("ARGV_LOG") };
+}

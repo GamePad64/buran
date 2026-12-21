@@ -36,7 +36,7 @@ fn tui_subcommand_matches_legacy_flags() {
     let buran::cli::Command::Tui(tui) = parsed.command.unwrap() else {
         panic!("expected the tui subcommand");
     };
-    assert_eq!(tui.agent, "buran-agent serve");
+    assert_eq!(tui.agent, "buran-agent serve --acp");
     assert!(tui.hub.is_none() && tui.resume.is_none() && tui.fork.is_none());
 }
 

@@ -55,6 +55,15 @@ buran-tui = { path = "../buran-tui", optional = true }
 # ADR 0016 discipline: the hub's connectome layer must not be forced
 # into the monolith graph.
 buran-hub = { path = "../buran-hub", default-features = false, optional = true }
+# The web shell (`buran webui` ≡ `buran-webui`): the SPA statics are
+# rust-embed-embedded from the crate's own assets/ dir (checked in —
+# no node step at Rust build time), so the monolith links it like any
+# other client-full dep.
+buran-webui = { path = "../buran-webui", default-features = false, optional = true }
+# The bundled shell MCP server (`buran tool shell`): the subcommand IS
+# the server process (in-process lib call, no re-exec — controller
+# ruling, ADR 0022).
+shell-mcp = { path = "../shell-mcp", optional = true }
 ratatui = { version = "0.30", optional = true }
 crossterm = { version = "0.29", optional = true }
 ratcn = { version = "=0.2.0", features = ["crossterm"], optional = true }
@@ -66,7 +75,7 @@ ratcn = { version = "=0.2.0", features = ["crossterm"], optional = true }
 default = ["client-full"]
 # Client-side surfaces of the monolith (ADR 0022): the TUI stack only —
 # hub/webui/shell-mcp are separate crates and stay out of this graph.
-client-full = ["dep:buran-tui", "dep:buran-hub", "dep:ratatui", "dep:crossterm", "dep:ratcn"]
+client-full = ["dep:buran-tui", "dep:buran-hub", "dep:buran-webui", "dep:shell-mcp", "dep:ratatui", "dep:crossterm", "dep:ratcn"]
 
 [dev-dependencies]
 assert_cmd.workspace = true

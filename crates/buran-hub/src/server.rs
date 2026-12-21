@@ -183,7 +183,7 @@ impl HubState {
                             id: session_id.clone(),
                             store_id: Some(session_id.clone()),
                             cwd: head.cwd.to_string_lossy().into_owned(),
-                            agent_bin: "buran serve".to_string(),
+                            agent_bin: crate::server::default_agent_bin(),
                             state: crate::registry::SessionState::Dead {
                                 reason: "loaded from store".to_string(),
                             },
@@ -286,6 +286,41 @@ impl HubState {
             catalog_cache: std::sync::Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
+}
+
+/// The `agent_bin` string for NEW hub-spawned sessions (ADR 0022 MEDIUM
+/// fix): resolve the agent child at session-creation time instead of the
+/// old hard-coded `"buran serve"` — thin-only installs (no legacy `buran`
+/// anywhere) would break.
+///
+/// Resolution order: `buran-agent` on `PATH` (`serve --acp` — the
+/// consolidated surface), then a legacy `buran` on `PATH` (bare `serve`;
+/// also what the PATH-stub test setups pin), then `buran-agent` next to
+/// this executable, then the pre-consolidation `"buran serve"` fallback
+/// string. PATH precedes next-to-exe because the tests stub the agent
+/// through PATH while the real `buran-agent` sits in the shared cargo
+/// target dir next to the hub under test — and in real deployments both
+/// install locations put the binary on PATH.
+pub fn default_agent_bin() -> String {
+    fn which(name: &str) -> Option<std::path::PathBuf> {
+        let path = std::env::var("PATH").ok()?;
+        std::env::split_paths(&path)
+            .map(|dir| dir.join(name))
+            .find(|p| p.is_file())
+    }
+    if let Some(p) = which("buran-agent") {
+        return format!("{} serve --acp", p.display());
+    }
+    if let Some(p) = which("buran") {
+        return format!("{} serve", p.display());
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+        && dir.join("buran-agent").is_file()
+    {
+        return format!("{} serve --acp", dir.join("buran-agent").display());
+    }
+    "buran serve".to_string()
 }
 
 /// Run the hub on `socket` until SIGINT/SIGTERM. Writes the `hub.json`
@@ -986,7 +1021,7 @@ async fn dispatch(
                 id: session_id.clone(),
                 store_id: None,
                 cwd,
-                agent_bin: "buran serve".to_string(),
+                agent_bin: default_agent_bin(),
                 state: SessionState::Live,
             };
             state.registry.upsert(entry.clone()).await;

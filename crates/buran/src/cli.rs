@@ -50,6 +50,96 @@ pub enum Command {
     /// Attach this process's stdio to a hub's unix socket (the ACP
     /// stdio bridge; today's `buran-hub attach`, folded in by ADR 0022)
     Attach(AttachArgs),
+    /// The session hub (today's `buran-hub` binary, folded in by ADR
+    /// 0022): serve on a unix socket, attach (deprecated alias of
+    /// `attach --acp`), or print/install the systemd unit.
+    Hub(HubSub),
+    /// The web UI server (today's `buran-webui` binary, folded in by
+    /// ADR 0022): locate (or spawn) a hub, then serve the web shell.
+    Webui(WebuiArgs),
+    /// Tool servers bundled as subcommands (ADR 0022): `tool shell` IS
+    /// the shell MCP server process — stdio JSON-RPC, no re-exec.
+    Tool(ToolSub),
+}
+
+/// Flattened sub-args of `buran hub` (a Subcommand flattened into an
+/// Args position: clap needs the wrapper to implement `Args`).
+#[derive(clap::Args, Debug)]
+pub struct HubSub {
+    #[command(subcommand)]
+    pub cmd: HubCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum HubCommand {
+    /// Serve the hub on a unix socket (default when no subcommand is
+    /// given to `buran hub` at the clap level is not expressible here —
+    /// this variant is explicit).
+    Serve {
+        /// Socket path (default: $XDG_RUNTIME_DIR/buran/hub.sock).
+        #[arg(long)]
+        socket: Option<std::path::PathBuf>,
+        /// Announce this hub on connectome and accept remote sessions
+        /// (prints the hub-link QR to stderr; the unix socket is
+        /// unchanged). Requires a buran-hub build with the connectome
+        /// feature.
+        #[arg(long)]
+        connectome: bool,
+    },
+    /// DEPRECATED alias of `attach --acp`: the same stdio↔socket bridge
+    /// with a hint. One release cycle, then removed.
+    Attach {
+        /// Explicit socket path (bypasses the locator's candidate list).
+        #[arg(long)]
+        socket: Option<std::path::PathBuf>,
+    },
+    /// Print (or install) the systemd user unit for a long-lived hub.
+    Install {
+        /// Print the unit file to stdout instead of installing it.
+        #[arg(long)]
+        print: bool,
+    },
+}
+
+#[derive(clap::Args, Debug)]
+pub struct WebuiArgs {
+    /// Hub socket path override (default: locator precedence).
+    #[arg(long)]
+    pub hub: Option<std::path::PathBuf>,
+    /// HTTP listen address.
+    #[arg(long, default_value = "127.0.0.1:8090")]
+    pub listen: std::net::SocketAddr,
+    /// Shared web token; auto-generated and printed on stderr for
+    /// non-loopback binds when omitted.
+    #[arg(long)]
+    pub web_token: Option<String>,
+}
+
+/// Flattened sub-args of `buran tool` (see [`HubSub`]).
+#[derive(clap::Args, Debug)]
+pub struct ToolSub {
+    #[command(subcommand)]
+    pub cmd: ToolCommand,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum ToolCommand {
+    /// The shell MCP-over-stdio server (≡ the `shell-mcp` binary): the
+    /// subcommand IS the server process — it speaks MCP JSON-RPC on
+    /// stdio until signaled. `.mcp.json` entry: `{"command": "buran",
+    /// "args": ["tool", "shell"]}`.
+    Shell {
+        /// Maximum allowed per-call timeout in milliseconds.
+        #[arg(long, default_value_t = 120_000)]
+        max_timeout_ms: u64,
+        /// Maximum captured output per call in bytes.
+        #[arg(long, default_value_t = 262_144)]
+        max_output_bytes: u64,
+        /// Grace period in milliseconds before SIGKILL after a
+        /// termination request.
+        #[arg(long, default_value_t = 3_000)]
+        kill_grace_ms: u64,
+    },
 }
 
 #[derive(clap::Args, Debug)]
@@ -121,8 +211,9 @@ pub struct TuiArgs {
     pub fork: Option<String>,
     /// Agent command to spawn (multi mode spawns the hub with it).
     /// Since the binary consolidation (ADR 0022) the ACP serve surface
-    /// is the `buran-agent` binary.
-    #[arg(long, default_value = "buran-agent serve")]
+    /// is the `buran-agent` binary, and the dialect flag is
+    /// required-visible: the default carries `--acp`.
+    #[arg(long, default_value = "buran-agent serve --acp")]
     pub agent: String,
 }
 
@@ -136,7 +227,7 @@ impl Default for TuiArgs {
             hub: None,
             resume: None,
             fork: None,
-            agent: "buran-agent serve".to_string(),
+            agent: "buran-agent serve --acp".to_string(),
         }
     }
 }

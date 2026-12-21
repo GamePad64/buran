@@ -272,3 +272,59 @@ fn walk_src(dir: &std::path::Path) -> Vec<std::path::PathBuf> {
     }
     out
 }
+
+/// Env-sterile attach (T4 carry-over): with a scrubbed environment (empty
+/// PATH dir, empty HOME/XDG_STATE_HOME, no BURAN_HUB_SOCKET), the locator
+/// must fail honestly — a locator error, non-zero exit, and a bounded
+/// runtime (no hang waiting on a systemd probe or a private spawn of a
+/// binary that does not exist).
+#[test]
+#[cfg(target_os = "linux")]
+fn attach_env_sterile_fails_fast_with_locator_error() {
+    let empty_dir =
+        std::env::temp_dir().join(format!("buran-attach-sterile-{}", std::process::id()));
+    std::fs::create_dir_all(&empty_dir).unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_buran"))
+        .args(["attach", "--acp"])
+        .env("PATH", &empty_dir)
+        .env("HOME", &empty_dir)
+        .env("XDG_STATE_HOME", empty_dir.join("state"))
+        .env("XDG_CONFIG_HOME", empty_dir.join("config"))
+        .env_remove("BURAN_HUB_SOCKET")
+        .env_remove("XDG_RUNTIME_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn buran attach --acp (sterile)");
+    let status = {
+        // std has no bounded wait; poll try_wait with a deadline.
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        loop {
+            match child.try_wait().expect("try_wait") {
+                Some(s) => break s,
+                None if std::time::Instant::now() >= deadline => {
+                    child.kill().ok();
+                    let _ = child.wait();
+                    panic!("attach hung in a sterile environment (>30s)")
+                }
+                None => std::thread::sleep(Duration::from_millis(100)),
+            }
+        }
+    };
+    assert!(
+        !status.success(),
+        "attach must fail (non-zero exit) without any hub candidate"
+    );
+    // stdout must stay clean (the JSON-RPC channel; nothing connected).
+    let mut stdout = String::new();
+    if let Some(mut out) = child.stdout {
+        use std::io::Read;
+        out.read_to_string(&mut stdout).ok();
+    }
+    assert!(
+        stdout.trim().is_empty(),
+        "no JSON-RPC traffic may appear on stdout without a hub: {stdout}"
+    );
+    std::fs::remove_dir_all(&empty_dir).ok();
+}

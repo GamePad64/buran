@@ -11,6 +11,7 @@ pub mod connectome_server;
 pub mod install;
 pub mod known_peers;
 pub mod registry;
+pub mod serve_cli;
 pub mod server;
 pub mod session_mux;
 pub mod state_file;

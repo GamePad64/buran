@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod fs_server;
 pub mod http;
+pub mod run;
 
 pub use http::{
     AppState, HubLink, Registry, SessionInfo, handle_rpc_call, handle_rpc_raw, pump_hub_updates,

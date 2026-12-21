@@ -34,19 +34,29 @@ impl Default for InstallEnv {
 /// The systemd user unit content for a hub binary at `binary_path`.
 ///
 /// `ExecStart` must be an absolute path: user units have no meaningful
-/// `PATH`, and the locator starts the hub by unit name only.
+/// `PATH`, and the locator starts the hub by unit name only. Since the
+/// binary consolidation (ADR 0022) the hub surface is the monolith's
+/// `buran hub` subcommand: when a `buran` binary sits next to
+/// `binary_path`, the unit runs `buran hub`; otherwise the standalone
+/// `buran-hub` binary is invoked with its own `serve` (legacy installs,
+/// and tests whose current_exe dir has no `buran`).
 pub fn unit_content(binary_path: &Path) -> String {
+    let exec = match binary_path.parent() {
+        Some(dir) if dir.join("buran").is_file() => {
+            format!("{} hub", dir.join("buran").display())
+        }
+        _ => format!("{} serve", binary_path.display()),
+    };
     format!(
         "[Unit]\n\
          Description=Buran session hub\n\
          \n\
          [Service]\n\
-         ExecStart={} serve\n\
+         ExecStart={exec}\n\
          Restart=on-failure\n\
          \n\
          [Install]\n\
-         WantedBy=default.target\n",
-        binary_path.display()
+         WantedBy=default.target\n"
     )
 }
 

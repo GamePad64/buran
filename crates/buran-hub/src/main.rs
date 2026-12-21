@@ -1,9 +1,14 @@
+//! DEPRECATED standalone binary (ADR 0022, one-release-cycle wrapper):
+//! use `buran hub` / `buran hub attach` instead. Kept so systemd units,
+//! scripts, and the locator's legacy fallback keep working; the wrapper
+//! runs the same lib handlers the monolith subcommand runs.
+
 use clap::{Parser, Subcommand};
 
 #[derive(Parser)]
 #[command(
     name = "buran-hub",
-    about = "Buran session hub: registry + agent spawner on a unix socket",
+    about = "Buran session hub: registry + agent spawner on a unix socket (deprecated: use `buran hub`)",
     version
 )]
 struct Cli {
@@ -42,49 +47,13 @@ enum Command {
 
 fn main() -> anyhow::Result<()> {
     let cli = Cli::parse();
+    eprintln!("deprecated: use `buran hub` instead of the `buran-hub` binary");
     match cli.command.unwrap_or(Command::Serve {
         socket: None,
         connectome: false,
     }) {
-        Command::Serve { socket, connectome } => {
-            // Never stdout under serve: it is the future ACP/stdio channel.
-            // The connectome QR is stderr for the same reason.
-            tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-                )
-                .init();
-            let socket = socket.unwrap_or_else(buran_hub::registry::default_socket_path);
-            let runtime = tokio::runtime::Runtime::new()?;
-            if connectome {
-                #[cfg(feature = "connectome")]
-                {
-                    runtime.block_on(buran_hub::server::run_connectome(&socket))
-                }
-                #[cfg(not(feature = "connectome"))]
-                {
-                    let _ = connectome;
-                    runtime.block_on(buran_hub::server::run(&socket))
-                }
-            } else {
-                runtime.block_on(buran_hub::server::run(&socket))
-            }
-        }
-        Command::Attach { socket } => {
-            // stdout is the client's JSON-RPC channel here too: logs go to
-            // stderr only.
-            tracing_subscriber::fmt()
-                .with_writer(std::io::stderr)
-                .with_env_filter(
-                    tracing_subscriber::EnvFilter::try_from_default_env()
-                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-                )
-                .init();
-            let runtime = tokio::runtime::Runtime::new()?;
-            runtime.block_on(buran_hub::attach::run(socket))
-        }
+        Command::Serve { socket, connectome } => buran_hub::serve_cli::serve(socket, connectome),
+        Command::Attach { socket } => buran_hub::serve_cli::attach(socket),
         Command::Install { print } => buran_hub::install::run(print),
     }
 }

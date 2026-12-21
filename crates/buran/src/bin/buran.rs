@@ -6,7 +6,9 @@
 
 #[cfg(feature = "client-full")]
 use anyhow::Context;
-use buran::cli::{Cli, Command, DefaultChoice, dispatch_command, dispatch_default};
+use buran::cli::{
+    Cli, Command, DefaultChoice, HubCommand, ToolCommand, dispatch_command, dispatch_default,
+};
 use clap::Parser;
 use std::io::IsTerminal;
 
@@ -23,6 +25,59 @@ fn main() -> anyhow::Result<()> {
             | Command::Mcp { .. }
             | Command::Sessions { .. }),
         ) => dispatch_command(cmd),
+        // The hub surface (Task 5): `buran hub` ≡ `buran-hub`. Bare
+        // `hub attach` is a deprecated alias of `attach --acp` — same
+        // bridge, stderr hint.
+        #[cfg(feature = "client-full")]
+        Some(Command::Hub(buran::cli::HubSub {
+            cmd: HubCommand::Serve { socket, connectome },
+        })) => buran_hub::serve_cli::serve(socket, connectome),
+        #[cfg(feature = "client-full")]
+        Some(Command::Hub(buran::cli::HubSub {
+            cmd: HubCommand::Attach { socket },
+        })) => {
+            eprintln!("note: `hub attach` is deprecated; use `attach --acp` (same bridge)");
+            buran_hub::serve_cli::attach(socket)
+        }
+        #[cfg(feature = "client-full")]
+        Some(Command::Hub(buran::cli::HubSub {
+            cmd: HubCommand::Install { print },
+        })) => buran_hub::install::run(print),
+        // The web shell (Task 5): `buran webui` ≡ `buran-webui`, run
+        // through the webui crate's lib entry.
+        #[cfg(feature = "client-full")]
+        Some(Command::Webui(args)) => {
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(buran_webui::run::run(buran_webui::run::WebuiArgs {
+                hub: args.hub,
+                listen: args.listen,
+                web_token: args.web_token,
+            }))
+        }
+        // `tool shell` IS the shell MCP server process (ADR 0022): the
+        // handler runs shell-mcp's serve loop in-process — the MCP
+        // JSON-RPC channel is this process's stdio.
+        #[cfg(feature = "client-full")]
+        Some(Command::Tool(buran::cli::ToolSub {
+            cmd:
+                ToolCommand::Shell {
+                    max_timeout_ms,
+                    max_output_bytes,
+                    kill_grace_ms,
+                },
+        })) => {
+            let limits = shell_mcp::limits::Limits {
+                max_timeout_ms,
+                max_output_bytes,
+                kill_grace_ms,
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(shell_mcp::serve::run(limits))
+        }
         #[cfg(feature = "client-full")]
         Some(Command::Tui(args)) => {
             let rt = tokio::runtime::Builder::new_current_thread()
@@ -35,6 +90,17 @@ fn main() -> anyhow::Result<()> {
         // same handler (the dialect is already ACP-over-stdio).
         #[cfg(feature = "client-full")]
         Some(Command::Attach(args)) => {
+            // Tracing BEFORE block_on (T4 carry): the attach bridge logs
+            // to stderr from async tasks — a subscriber installed inside
+            // the runtime races the first frames. try_init: the TUI/serve
+            // paths may have installed one already.
+            let _ = tracing_subscriber::fmt()
+                .with_writer(std::io::stderr)
+                .with_env_filter(
+                    tracing_subscriber::EnvFilter::try_from_default_env()
+                        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
+                )
+                .try_init();
             if !args.acp {
                 eprintln!(
                     "note: bare `attach` is deprecated; use `attach --acp` (behaving as --acp)"
@@ -48,13 +114,26 @@ fn main() -> anyhow::Result<()> {
         // Thin build (`--no-default-features`): no client surfaces are
         // compiled in — every command names the binary that handles it.
         #[cfg(not(feature = "client-full"))]
-        Some(cmd @ (Command::Tui(_) | Command::Attach(_))) => {
+        Some(cmd @ (Command::Tui(_) | Command::Attach(_) | Command::Hub(_))) => {
             anyhow::bail!(
                 "{}: this `buran` binary was built without the client-full feature",
                 match cmd {
                     Command::Tui(_) => "tui",
+                    Command::Hub(_) => "hub",
                     _ => "attach",
                 }
+            )
+        }
+        #[cfg(not(feature = "client-full"))]
+        Some(Command::Webui(_)) => {
+            anyhow::bail!("webui: this `buran` binary was built without the client-full feature")
+        }
+        #[cfg(not(feature = "client-full"))]
+        Some(Command::Tool(buran::cli::ToolSub {
+            cmd: ToolCommand::Shell { .. },
+        })) => {
+            anyhow::bail!(
+                "tool shell: this `buran` binary was built without the client-full feature"
             )
         }
         // No args: a real terminal on both streams means a human — TUI;

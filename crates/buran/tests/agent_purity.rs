@@ -74,7 +74,14 @@ fn thin_agent_bin_has_no_client_symbols() {
     // server side or the bridge — only buran-hub-client's locator could
     // legitimately appear, and it does not (the thin graph links no hub
     // crates at all; pinned by these needles).
-    for needle in ["buran-hub/src/", "buran_hub::attach"] {
+    // Task 5 additions: the web shell and the bundled shell MCP server
+    // also join only through client-full — same needle discipline.
+    for needle in [
+        "buran-hub/src/",
+        "buran_hub::attach",
+        "buran-webui/src/",
+        "shell-mcp/src/",
+    ] {
         assert!(
             !haystack.contains(needle),
             "thin agent binary contains `{needle}` symbols; the client-full gate leaked"

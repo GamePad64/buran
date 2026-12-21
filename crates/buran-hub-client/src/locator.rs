@@ -413,6 +413,24 @@ pub mod test_hooks {
             }),
         }
     }
+
+    /// Locate through the RESOLVED private-spawn path (Task 5): the
+    /// `serve --acp --socket` probe with the legacy retry shim, binary
+    /// overridden so tests never need the real hub. This is the seam the
+    /// shim tests pin.
+    pub async fn spawn_resolved_with_override(
+        bin: &Path,
+    ) -> Result<(LocatedConnection, HubProvenance), LocateError> {
+        let tmp = tempfile::tempdir().map_err(LocateError::Spawn)?;
+        let socket = tmp.path().join("hub.sock");
+        let guard = spawn_private_hub_resolved(bin, &socket, Some(tmp)).await?;
+        match connect_polling(&socket).await {
+            Some(conn) => Ok((conn, HubProvenance::PrivateHub(Box::new(guard)))),
+            None => Err(LocateError::SpawnTimeout {
+                path: socket.display().to_string(),
+            }),
+        }
+    }
 }
 
 /// Read the state record and return its socket path only when the recorded
@@ -515,34 +533,111 @@ fn which_systemctl() -> Option<PathBuf> {
         .find(|p| p.is_file())
 }
 
-/// Spawn the real hub binary for a private session (resolved from the
-/// current executable's directory, then `PATH`).
+/// Spawn the real hub binary for a private session. Resolution order
+/// (ADR 0022 child rule): `buran-agent` next to the current executable,
+/// then the legacy `buran-hub` next to it, then `buran-agent` on `PATH`,
+/// then `buran-hub` on `PATH`.
+///
+/// The new-surface spawn is `<bin> serve --acp --socket <path>`; a child
+/// that exits immediately (the pre-`--acp` surface rejects the flag) is
+/// retried ONCE with the legacy `serve --socket` shape — a version-skew
+/// guard for mixed old/new installs on one machine.
 async fn spawn_private_hub(
     socket: &Path,
     tmp: Option<tempfile::TempDir>,
 ) -> Result<PrivateHubGuard, LocateError> {
-    let bin = std::env::current_exe()
+    let exe_dir = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(|d| d.join("buran-hub")))
-        .filter(|p| p.exists());
-    let bin = bin.unwrap_or_else(|| PathBuf::from("buran-hub"));
-    spawn_private_hub_with(&bin, &[], socket, tmp).await
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Some(dir) = &exe_dir {
+        candidates.push(dir.join("buran-agent"));
+        candidates.push(dir.join("buran-hub"));
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            candidates.push(dir.join("buran-agent"));
+            candidates.push(dir.join("buran-hub"));
+        }
+    }
+    let bin = candidates
+        .into_iter()
+        .find(|c| c.is_file())
+        .unwrap_or_else(|| PathBuf::from("buran-hub"));
+    spawn_private_hub_resolved(&bin, socket, tmp).await
+}
+
+/// Spawn with the resolved binary: try the consolidated `serve --acp
+/// --socket` shape first; if the child exits immediately (a legacy hub
+/// that does not know `--acp` — the only observable symptom, since the
+/// spawn syscall succeeds even for rejected args), retry once with the
+/// legacy `serve --socket` shape. A legacy child that ALSO dies is
+/// returned as-is: the caller's connect polling reports the honest
+/// `SpawnTimeout` instead of a guessed error.
+async fn spawn_private_hub_resolved(
+    bin: &Path,
+    socket: &Path,
+    tmp: Option<tempfile::TempDir>,
+) -> Result<PrivateHubGuard, LocateError> {
+    // The probe runs WITHOUT the tempdir: replacing the guard below would
+    // drop it and delete the socket's directory under the legacy retry.
+    let mut guard = spawn_private_hub_args(bin, &["--acp".to_string()], socket, None).await?;
+    if child_died_immediately(&mut guard.child).await {
+        // Retry the legacy argument shape; the failed probe's socket file
+        // (if any) is unlinked by the new child itself. The tempdir goes
+        // to the SURVIVING guard only.
+        guard = spawn_private_hub_args(bin, &[], socket, tmp).await?;
+    } else {
+        guard_with_tmp(&mut guard, tmp);
+    }
+    Ok(guard)
+}
+
+/// Move the scratch tempdir into an existing guard (the probe spawn ran
+/// without it so the retry keeps the directory alive).
+fn guard_with_tmp(guard: &mut PrivateHubGuard, tmp: Option<tempfile::TempDir>) {
+    guard._tmp = tmp;
+}
+
+/// Detect whether a spawned hub child already died (unknown-argument-style
+/// failure of a legacy binary): wait briefly, then check.
+async fn child_died_immediately(child: &mut tokio::process::Child) -> bool {
+    for _ in 0..20 {
+        match child.try_wait() {
+            Ok(Some(_)) => return true,
+            Ok(None) => tokio::time::sleep(Duration::from_millis(25)).await,
+            Err(_) => return true,
+        }
+    }
+    false
 }
 
 /// Spawn a hub process and take ownership of its lifetime in the returned
-/// guard. Invoked as `<bin> serve --socket <path>` plus any `extra`
-/// arguments; test stubs parse the same shape.
+/// guard. Invoked as `<bin> serve [flags] --socket <path>` plus any `extra`
+/// arguments; test stubs parse the same shape. `flags` carries the dialect
+/// arguments between `serve` and `--socket` (`["--acp"]` for the
+/// consolidated surface, empty for the legacy probe/retry).
 async fn spawn_private_hub_with(
     bin: &Path,
     extra: &[String],
     socket: &Path,
     tmp: Option<tempfile::TempDir>,
 ) -> Result<PrivateHubGuard, LocateError> {
+    spawn_private_hub_args(bin, extra, socket, tmp).await
+}
+
+/// The spawn primitive: `<bin> serve <flags...> --socket <path> <extra...>`.
+async fn spawn_private_hub_args(
+    bin: &Path,
+    flags: &[String],
+    socket: &Path,
+    tmp: Option<tempfile::TempDir>,
+) -> Result<PrivateHubGuard, LocateError> {
     let mut cmd = Command::new(bin);
     cmd.arg("serve");
+    cmd.args(flags);
     cmd.arg("--socket");
     cmd.arg(socket);
-    cmd.args(extra);
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
     cmd.stderr(std::process::Stdio::null());
