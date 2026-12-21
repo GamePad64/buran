@@ -64,6 +64,14 @@ convenience):
 - Child-process resolution rule (shared by `hub` and fallback paths):
   prefer `buran-agent` next to the current executable, then `buran
   serve` on PATH (re-exec of self), then error with the deploy hint.
+  - Implementation note (fix round 1, Dec 2026): the two spawn sites
+    differ DELIBERATELY. The locator's `spawn_private_hub` is
+    exe-dir-candidates-first (it spawns a sibling binary from a known
+    bundle layout, honoring a bundle whose dir is not on PATH). The
+    hub's `default_agent_bin` is PATH-first: the `agent_bin` value is a
+    PATH-resolved command string, and PATH stubs (tests) plus the
+    user's installed agent must win over a same-target-dir sibling.
+    Cross-referencing comments live at both sites.
 
 ### `buran-agent` — the thin server
 

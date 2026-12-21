@@ -387,6 +387,8 @@ import socket, os, sys, time, json
 with open(os.environ['ARGV_LOG'], 'a') as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 if '--acp' in sys.argv:
+    # clap 4's unknown-argument output: the shim's sniff target.
+    sys.stderr.write("error: unexpected argument '--acp' found\n")
     sys.exit(2)
 p = sys.argv[sys.argv.index('--socket') + 1]
 if os.path.exists(p): os.unlink(p)
@@ -420,5 +422,49 @@ while True:
     assert!(args[0].contains(&"--acp".to_string()));
     assert!(!args[1].contains(&"--acp".to_string()));
     assert_eq!(args[1][0], "serve");
+    unsafe { std::env::remove_var("ARGV_LOG") };
+}
+
+#[tokio::test]
+async fn private_spawn_does_not_retry_on_unrelated_death() {
+    let tmp = tempfile::tempdir().unwrap();
+    let log = tmp.path().join("argv.log");
+    unsafe { std::env::set_var("ARGV_LOG", &log) };
+    // A stub that ignores its arguments and dies fast with UNRELATED
+    // stderr (e.g. a wrapper crashing on config): the shim must NOT
+    // retry — no clap rejection marker — and the caller sees the honest
+    // SpawnTimeout instead of a silent legacy relaunch.
+    let bin = tmp.path().join("broken-hub.py");
+    std::fs::write(
+        &bin,
+        r#"#!/usr/bin/python3
+import os, sys, json
+with open(os.environ['ARGV_LOG'], 'a') as f:
+    f.write(json.dumps(sys.argv[1:]) + "\n")
+sys.stderr.write("failed to open /etc/buran/broken-config.toml\n")
+sys.exit(1)
+"#,
+    )
+    .unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+    perms.set_mode(0o755);
+    std::fs::set_permissions(&bin, perms).unwrap();
+
+    let result = buran_hub_client::locator::test_hooks::spawn_resolved_with_override(&bin).await;
+    // The probe guard survives (no retry): the connect polling times out.
+    assert!(
+        matches!(
+            result,
+            Err(buran_hub_client::locator::LocateError::SpawnTimeout { .. })
+        ),
+        "expected SpawnTimeout, got Ok(_)"
+    );
+    let lines = std::fs::read_to_string(&log).unwrap();
+    let args: Vec<Vec<String>> = lines
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(args.len(), 1, "probe only, NO legacy retry: {args:?}");
     unsafe { std::env::remove_var("ARGV_LOG") };
 }

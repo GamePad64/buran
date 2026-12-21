@@ -26,22 +26,28 @@ fn main() -> anyhow::Result<()> {
             | Command::Sessions { .. }),
         ) => dispatch_command(cmd),
         // The hub surface (Task 5): `buran hub` ≡ `buran-hub`. Bare
+        // `buran hub` (None) defaults to Serve — the old binary did, and
+        // units/scripts must survive the wrapper's retirement unchanged.
         // `hub attach` is a deprecated alias of `attach --acp` — same
         // bridge, stderr hint.
         #[cfg(feature = "client-full")]
+        Some(Command::Hub(buran::cli::HubSub { cmd: None })) => {
+            buran_hub::serve_cli::serve(None, false)
+        }
+        #[cfg(feature = "client-full")]
         Some(Command::Hub(buran::cli::HubSub {
-            cmd: HubCommand::Serve { socket, connectome },
+            cmd: Some(HubCommand::Serve { socket, connectome }),
         })) => buran_hub::serve_cli::serve(socket, connectome),
         #[cfg(feature = "client-full")]
         Some(Command::Hub(buran::cli::HubSub {
-            cmd: HubCommand::Attach { socket },
+            cmd: Some(HubCommand::Attach { socket }),
         })) => {
             eprintln!("note: `hub attach` is deprecated; use `attach --acp` (same bridge)");
             buran_hub::serve_cli::attach(socket)
         }
         #[cfg(feature = "client-full")]
         Some(Command::Hub(buran::cli::HubSub {
-            cmd: HubCommand::Install { print },
+            cmd: Some(HubCommand::Install { print }),
         })) => buran_hub::install::run(print),
         // The web shell (Task 5): `buran webui` ≡ `buran-webui`, run
         // through the webui crate's lib entry.

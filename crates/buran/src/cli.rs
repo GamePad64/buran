@@ -63,11 +63,14 @@ pub enum Command {
 }
 
 /// Flattened sub-args of `buran hub` (a Subcommand flattened into an
-/// Args position: clap needs the wrapper to implement `Args`).
+/// Args position: clap needs the wrapper to implement `Args`). Bare
+/// `buran hub` (no subcommand) defaults to Serve — the deprecated
+/// `buran-hub` binary defaulted to serve, and existing units/scripts
+/// (and muscle memory) must survive the wrapper's retirement unchanged.
 #[derive(clap::Args, Debug)]
 pub struct HubSub {
     #[command(subcommand)]
-    pub cmd: HubCommand,
+    pub cmd: Option<HubCommand>,
 }
 
 #[derive(Subcommand, Debug)]

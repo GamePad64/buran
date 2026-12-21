@@ -5,7 +5,8 @@
 //! dies (Review Focus #1).
 //!
 //! The agent command is the user's `--agent` string (default
-//! `"buran serve"`), shell-split the same way `AcpAgent::from_str`
+//! `"buran-agent serve --acp"` since the binary consolidation, ADR
+//! 0022), shell-split the same way `AcpAgent::from_str`
 //! splits it; `--listen 127.0.0.1:<port>` is appended to the arg list.
 
 use std::process::{Child, Command, Stdio};

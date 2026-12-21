@@ -23,6 +23,21 @@ fn bin() -> &'static str {
 
 // --- grammar ---
 
+/// Bare `buran hub` defaults to Serve (the deprecated `buran-hub`
+/// binary defaulted to serve; units/scripts must survive the wrapper
+/// retirement).
+#[test]
+fn bare_hub_defaults_to_serve() {
+    let parsed = try_parse_from(["buran", "hub"]).unwrap();
+    let buran::cli::Command::Hub(sub) = parsed.command.unwrap() else {
+        panic!("expected hub");
+    };
+    assert!(matches!(
+        sub.cmd,
+        None | Some(buran::cli::HubCommand::Serve { .. })
+    ));
+}
+
 #[test]
 fn hub_serve_parses() {
     let parsed = try_parse_from([
@@ -37,7 +52,7 @@ fn hub_serve_parses() {
     let buran::cli::Command::Hub(sub) = parsed.command.unwrap() else {
         panic!("expected hub");
     };
-    let buran::cli::HubCommand::Serve { socket, connectome } = sub.cmd else {
+    let Some(buran::cli::HubCommand::Serve { socket, connectome }) = sub.cmd else {
         panic!("expected hub serve");
     };
     assert_eq!(socket.as_deref(), Some(std::path::Path::new("/tmp/h.sock")));

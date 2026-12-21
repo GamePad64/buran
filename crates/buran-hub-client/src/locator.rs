@@ -538,6 +538,14 @@ fn which_systemctl() -> Option<PathBuf> {
 /// then the legacy `buran-hub` next to it, then `buran-agent` on `PATH`,
 /// then `buran-hub` on `PATH`.
 ///
+/// NOTE: this order DIFFERS from `buran_hub::server::default_agent_bin`
+/// (the hub's agent-spawn sites), which is PATH-first. Deliberate: the
+/// locator spawns a sibling BINARY (deploy layout keeps the family
+/// together — exe-dir-first honors a bundle even when its dir is not on
+/// PATH), while the hub's `agent_bin` is a PATH-resolved command string
+/// whose first candidate must yield to PATH stubs (tests) and the
+/// user's installed agent. See the comment there for the full rationale.
+///
 /// The new-surface spawn is `<bin> serve --acp --socket <path>`; a child
 /// that exits immediately (the pre-`--acp` surface rejects the flag) is
 /// retried ONCE with the legacy `serve --socket` shape — a version-skew
@@ -583,14 +591,48 @@ async fn spawn_private_hub_resolved(
     // drop it and delete the socket's directory under the legacy retry.
     let mut guard = spawn_private_hub_args(bin, &["--acp".to_string()], socket, None).await?;
     if child_died_immediately(&mut guard.child).await {
-        // Retry the legacy argument shape; the failed probe's socket file
-        // (if any) is unlinked by the new child itself. The tempdir goes
-        // to the SURVIVING guard only.
-        guard = spawn_private_hub_args(bin, &[], socket, tmp).await?;
+        let stderr = take_child_stderr(&mut guard).await;
+        // Retry ONLY when the death looks like an argument rejection
+        // (clap's "unexpected argument" for a pre-`--acp` binary). A stub
+        // or wrapper that ignores its arguments and dies for an unrelated
+        // reason (bad config, missing file, crash) would otherwise be
+        // silently relaunched as a legacy hub without `--acp` — masking
+        // the real failure behind a second spawn. No arg-rejection marker
+        // in stderr: keep the guard (its exit + stderr are the evidence)
+        // and let the caller's connect polling surface the honest
+        // SpawnTimeout.
+        if looks_like_arg_rejection(stderr.as_deref()) {
+            guard = spawn_private_hub_args(bin, &[], socket, tmp).await?;
+        } else {
+            guard_with_tmp(&mut guard, tmp);
+        }
     } else {
         guard_with_tmp(&mut guard, tmp);
     }
     Ok(guard)
+}
+
+/// Drain whatever the probe child wrote to stderr (best-effort, bounded):
+/// the sniff input for [`looks_like_arg_rejection`]. Requires the child to
+/// have been spawned with a piped stderr.
+async fn read_piped_stderr(stderr: &mut tokio::process::ChildStderr) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    // Bound the read: a chatty dying child must not stall the locate call.
+    let _ = tokio::time::timeout(Duration::from_millis(250), stderr.read_to_end(&mut buf)).await;
+    String::from_utf8(buf).ok()
+}
+
+/// clap-style argument-rejection markers (English clap 4 output; the
+/// deployment surface of this check is our own binaries' clap errors).
+fn looks_like_arg_rejection(stderr: Option<&str>) -> bool {
+    let Some(text) = stderr else {
+        return false;
+    };
+    text.contains("unexpected argument")
+        || text.contains("unrecognized argument")
+        || text.contains("UnknownArgument")
+        || text.contains("error: unexpected")
 }
 
 /// Move the scratch tempdir into an existing guard (the probe spawn ran
@@ -610,6 +652,13 @@ async fn child_died_immediately(child: &mut tokio::process::Child) -> bool {
         }
     }
     false
+}
+
+/// Take the probe child's piped stderr handle and drain it (the child
+/// has already exited at this point, so the pipe holds its final words).
+async fn take_child_stderr(guard: &mut PrivateHubGuard) -> Option<String> {
+    let mut stderr = guard.child.stderr.take()?;
+    read_piped_stderr(&mut stderr).await
 }
 
 /// Spawn a hub process and take ownership of its lifetime in the returned
@@ -640,7 +689,11 @@ async fn spawn_private_hub_args(
     cmd.arg(socket);
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::null());
-    cmd.stderr(std::process::Stdio::null());
+    // stderr PIPED (not null): the version-skew shim sniffs the probe
+    // child's dying words for a clap-style argument rejection. A live
+    // hub writes its logs here — nobody reads the pipe while it runs,
+    // and a 64 KB OS pipe buffer is far beyond hub startup chatter.
+    cmd.stderr(std::process::Stdio::piped());
     let child = cmd.spawn().map_err(LocateError::Spawn)?;
     Ok(PrivateHubGuard {
         child,

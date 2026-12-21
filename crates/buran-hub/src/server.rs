@@ -301,6 +301,13 @@ impl HubState {
 /// through PATH while the real `buran-agent` sits in the shared cargo
 /// target dir next to the hub under test — and in real deployments both
 /// install locations put the binary on PATH.
+///
+/// NOTE: this order DIFFERS from the locator's `spawn_private_hub`
+/// (`buran_hub_client::locator`), which is exe-dir-candidates-first.
+/// Deliberate: the locator spawns a sibling binary from a known bundle
+/// layout; the hub spawns an agent through a PATH-resolved command
+/// string where PATH stubs (tests) and the user's installed agent must
+/// win. Cross-referenced there; recorded in the ADR 0022 fix round.
 pub fn default_agent_bin() -> String {
     fn which(name: &str) -> Option<std::path::PathBuf> {
         let path = std::env::var("PATH").ok()?;
