@@ -1,7 +1,7 @@
 # ADR 0022: Binary consolidation — monolith `buran`, thin `buran-agent`
 
 - Date: 2026-12-21
-- Status: accepted (design settled with the owner in chat)
+- Status: implemented 2026-12-21/22 (design settled with the owner in chat)
 - Amends: the distribution story of ADR 0015/0016 (separate `buran-tui`,
   `buran-hub`, `buran-webui`, `shell-mcp` binaries); does NOT amend the
   architecture (MCP / ACP / hub dialect layers stay separate processes
@@ -52,6 +52,12 @@ convenience):
   `buran`; machines get told explicitly (`buran agent --acp` from hub
   units, `.mcp.json`, systemd). The old implicit `serve` default is
   retired.
+
+  - Implementation note (Dec 2026): the default change applies to BOTH
+    bins. The monolith's no-args default is the TUI; the thin bin's
+    no-args default ALSO changed — it was an implicit `serve` before
+    consolidation, and now dispatches like the monolith (TTY dispatch;
+    non-TTY bails with "run `buran attach`" / the agent hint).
 
 - `buran agent --acp` in the monolith runs the SAME code as `buran-agent`
   (one lib crate); the difference is what the *binary* links, not what

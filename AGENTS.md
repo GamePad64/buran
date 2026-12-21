@@ -4,7 +4,7 @@ _Lightweight agent harness in Rust, in the style of Pi: an ACP agent with MCP to
 
 ## What this project is
 
-**buran** (cargo bin: `buran`, short command `bu`) is a headless ACP agent server with a separate TUI binary. One process = one session. Named after the Buran shuttle (15.11.1988 — the first spacecraft to launch, complete its mission, and land fully autonomously).
+**buran** (cargo bins: the `buran` monolith, short command `bu`; and the thin `buran-agent` server — ADR 0022) is an agent harness: the monolith's default (no args) is the TUI; `buran agent --acp` is the headless ACP server. One process = one session. Named after the Buran shuttle (15.11.1988 — the first spacecraft to launch, complete its mission, and land fully autonomously).
 
 The project starts from zero — **the repo currently has no code**. Your task: build the MVP to the spec below. The spec is settled through design rounds; do not revisit architectural decisions marked "FIXED" — they are agreed with the owner.
 
@@ -49,8 +49,8 @@ All HTTP in buran goes through **hclient** — the owner's own cross-platform as
 
 Implement:
 
-1. **`buran serve`** (bin `buran`) — headless ACP server (stdio): `initialize`, `newSession`, `prompt`, `stop`, streamed `session/update`, permission requests out.
-2. **`buran-tui`** (separate bin, e.g. `bu-tui` or feature-gated second binary) — TUI client over ACP: ratatui + crossterm. Minimum: session, text stream, approve/deny permission. The TUI is a separate showcase binary, not part of `serve`; the ACP stdio contract between the two binaries is the seam.
+1. **`buran agent --acp`** (thin bin `buran-agent --acp`) — headless ACP server (stdio): `initialize`, `newSession`, `prompt`, `stop`, streamed `session/update`, permission requests out.
+2. **`buran` default = TUI** — TUI client over ACP: ratatui + crossterm (session, text stream, approve/deny). `buran attach --acp` bridges stdio for external ACP clients (Zed). The ACP stdio contract between agent and client is the seam.
 3. **LLM loop**: OpenAI-compatible endpoint (base_url + api_key + model from config), streaming via hclient SSE, tool-call loop against connected MCP servers.
 4. **MCP client**: spawn stdio servers from `.mcp.json`, `tools/list` → `tools/call`. Use `rmcp` (the official Rust MCP SDK).
 5. **Config**: providers + MCP servers + skills (global `~/.config/buran/config.toml` + project-level; project MCP servers are read from `.mcp.json`).
@@ -66,7 +66,7 @@ Explicitly **not** in MVP: subagents (v2, below), A2A (v3), WASM plugins (reject
 - `rmcp` — MCP SDK.
 - **`hclient`** (+ `hclient-mock` as dev-dependency) — all HTTP and SSE. No reqwest, no other HTTP stack, no hand-rolled SSE.
 - `tokio` + `serde`/`serde_json` — runtime and configs.
-- `ratatui` + `crossterm` — only in the TUI binary (separate bin or feature, so `buran serve` does not carry them).
+- `ratatui` + `crossterm` — only in the monolith's TUI code (the thin `buran-agent` does not carry them).
 - `tracing` + `tracing-subscriber` — logs to file/stderr, never into the ACP stdio channel (!).
 
 **Forbidden**: wasmtime/extism in v1; provider-specific SDKs (openai, anthropic crates); reqwest or any HTTP client other than hclient.

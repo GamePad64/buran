@@ -15,19 +15,34 @@ _Lightweight agent harness in Rust, in the style of Pi: an ACP agent with MCP to
 
 ## Quickstart
 
+## Binaries
+
+Consolidated per ADR 0022: one monolith plus one thin agent server.
+
+- **`buran`** (alias `bu`) — the monolith. Default (no args) is the TUI;
+  subcommands: `buran agent --acp` (ACP server over stdio), `buran tui`,
+  `buran attach --acp` (stdio bridge for external ACP clients, e.g. Zed),
+  `buran hub`, `buran webui`, `buran tool shell`, `buran doctor`,
+  `buran sessions`, `buran mcp list`, `buran subagents`.
+- **`buran-agent`** — the thin agent-only server (`buran-agent --acp`),
+  what hub children run; links no TUI/webui code.
+
+Release archives contain `buran`, `buran-agent`, and the `bu` symlink.
+
+## Quickstart
+
 ```bash
 # Build (stable Rust, no runtime dependencies)
-cargo install --path crates/buran        # the agent server
-cargo install --path crates/buran-tui    # the terminal client
+cargo install --path crates/buran        # the monolith (bu alias)
 
 # Check your setup: provider, MCP servers, skills; offers ACT on first run
 buran doctor
 
-# Serve over ACP stdio (editors/clients speak ACP; buran-tui drives it too)
-buran serve
+# Serve over ACP stdio (editors/clients speak ACP; the TUI drives it too)
+buran agent --acp
 
 # Or drive a session from the terminal
-buran-tui
+buran            # or: bu
 ```
 
 ## Configuration
@@ -267,13 +282,12 @@ The client may call only `initialize / newSession / loadSession / prompt / stop 
 
 ## Hub: one session, many clients
 
-`buran-hub` is the session hub (ADR 0015): it owns every `buran serve` agent process and multiplexes the TUI, the WebUI, and Zed onto shared live sessions. Clients connect over a unix socket; the hub fans `session/update` out to every subscriber, admits one prompt per session at a time (a second concurrent prompt gets `-32000 session busy`), and resolves permission questions first-reply-wins — the first subscriber to answer decides, every other dialog closes via a `_buran/permissionResolved` notification.
+The hub (`buran hub`; the standalone `buran-hub` binary is a deprecated wrapper) is the session hub (ADR 0015): it owns every `buran serve` agent process and multiplexes the TUI, the WebUI, and Zed onto shared live sessions. Clients connect over a unix socket; the hub fans `session/update` out to every subscriber, admits one prompt per session at a time (a second concurrent prompt gets `-32000 session busy`), and resolves permission questions first-reply-wins — the first subscriber to answer decides, every other dialog closes via a `_buran/permissionResolved` notification.
 
 ```bash
-cargo install --path crates/buran-hub        # the hub binary
-cargo install --path crates/buran-webui      # the web UI (serves the embedded SPA)
-
-buran-hub install                            # write + start the systemd user unit
+# The hub and webui live in the monolith since ADR 0022; the standalone
+# buran-hub/buran-webui binaries are deprecated one-cycle wrappers.
+buran hub install                            # write + start the systemd user unit
 systemctl --user status buran-hub            # long-lived hub with a live hub.json
 ```
 

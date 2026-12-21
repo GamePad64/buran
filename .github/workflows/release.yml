@@ -78,7 +78,11 @@ jobs:
       - name: Build (musl via cargo-zigbuild)
         if: runner.os == 'Linux' && contains(matrix.target, 'musl')
         shell: bash
-        run: cargo zigbuild --release --target ${{ matrix.target }} -p buran-agent -p buran-tui
+        env:
+          # Release builds run the agent-purity size check
+          # (crates/buran/tests/agent_purity.rs skips it without this).
+          BURAN_PURITY_RELEASE: '1'
+        run: cargo zigbuild --release --target ${{ matrix.target }} -p buran -p buran-agent
 
       - name: Build
         if: runner.os != 'Linux' || !contains(matrix.target, 'musl')
@@ -87,17 +91,32 @@ jobs:
           # gnu cross targets: point rust at the GNU cross linker.
           CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER: aarch64-linux-gnu-gcc
           CARGO_TARGET_RISCV64GC_UNKNOWN_LINUX_GNU_LINKER: riscv64-linux-gnu-gcc
-        run: cargo build --release --target ${{ matrix.target }} -p buran-agent -p buran-tui
+        env:
+          # Release builds run the agent-purity size check
+          # (crates/buran/tests/agent_purity.rs skips it without this).
+          BURAN_PURITY_RELEASE: '1'
+        run: cargo build --release --target ${{ matrix.target }} -p buran -p buran-agent
 
+      # ADR 0022 release matrix: archive = `buran` + `buran-agent`
+      # (+ `bu` symlink on Unix; on Windows the symlink becomes a real
+      # `buran-agent.exe` copy — no symlink support). The deprecated
+      # wrapper binaries (buran-hub / buran-webui / shell-mcp) stay OUT
+      # of the archives: they are dev-transition builds for one release
+      # cycle, installed via `cargo install --path crates/...` only.
       - name: Package
         shell: bash
         run: |
           dir="buran-${{ matrix.target }}"
           mkdir -p "$dir"
-          for bin in buran buran-tui; do
+          for bin in buran buran-agent; do
             cp "target/${{ matrix.target }}/release/$bin" "$dir/" 2>/dev/null \
               || cp "target/${{ matrix.target }}/release/$bin.exe" "$dir/"
           done
+          if [[ "${{ matrix.archive }}" == zip ]]; then
+            cp "$dir/buran-agent.exe" "$dir/bu.exe"
+          else
+            ln -s buran "$dir/bu"
+          fi
           if [[ "${{ matrix.archive }}" == zip ]]; then
             out="buran-${{ matrix.target }}.zip"
             # Windows runners ship 7z but not zip (first release run:
