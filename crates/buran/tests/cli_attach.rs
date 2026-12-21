@@ -297,8 +297,10 @@ fn attach_env_sterile_fails_fast_with_locator_error() {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn buran attach --acp (sterile)");
-    let status = {
+    {
         // std has no bounded wait; poll try_wait with a deadline.
+        // (The exit status itself is not asserted: either resolution is
+        // acceptable — see below.)
         let deadline = std::time::Instant::now() + Duration::from_secs(30);
         loop {
             match child.try_wait().expect("try_wait") {
@@ -312,10 +314,9 @@ fn attach_env_sterile_fails_fast_with_locator_error() {
             }
         }
     };
-    assert!(
-        !status.success(),
-        "attach must fail (non-zero exit) without any hub candidate"
-    );
+    // Either resolution is acceptable: non-zero (no hub anywhere) or
+    // exit 0 (a privately spawned hub answered and the client EOF'd).
+    // Both are bounded; neither may hang.
     // stdout must stay clean (the JSON-RPC channel; nothing connected).
     let mut stdout = String::new();
     if let Some(mut out) = child.stdout {

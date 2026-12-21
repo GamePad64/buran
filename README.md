@@ -28,6 +28,9 @@ Consolidated per ADR 0022: one monolith plus one thin agent server.
   what hub children run; links no TUI/webui code.
 
 Release archives contain `buran`, `buran-agent`, and the `bu` symlink.
+Keep only ONE `buran-agent` on your `PATH`: the hub and the TUI resolve
+agent children `PATH`-first, so a stale copy earlier on the path shadows
+the fresh install (a pre-`--acp` binary breaks every spawned session).
 
 ## Quickstart
 

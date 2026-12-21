@@ -49,10 +49,22 @@ pub struct HubProcess {
 impl HubProcess {
     /// Spawns the agent command as a hub on a free localhost port and
     /// polls `/health` until it answers. `home` is passed as the child's
-    /// `HOME` so the hub reads the same config the TUI would.
+    /// `HOME` so the hub reads the same config the TUI would. The DEFAULT
+    /// agent string (`buran-agent serve --acp`) is resolved to an absolute
+    /// path first ([`resolve_agent_path`]) — the flagship `buran` (TTY)
+    /// path must not die on ENOENT just because the install archive's dir
+    /// is not on `PATH`. An explicitly passed `--agent` string is honored
+    /// verbatim (the user's escape hatch).
     pub async fn spawn(agent_command: &str, home: &str) -> anyhow::Result<Self> {
         let port = free_port();
-        let mut args = shell_split(agent_command);
+        let agent_command = if agent_command == DEFAULT_AGENT {
+            resolve_agent_path(agent_command, exe_dir().as_deref())
+                .to_string_lossy()
+                .into_owned()
+        } else {
+            agent_command.to_string()
+        };
+        let mut args = shell_split(&agent_command);
         if args.is_empty() {
             bail!("empty agent command");
         }
@@ -182,4 +194,98 @@ fn free_port() -> u16 {
 /// two consistent instead of silently diverging.
 fn shell_split(s: &str) -> Vec<String> {
     s.split_whitespace().map(String::from).collect()
+}
+
+/// The default `--agent` value (must match the monolith's `TuiArgs`
+/// clap default — one string, two surfaces).
+pub const DEFAULT_AGENT: &str = "buran-agent serve --acp";
+
+/// Resolve the default agent command's PROGRAM to an absolute path so the
+/// spawn cannot die on ENOENT when the install dir is not on `PATH`
+/// (fix round 2, review item 3). Resolution order: `exe_dir/buran-agent`
+/// (the deploy layout keeps the family together), then each `PATH` dir.
+/// `exe_dir` injectable for tests (`current_exe` cannot be faked).
+/// Returns the command's program path only; the args (`serve --acp`)
+/// flow through unchanged — an unresolved lookup returns the command
+/// string's first word untouched (PATH resolution stays the fallback).
+pub fn resolve_agent_path(
+    agent_command: &str,
+    exe_dir: Option<&std::path::Path>,
+) -> std::path::PathBuf {
+    let first = agent_command.split_whitespace().next().unwrap_or("");
+    let suffix = std::env::consts::EXE_SUFFIX;
+    let name = if suffix.is_empty() {
+        first.to_string()
+    } else {
+        format!("{first}{suffix}")
+    };
+    if let Some(dir) = exe_dir {
+        let candidate = dir.join(&name);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    if let Some(path) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path) {
+            let candidate = dir.join(&name);
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+    }
+    std::path::PathBuf::from(first)
+}
+
+/// The current executable's directory, for the next-to-exe lookup.
+fn exe_dir() -> Option<std::path::PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(std::path::Path::to_path_buf))
+}
+
+#[cfg(test)]
+mod resolve_tests {
+    use super::*;
+
+    #[test]
+    fn prefers_buran_agent_next_to_exe() {
+        let tmp = tempfile::tempdir().unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let name = if suffix.is_empty() {
+            "buran-agent"
+        } else {
+            "buran-agent.exe"
+        };
+        std::fs::write(tmp.path().join(name), b"").unwrap();
+        let resolved = resolve_agent_path(DEFAULT_AGENT, Some(tmp.path()));
+        assert_eq!(resolved, tmp.path().join(name));
+    }
+
+    #[test]
+    fn falls_back_to_bare_name_when_nowhere_found() {
+        let tmp = tempfile::tempdir().unwrap();
+        let resolved = resolve_agent_path(DEFAULT_AGENT, Some(tmp.path()));
+        assert_eq!(resolved, std::path::PathBuf::from("buran-agent"));
+    }
+
+    #[test]
+    fn exe_suffix_applied_on_windows_shaped_names() {
+        // Host-platform pin: the candidate name must carry EXE_SUFFIX.
+        let tmp = tempfile::tempdir().unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let name = if suffix.is_empty() {
+            "buran-agent"
+        } else {
+            "buran-agent.exe"
+        };
+        std::fs::write(tmp.path().join(name), b"").unwrap();
+        assert!(tmp.path().join(name).is_file());
+        // And a non-suffixed file is NOT found when suffix is non-empty
+        // (that's the Windows shadowing this check exists for).
+        if !suffix.is_empty() {
+            std::fs::write(tmp.path().join("buran-agent"), b"").unwrap();
+            let resolved = resolve_agent_path(DEFAULT_AGENT, Some(tmp.path()));
+            assert_eq!(resolved, tmp.path().join(name));
+        }
+    }
 }

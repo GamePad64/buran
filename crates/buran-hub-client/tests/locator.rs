@@ -349,15 +349,18 @@ while True:
 }
 
 #[tokio::test]
-async fn private_spawn_uses_acp_shape() {
+async fn private_spawn_uses_monolith_shape() {
     let tmp = tempfile::tempdir().unwrap();
     let log = tmp.path().join("argv.log");
     unsafe { std::env::set_var("ARGV_LOG", &log) };
     let stub = write_recording_stub(tmp.path());
     // The override hook is spawn-only; no state record participates.
-    let (conn, prov) = buran_hub_client::locator::test_hooks::spawn_resolved_with_override(&stub)
-        .await
-        .unwrap();
+    let (conn, prov) = buran_hub_client::locator::test_hooks::spawn_resolved_with_override(
+        &stub,
+        buran_hub_client::locator::test_hooks::HubShape::Monolith,
+    )
+    .await
+    .unwrap();
     assert!(matches!(prov, HubProvenance::PrivateHub(_)));
     conn.close();
     let lines = std::fs::read_to_string(&log).unwrap();
@@ -366,40 +369,30 @@ async fn private_spawn_uses_acp_shape() {
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
     assert_eq!(args.len(), 1, "one spawn, no retry: {args:?}");
-    assert_eq!(args[0][0], "serve");
-    assert_eq!(args[0][1], "--acp");
+    assert_eq!(args[0][0], "hub");
+    assert_eq!(args[0][1], "serve");
     assert_eq!(args[0][2], "--socket");
     unsafe { std::env::remove_var("ARGV_LOG") };
 }
 
 #[tokio::test]
-async fn private_spawn_retries_legacy_when_acp_rejected() {
+async fn private_spawn_skips_arg_rejected_candidate() {
     let tmp = tempfile::tempdir().unwrap();
     let log = tmp.path().join("argv.log");
     unsafe { std::env::set_var("ARGV_LOG", &log) };
-    // Legacy stub: exit(2) (clap's unknown-argument code) when --acp is
-    // present; otherwise behave like a hub.
-    let bin = tmp.path().join("legacy-hub.py");
+    // Shape-skewed stub: dies fast with clap's unknown-argument wording
+    // (the ArgRejected marker) whatever it is given — the resolver must
+    // mark it rejected, and the full spawn loop moves to the NEXT
+    // candidate (the retry test below covers the single-candidate path).
+    let bin = tmp.path().join("skewed-hub.py");
     std::fs::write(
         &bin,
         r#"#!/usr/bin/python3
-import socket, os, sys, time, json
+import os, sys, json
 with open(os.environ['ARGV_LOG'], 'a') as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
-if '--acp' in sys.argv:
-    # clap 4's unknown-argument output: the shim's sniff target.
-    sys.stderr.write("error: unexpected argument '--acp' found\n")
-    sys.exit(2)
-p = sys.argv[sys.argv.index('--socket') + 1]
-if os.path.exists(p): os.unlink(p)
-s = socket.socket(socket.AF_UNIX)
-s.bind(p)
-s.listen(1)
-while True:
-    c, _ = s.accept()
-    b = c.recv(1)
-    if b == b'J': c.sendall(b'J')
-    time.sleep(60)
+sys.stderr.write("error: unexpected argument '--socket' found\n")
+sys.exit(2)
 "#,
     )
     .unwrap();
@@ -408,20 +401,27 @@ while True:
     perms.set_mode(0o755);
     std::fs::set_permissions(&bin, perms).unwrap();
 
-    let (conn, prov) = buran_hub_client::locator::test_hooks::spawn_resolved_with_override(&bin)
-        .await
-        .unwrap();
-    assert!(matches!(prov, HubProvenance::PrivateHub(_)));
-    conn.close();
+    let result = buran_hub_client::locator::test_hooks::spawn_resolved_with_override(
+        &bin,
+        buran_hub_client::locator::test_hooks::HubShape::Legacy,
+    )
+    .await;
+    assert!(
+        matches!(
+            result,
+            Err(buran_hub_client::locator::LocateError::SpawnTimeout { .. })
+        ),
+        "single arg-rejected candidate => SpawnTimeout, got Ok(_)"
+    );
     let lines = std::fs::read_to_string(&log).unwrap();
     let args: Vec<Vec<String>> = lines
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect();
-    assert_eq!(args.len(), 2, "probe + legacy retry: {args:?}");
-    assert!(args[0].contains(&"--acp".to_string()));
-    assert!(!args[1].contains(&"--acp".to_string()));
-    assert_eq!(args[1][0], "serve");
+    // Exactly ONE probe spawn (no blind retry of a rejected shape).
+    assert_eq!(args.len(), 1, "one probe only: {args:?}");
+    // Legacy shape: the argv prefix is bare "serve".
+    assert_eq!(args[0][0], "serve");
     unsafe { std::env::remove_var("ARGV_LOG") };
 }
 
@@ -451,7 +451,11 @@ sys.exit(1)
     perms.set_mode(0o755);
     std::fs::set_permissions(&bin, perms).unwrap();
 
-    let result = buran_hub_client::locator::test_hooks::spawn_resolved_with_override(&bin).await;
+    let result = buran_hub_client::locator::test_hooks::spawn_resolved_with_override(
+        &bin,
+        buran_hub_client::locator::test_hooks::HubShape::Legacy,
+    )
+    .await;
     // The probe guard survives (no retry): the connect polling times out.
     assert!(
         matches!(
@@ -467,4 +471,92 @@ sys.exit(1)
         .collect();
     assert_eq!(args.len(), 1, "probe only, NO legacy retry: {args:?}");
     unsafe { std::env::remove_var("ARGV_LOG") };
+}
+
+// --- Fix round 2, review M3: the REAL resolver against REAL binaries. ---
+// No stubs on the argv path: the actual `buran` monolith is resolved and
+// spawned exactly as production does, and its socket must answer the
+// dialect handshake. This is the test that would have caught the
+// dead-shape spawn (`serve --acp --socket` — no binary accepts it).
+
+/// Build the workspace `buran` monolith (not a bin of this crate) and
+/// return its artifact path (the empirical `cli_attach.rs` pattern).
+fn buran_bin() -> std::path::PathBuf {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .to_path_buf();
+    let status = std::process::Command::new("cargo")
+        .current_dir(&root)
+        .args(["build", "-p", "buran", "--bin", "buran"])
+        .status()
+        .expect("spawn cargo build for buran");
+    assert!(status.success(), "buran monolith build failed: {status}");
+    root.join("target/debug/buran")
+}
+
+#[tokio::test]
+async fn real_resolver_spawns_real_monolith_hub() {
+    // current_exe here is the TEST harness; its dir has no `buran`, so
+    // the resolver falls through to the exe-dir candidates we control:
+    // copy the real monolith next to a fake exe dir? current_exe cannot
+    // be faked. Instead the PATH branch is exercised: put the real
+    // monolith FIRST on PATH via a dir symlink/copy.
+    let tmp = tempfile::tempdir().unwrap();
+    let bin_dir = tmp.path().join("bin");
+    std::fs::create_dir(&bin_dir).unwrap();
+    let real = buran_bin();
+    let link = bin_dir.join(exe_symlink_name("buran"));
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&real, &link).unwrap();
+    #[cfg(not(unix))]
+    std::fs::copy(&real, &link).unwrap();
+
+    // PATH prepend: the candidate loop reads PATH directly (not the
+    // parent's exec resolution), so this works.
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    unsafe { std::env::set_var("PATH", format!("{}:{old_path}", bin_dir.display())) };
+
+    // resolve_socket: candidates > systemd (no unit in tmp HOME) > private
+    // spawn (on the resolver's OWN scratch socket — explicit/socket paths
+    // only apply when something is already listening).
+    unsafe {
+        std::env::set_var("HOME", tmp.path());
+        std::env::set_var("XDG_STATE_HOME", tmp.path().join("state"));
+        std::env::set_var("XDG_CONFIG_HOME", tmp.path().join("config"));
+    }
+    unsafe { std::env::remove_var("BURAN_HUB_SOCKET") };
+
+    let result = buran_hub_client::locator::resolve_socket(None).await;
+    // Restore env BEFORE asserts (panic safety).
+    unsafe { std::env::set_var("PATH", &old_path) };
+
+    let (resolved, provenance) = result.expect("resolver must spawn the real monolith hub");
+    assert!(
+        matches!(provenance, HubProvenance::PrivateHub(_)),
+        "expected private spawn, got {provenance:?}"
+    );
+    // THE assertion, redone by hand: the spawned REAL monolith must
+    // answer the dialect handshake on its socket (resolve_socket already
+    // proved it once; this re-proves it through an independent connect).
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::UnixStream::connect(&resolved)
+        .await
+        .expect("connect to the privately spawned hub");
+    stream.write_all(b"J").await.expect("dialect byte");
+    let mut buf = [0u8; 1];
+    stream.read_exact(&mut buf).await.expect("dialect answer");
+    assert_eq!(buf[0], b'J', "real monolith answers the handshake");
+    drop(provenance); // kill the hub
+}
+
+/// The symlink/copy target name with the platform exe suffix.
+fn exe_symlink_name(name: &str) -> String {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if suffix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}{suffix}")
+    }
 }

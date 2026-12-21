@@ -294,10 +294,11 @@ impl HubState {
 /// anywhere) would break.
 ///
 /// Resolution order: `buran-agent` on `PATH` (`serve --acp` — the
-/// consolidated surface), then a legacy `buran` on `PATH` (bare `serve`;
-/// also what the PATH-stub test setups pin), then `buran-agent` next to
-/// this executable, then the pre-consolidation `"buran serve"` fallback
-/// string. PATH precedes next-to-exe because the tests stub the agent
+/// consolidated surface), then a legacy `buran` on `PATH`, then
+/// `buran-agent` next to this executable, then the `"buran serve --acp"`
+/// bare-name fallback string (PATH resolves it; the agent's own
+/// deprecation hint covers the dialect flag on legacy builds). PATH
+/// precedes next-to-exe because the tests stub the agent
 /// through PATH while the real `buran-agent` sits in the shared cargo
 /// target dir next to the hub under test — and in real deployments both
 /// install locations put the binary on PATH.
@@ -312,22 +313,35 @@ pub fn default_agent_bin() -> String {
     fn which(name: &str) -> Option<std::path::PathBuf> {
         let path = std::env::var("PATH").ok()?;
         std::env::split_paths(&path)
-            .map(|dir| dir.join(name))
+            .map(|dir| dir.join(exe_suffixed(name)))
             .find(|p| p.is_file())
     }
     if let Some(p) = which("buran-agent") {
         return format!("{} serve --acp", p.display());
     }
     if let Some(p) = which("buran") {
-        return format!("{} serve", p.display());
+        return format!("{} serve --acp", p.display());
     }
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
-        && dir.join("buran-agent").is_file()
     {
-        return format!("{} serve --acp", dir.join("buran-agent").display());
+        let sibling = dir.join(exe_suffixed("buran-agent"));
+        if sibling.is_file() {
+            return format!("{} serve --acp", sibling.display());
+        }
     }
-    "buran serve".to_string()
+    "buran serve --acp".to_string()
+}
+
+/// Binary filename with the platform exe suffix (`buran` / `buran.exe`;
+/// Windows executables are only findable with the suffix).
+pub(crate) fn exe_suffixed(name: &str) -> String {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if suffix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}{suffix}")
+    }
 }
 
 /// Run the hub on `socket` until SIGINT/SIGTERM. Writes the `hub.json`
@@ -1371,15 +1385,53 @@ mod tests {
         // inherit it. The ENV_LOCK serializes env mutation (Edition 2024
         // unsafe-env precedent in registry.rs tests).
         let store_dir = tempfile::tempdir().unwrap();
+        // Hermetic PATH too: `default_agent_bin` resolves `buran-agent`/
+        // `buran` from PATH, and a dev machine may carry a STALE installed
+        // buran (pre-`--acp`) that the spawn then fails against. A stub
+        // `buran` answering the canned ACP handshake keeps the fixture
+        // agent-agnostic — same shape as the attach/e2e tests' stubs.
+        let stub_dir = store_dir.path().join("stub-bin");
+        std::fs::create_dir_all(&stub_dir).unwrap();
+        let stub = stub_dir.join("buran");
+        std::fs::write(
+            &stub,
+            r#"#!/bin/bash
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"fake-agent-session"}}\n' "$id"
+      ;;
+  esac
+done
+"#,
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        let old_path = std::env::var("PATH").unwrap_or_default();
         let state = {
             let _env = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
             unsafe {
                 std::env::set_var("XDG_STATE_HOME", store_dir.path().join("state"));
+                std::env::set_var("PATH", format!("{}:{old_path}", stub_dir.display()));
             }
             HubState::new(crate::registry::Registry::new().handle())
             // Guard dropped here — clippy forbids holding a std guard
             // across await; the state snapshot above is what matters.
         };
+        // The stub must outlive the fixture: the session/new spawn happens
+        // LATER in the test, and default_agent_bin re-stats the stub from
+        // PATH. Forgetting the tempdir leaks it for the process lifetime
+        // (test processes are one-shot; the state snapshot already pinned
+        // XDG_STATE_HOME the same way).
+        std::mem::forget(store_dir);
         let (reader, writer) = tokio::io::split(hub_end);
         tokio::spawn(serve_connection(reader, writer, state.clone()));
         let mut sub = TestSubscriber { stream: sub_end };
@@ -1754,7 +1806,7 @@ mod tests {
                 id: "s1".into(),
                 store_id: None,
                 cwd: "/tmp/proj".into(),
-                agent_bin: "buran serve".into(),
+                agent_bin: "buran serve --acp".into(),
                 state: SessionState::Live,
             })
             .await;

@@ -322,6 +322,8 @@ pub mod test_hooks {
 
     pub use super::record_socket_if_alive;
 
+    pub use super::HubShape;
+
     /// The unit path `try_systemd_start` would gate on for `env`; exposed
     /// so the install test can pin install/locator path agreement.
     /// The unit path `try_systemd_start` would gate on for `env`; exposed
@@ -420,10 +422,11 @@ pub mod test_hooks {
     /// shim tests pin.
     pub async fn spawn_resolved_with_override(
         bin: &Path,
+        shape: super::HubShape,
     ) -> Result<(LocatedConnection, HubProvenance), LocateError> {
         let tmp = tempfile::tempdir().map_err(LocateError::Spawn)?;
         let socket = tmp.path().join("hub.sock");
-        let guard = spawn_private_hub_resolved(bin, &socket, Some(tmp)).await?;
+        let guard = spawn_private_hub_resolved(bin, shape, &socket, Some(&tmp)).await?;
         match connect_polling(&socket).await {
             Some(conn) => Ok((conn, HubProvenance::PrivateHub(Box::new(guard)))),
             None => Err(LocateError::SpawnTimeout {
@@ -546,70 +549,155 @@ fn which_systemctl() -> Option<PathBuf> {
 /// whose first candidate must yield to PATH stubs (tests) and the
 /// user's installed agent. See the comment there for the full rationale.
 ///
-/// The new-surface spawn is `<bin> serve --acp --socket <path>`; a child
-/// that exits immediately (the pre-`--acp` surface rejects the flag) is
-/// retried ONCE with the legacy `serve --socket` shape — a version-skew
-/// guard for mixed old/new installs on one machine.
+/// The private spawn creates a HUB, so only hub-capable binaries are
+/// candidates, each with its own argv shape (verified against the real
+/// artifacts, fix round 2):
+/// - monolith `buran`: `hub serve --socket <path>`
+/// - legacy standalone `buran-hub`: `serve --socket <path>`
+///
+/// `buran-agent` is NEVER a hub candidate: its serve surface rejects
+/// `--socket` outright (it is an agent, not a hub). Neither shape
+/// carries `--acp` — the dialect flag belongs to the AGENT serve
+/// surface; the hub socket speaks its own framing dialect. Version-skew
+/// note: both shapes have existed since the consolidation landed, so no
+/// per-candidate fallback remains; a candidate that dies fast with a
+/// clap rejection is SKIPPED in favor of the next candidate (see
+/// `spawn_private_hub_resolved`).
 async fn spawn_private_hub(
     socket: &Path,
     tmp: Option<tempfile::TempDir>,
 ) -> Result<PrivateHubGuard, LocateError> {
-    let exe_dir = std::env::current_exe()
+    let mut candidates = hub_candidates();
+    if candidates.is_empty() {
+        // Nothing found: keep the historical fallback name (its failure
+        // surfaces through the caller's connect polling as SpawnTimeout).
+        candidates.push((PathBuf::from(exe_name("buran-hub")), HubShape::Legacy));
+    }
+    for (bin, shape) in candidates {
+        if !bin.is_file() {
+            continue;
+        }
+        let guard = spawn_private_hub_resolved(&bin, shape, socket, tmp.as_ref()).await?;
+        match guard.state {
+            PrivateHubState::Spawned => return Ok(guard.into_spawned(tmp)),
+            PrivateHubState::ArgRejected => continue,
+        }
+    }
+    // Every candidate rejected the shape (or died): no hub anywhere.
+    Err(LocateError::Spawn(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "no hub-capable binary accepted a spawn shape (buran hub serve / buran-hub serve)",
+    )))
+}
+
+/// Outcome of one candidate's spawn attempt.
+#[derive(Debug)]
+pub(crate) enum PrivateHubState {
+    /// The child is (presumably) alive and binding the socket.
+    Spawned,
+    /// The child died immediately with a clap-style argument rejection:
+    /// a version-skewed binary; the caller should try the next candidate.
+    ArgRejected,
+}
+
+/// Which argv shape a hub-capable binary understands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HubShape {
+    /// The consolidated monolith: `hub serve --socket <path>`.
+    Monolith,
+    /// The legacy standalone hub: `serve --socket <path>`.
+    Legacy,
+}
+
+impl HubShape {
+    /// The argv prefix before `--socket <path>`.
+    fn args(&self) -> &'static [&'static str] {
+        match self {
+            HubShape::Monolith => &["hub", "serve"],
+            HubShape::Legacy => &["serve"],
+        }
+    }
+}
+
+/// Hub-capable candidates in resolution order: `buran` (monolith) next
+/// to the current executable, then the legacy `buran-hub` next to it,
+/// then the same two on `PATH`. Filenames carry the platform exe suffix
+/// (Windows: `.exe`).
+fn hub_candidates() -> Vec<(PathBuf, HubShape)> {
+    let mut out = Vec::new();
+    let mut push = |dir: &Path, name: &str, shape: HubShape| {
+        out.push((dir.join(exe_name(name)), shape));
+    };
+    if let Some(dir) = std::env::current_exe()
         .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf));
-    let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Some(dir) = &exe_dir {
-        candidates.push(dir.join("buran-agent"));
-        candidates.push(dir.join("buran-hub"));
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    {
+        push(&dir, "buran", HubShape::Monolith);
+        push(&dir, "buran-hub", HubShape::Legacy);
     }
     if let Some(path) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path) {
-            candidates.push(dir.join("buran-agent"));
-            candidates.push(dir.join("buran-hub"));
+            push(&dir, "buran", HubShape::Monolith);
+            push(&dir, "buran-hub", HubShape::Legacy);
         }
     }
-    let bin = candidates
-        .into_iter()
-        .find(|c| c.is_file())
-        .unwrap_or_else(|| PathBuf::from("buran-hub"));
-    spawn_private_hub_resolved(&bin, socket, tmp).await
+    out
 }
 
-/// Spawn with the resolved binary: try the consolidated `serve --acp
-/// --socket` shape first; if the child exits immediately (a legacy hub
-/// that does not know `--acp` — the only observable symptom, since the
-/// spawn syscall succeeds even for rejected args), retry once with the
-/// legacy `serve --socket` shape. A legacy child that ALSO dies is
-/// returned as-is: the caller's connect polling reports the honest
-/// `SpawnTimeout` instead of a guessed error.
+/// Binary filename with the platform exe suffix (`buran` / `buran.exe`).
+fn exe_name(name: &str) -> String {
+    let suffix = std::env::consts::EXE_SUFFIX;
+    if suffix.is_empty() {
+        name.to_string()
+    } else {
+        format!("{name}{suffix}")
+    }
+}
+
+/// Attempt ONE candidate with ONE shape. Version-skew shim: a fast
+/// death WITH a clap-style argument rejection is reported as
+/// [`PrivateHubState::ArgRejected`] so the caller moves to the next
+/// candidate (a shape-skewed binary on a mixed old/new machine). ANY
+/// OTHER fast death (unrelated crash, bad config, a stub that ignores
+/// args) is NOT a rejection: the guard is returned in `Spawned` state
+/// and the caller's connect polling reports the honest `SpawnTimeout`
+/// with the guard's exit + stderr as the evidence — an unrelated
+/// failure must not be masked by trying more shapes.
 async fn spawn_private_hub_resolved(
     bin: &Path,
+    shape: HubShape,
     socket: &Path,
-    tmp: Option<tempfile::TempDir>,
+    tmp: Option<&tempfile::TempDir>,
 ) -> Result<PrivateHubGuard, LocateError> {
-    // The probe runs WITHOUT the tempdir: replacing the guard below would
-    // drop it and delete the socket's directory under the legacy retry.
-    let mut guard = spawn_private_hub_args(bin, &["--acp".to_string()], socket, None).await?;
+    // The probe runs WITHOUT the tempdir: it is handed to the SURVIVING
+    // guard only (dropping it mid-loop would delete the socket's
+    // directory under a later candidate).
+    let flags: Vec<String> = shape.args().iter().map(|s| (*s).to_string()).collect();
+    let mut guard = spawn_private_hub_args(bin, &flags, socket, None).await?;
     if child_died_immediately(&mut guard.child).await {
         let stderr = take_child_stderr(&mut guard).await;
-        // Retry ONLY when the death looks like an argument rejection
-        // (clap's "unexpected argument" for a pre-`--acp` binary). A stub
-        // or wrapper that ignores its arguments and dies for an unrelated
-        // reason (bad config, missing file, crash) would otherwise be
-        // silently relaunched as a legacy hub without `--acp` — masking
-        // the real failure behind a second spawn. No arg-rejection marker
-        // in stderr: keep the guard (its exit + stderr are the evidence)
-        // and let the caller's connect polling surface the honest
-        // SpawnTimeout.
         if looks_like_arg_rejection(stderr.as_deref()) {
-            guard = spawn_private_hub_args(bin, &[], socket, tmp).await?;
+            guard.state = PrivateHubState::ArgRejected;
         } else {
-            guard_with_tmp(&mut guard, tmp);
+            guard.state = PrivateHubState::Spawned;
+            guard_with_tmp(&mut guard, borrowed_tmp(tmp));
         }
     } else {
-        guard_with_tmp(&mut guard, tmp);
+        guard.state = PrivateHubState::Spawned;
+        guard_with_tmp(&mut guard, borrowed_tmp(tmp));
     }
     Ok(guard)
+}
+
+/// Convert a borrowed scratch dir into the guard's owned slot WITHOUT
+/// deleting it when the guard dies: the tempdir is OWNED by the caller
+/// (spawn loop) and only moved into the surviving guard via
+/// `into_spawned`, so this placeholder keeps the borrow lifetime honest.
+/// (Type-level no-op: the guard's `_tmp` slot stays `None` here; the
+/// caller's tempdir outlives the loop and lands on the winner.)
+fn borrowed_tmp(tmp: Option<&tempfile::TempDir>) -> Option<tempfile::TempDir> {
+    let _ = tmp;
+    None
 }
 
 /// Drain whatever the probe child wrote to stderr (best-effort, bounded):
@@ -661,11 +749,9 @@ async fn take_child_stderr(guard: &mut PrivateHubGuard) -> Option<String> {
     read_piped_stderr(&mut stderr).await
 }
 
-/// Spawn a hub process and take ownership of its lifetime in the returned
-/// guard. Invoked as `<bin> serve [flags] --socket <path>` plus any `extra`
-/// arguments; test stubs parse the same shape. `flags` carries the dialect
-/// arguments between `serve` and `--socket` (`["--acp"]` for the
-/// consolidated surface, empty for the legacy probe/retry).
+/// Spawn a hub process and take ownership of its lifetime in the
+/// returned guard: `<bin> <extra...> --socket <path>` — `extra` is the
+/// candidate's full subcommand argv (test-only override hook).
 async fn spawn_private_hub_with(
     bin: &Path,
     extra: &[String],
@@ -675,16 +761,18 @@ async fn spawn_private_hub_with(
     spawn_private_hub_args(bin, extra, socket, tmp).await
 }
 
-/// The spawn primitive: `<bin> serve <flags...> --socket <path> <extra...>`.
+/// The spawn primitive: `<bin> <subargv...> --socket <path>`. `subargv`
+/// is the candidate's shape prefix (`["hub", "serve"]` monolith,
+/// `["serve"]` legacy) — the FULL subcommand path, not flags after a
+/// fixed "serve".
 async fn spawn_private_hub_args(
     bin: &Path,
-    flags: &[String],
+    subargv: &[String],
     socket: &Path,
     tmp: Option<tempfile::TempDir>,
 ) -> Result<PrivateHubGuard, LocateError> {
     let mut cmd = Command::new(bin);
-    cmd.arg("serve");
-    cmd.args(flags);
+    cmd.args(subargv);
     cmd.arg("--socket");
     cmd.arg(socket);
     cmd.stdin(std::process::Stdio::null());
@@ -699,6 +787,7 @@ async fn spawn_private_hub_args(
         child,
         socket: socket.to_path_buf(),
         _tmp: tmp,
+        state: PrivateHubState::Spawned,
     })
 }
 
@@ -722,11 +811,24 @@ pub struct PrivateHubGuard {
     /// Scratch directory holding the socket; removed with the guard so no
     /// stale socket file outlives the hub.
     _tmp: Option<tempfile::TempDir>,
+    /// Spawn-loop outcome (pub(crate) visibility of the enum): `Spawned`
+    /// means the child is presumed alive; `ArgRejected` means it died
+    /// fast on a clap rejection and the resolver should try the next
+    /// candidate.
+    pub(crate) state: PrivateHubState,
 }
 
 impl PrivateHubGuard {
     pub fn socket_path(&self) -> &Path {
         &self.socket
+    }
+
+    /// Consume a `Spawned`-state guard and attach the scratch tempdir
+    /// (the spawn loop ran the probe without it so a later candidate
+    /// keeps the directory alive).
+    fn into_spawned(mut self, tmp: Option<tempfile::TempDir>) -> PrivateHubGuard {
+        guard_with_tmp(&mut self, tmp);
+        self
     }
 }
 
@@ -734,5 +836,26 @@ impl Drop for PrivateHubGuard {
     fn drop(&mut self) {
         // `start_kill` is async-safe: sends SIGKILL without awaiting.
         let _ = self.child.start_kill();
+    }
+}
+
+#[cfg(test)]
+mod shape_tests {
+    use super::*;
+
+    #[test]
+    fn monolith_shape_args() {
+        assert_eq!(HubShape::Monolith.args(), &["hub", "serve"]);
+        assert_eq!(HubShape::Legacy.args(), &["serve"]);
+    }
+
+    #[test]
+    fn candidate_names_carry_exe_suffix() {
+        let expected = if std::env::consts::EXE_SUFFIX.is_empty() {
+            "buran".to_string()
+        } else {
+            format!("buran{}", std::env::consts::EXE_SUFFIX)
+        };
+        assert_eq!(exe_name("buran"), expected);
     }
 }

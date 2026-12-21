@@ -30,9 +30,74 @@ struct TestHub {
     socket: std::path::PathBuf,
 }
 
+/// The real thin-agent binary (not a bin of this crate): built on
+/// demand, same empirical pattern as the hub tests.
+fn buran_agent_bin() -> std::path::PathBuf {
+    let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .ancestors()
+        .nth(2)
+        .expect("workspace root")
+        .to_path_buf();
+    let status = std::process::Command::new("cargo")
+        .current_dir(&root)
+        .args([
+            "build",
+            "-p",
+            "buran",
+            "--bin",
+            "buran-agent",
+            "--no-default-features",
+        ])
+        .status()
+        .expect("spawn cargo build for buran-agent");
+    assert!(status.success(), "buran-agent build failed: {status}");
+    root.join("target/debug/buran-agent")
+}
+
 impl TestHub {
     async fn spawn() -> Self {
         let dir = tempfile::tempdir().unwrap();
+        // Hermetic PATH: the hub's session/new resolves the agent via
+        // default_agent_bin (PATH-first), and a dev machine may carry a
+        // STALE installed buran (pre-`--acp`) that the spawn fails
+        // against. A canned-handshake stub keeps the fixture
+        // agent-agnostic; the tempdir is leaked so the stub outlives the
+        // test's spawn window (process-per-test makes the leak free).
+        {
+            let stub_dir = dir.path().join("stub-bin");
+            std::fs::create_dir_all(&stub_dir).unwrap();
+            // A shim `buran` that execs the REAL buran-agent (accepts
+            // `serve --acp`): the child must be a genuine ACP server —
+            // the TUI catalog test depends on the child writing a real
+            // transcript into the (isolated) store.
+            let agent_bin = buran_agent_bin();
+            let stub = stub_dir.join("buran");
+            std::fs::write(
+                &stub,
+                format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", agent_bin.display()),
+            )
+            .unwrap();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&stub, std::fs::Permissions::from_mode(0o755)).unwrap();
+            }
+            let old_path = std::env::var("PATH").unwrap_or_default();
+            unsafe {
+                std::env::set_var("PATH", format!("{}:{old_path}", stub_dir.display()));
+                // Isolate the catalog store too: the hub's catalog scan
+                // reads the default store root; without this the test
+                // sees the developer's real sessions.
+                std::env::set_var("XDG_STATE_HOME", dir.path().join("state"));
+            }
+            // Keep the stub dir alive for the process lifetime: the
+            // session/new spawn re-stats the stub from PATH later, after
+            // the fixture's tempdir would otherwise have been deleted.
+            // Leak an owned copy of the path (the tempdir itself still
+            // deletes its EMPTY dir at scope end — harmless for the
+            // already-pinned file inside).
+            std::mem::forget(stub_dir);
+        }
         let socket = dir.path().join("hub.sock");
         let record = dir.path().join("state").join("buran").join("hub.json");
         // The hub writes the record after binding but bails on failure —
