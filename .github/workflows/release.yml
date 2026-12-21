@@ -96,8 +96,8 @@ jobs:
       # itself (host triple, target/release/) and greps + size-checks
       # the artifact, so it needs no awareness of this workflow's
       # target/<triple>/release layout on cross legs. Cross legs build
-      # the same feature-gated graph, so the symbol check is still
-      # exercised; only the size number is host-leg-only.
+      # the same feature-gated graph; verification (greps + size) is
+      # host-leg-only — cross legs get no test step.
       - name: Test (thin-agent purity, host leg)
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         shell: bash
