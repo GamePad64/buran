@@ -18,6 +18,27 @@ use anyhow::{Context, bail};
 /// fails loudly instead.
 const HUB_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Installs the ring crypto provider for rustls unless one is already
+/// set. Copied from `buran::llm::ensure_crypto_provider`: since the
+/// binary consolidation the TUI lib must not depend on the `buran`
+/// crate (the monolith depends on buran-tui — the reverse edge would be
+/// a cycle), and this is its entire used surface.
+fn ensure_crypto_provider() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let provider = hclient_tls_rustls::rustls::crypto::CryptoProvider::get_default();
+        if provider.is_none() {
+            // `ring::default_provider` is deprecated in favor of the PQ
+            // default, but the PQ default requires the aws-lc backend —
+            // and this function exists to install RING when hclient's
+            // backend is the one linked. Deliberate choice; silence the
+            // deprecation.
+            #[allow(deprecated)]
+            let _ = hclient_tls_rustls::rustls::crypto::ring::default_provider().install_default();
+        }
+    });
+}
+
 /// One spawned hub child.
 pub struct HubProcess {
     child: Child,
@@ -73,7 +94,7 @@ impl HubProcess {
         // Two-backend workspace (hclient links ring, the connectome
         // sibling links aws-lc-rs): rustls cannot auto-select, so install
         // the provider before any TLS config is built.
-        buran::llm::ensure_crypto_provider();
+        ensure_crypto_provider();
         let client = hclient::Client::new().context("hclient client")?;
         let deadline = tokio::time::Instant::now() + HUB_STARTUP_TIMEOUT;
         while tokio::time::Instant::now() < deadline {
@@ -100,7 +121,7 @@ impl HubProcess {
         // Two-backend workspace (hclient links ring, the connectome
         // sibling links aws-lc-rs): rustls cannot auto-select, so install
         // the provider before any TLS config is built.
-        buran::llm::ensure_crypto_provider();
+        ensure_crypto_provider();
         let client = hclient::Client::new().context("hclient client")?;
         let resp = client
             .get(format!("{}/health", self.base_url()))

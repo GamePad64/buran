@@ -1,5 +1,6 @@
 pub mod acp;
 pub mod agentsmd;
+pub mod cli;
 pub mod compact;
 pub mod doctor;
 pub mod hooks;

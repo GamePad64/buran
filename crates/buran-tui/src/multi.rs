@@ -126,18 +126,18 @@ impl NewOverlay {
 
 pub async fn run_multi(
     terminal: &mut Terminal<CrosstermBackend<std::io::Stdout>>,
-    cli: &crate::cli::Cli,
+    options: &crate::cli::TuiOptions,
     theme: &ratcn::Theme,
 ) -> anyhow::Result<()> {
     let home = std::env::var("HOME").unwrap_or_else(|_| "/".into());
     // Spawn vs attach (Task 4): `--hub <socket>` attaches to an external
     // hub (no ownership, nothing killed on exit); otherwise spawn the
     // TUI-owned hub as before.
-    let (mut manager, base) = if let Some(socket) = &cli.hub {
+    let (mut manager, base) = if let Some(socket) = &options.hub {
         let manager = SessionManager::attach_hub(socket).await?;
         (manager, None)
     } else {
-        let hub = HubProcess::spawn(&cli.agent, &home).await?;
+        let hub = HubProcess::spawn(&options.agent, &home).await?;
         let base = hub.base_url();
         let manager = SessionManager::new(hub).await?;
         (manager, Some(base))
@@ -174,13 +174,13 @@ pub async fn run_multi(
     // on its per-session connection. Fork is a documented loss over the
     // hub v1 dialect (no fork parameter on `session/load`): resume the
     // source, note it in the transcript.
-    if cli.resume.is_some() || cli.fork.is_some() {
-        let target = cli
+    if options.resume.is_some() || options.fork.is_some() {
+        let target = options
             .resume
             .clone()
-            .or_else(|| cli.fork.clone())
+            .or_else(|| options.fork.clone())
             .expect("resume or fork checked above");
-        let socket: Option<&std::path::Path> = cli.hub.as_deref();
+        let socket: Option<&std::path::Path> = options.hub.as_deref();
         let (mut conn, _provenance) = buran_hub_client::locator::locate(socket)
             .await
             .map_err(|e| anyhow::anyhow!("hub locate failed: {e}"))?;
@@ -201,7 +201,7 @@ pub async fn run_multi(
                 _ => break,
             }
         }
-        if cli.fork.is_some()
+        if options.fork.is_some()
             && let Some(view) = manager.slot_view_mut(0)
         {
             view.append_assistant(

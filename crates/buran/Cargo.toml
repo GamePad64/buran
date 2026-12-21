@@ -10,6 +10,13 @@ description = "Lightweight ACP agent harness: one binary, zero built-in tools, e
 name = "buran"
 path = "src/main.rs"
 
+# The monolith main (ADR 0022). Temporarily named `buran-full` so the
+# existing `buran` bin — and the tests that spawn it — keep the serve
+# behavior until Task 2 sorts the bin names.
+[[bin]]
+name = "buran-full"
+path = "src/bin/buran.rs"
+
 [dependencies]
 buran-core = { path = "../buran-core" }
 jiff.workspace = true
@@ -38,6 +45,12 @@ dirs.workspace = true
 toml_edit.workspace = true
 tokio-util.workspace = true
 tracing-appender.workspace = true
+# The monolith's tui subcommand drives buran-tui directly (ADR 0022);
+# the thin agent bin does not touch any of these.
+buran-tui = { path = "../buran-tui" }
+ratatui = "0.30"
+crossterm = "0.29"
+ratcn = { version = "=0.2.0", features = ["crossterm"] }
 
 [dev-dependencies]
 assert_cmd.workspace = true

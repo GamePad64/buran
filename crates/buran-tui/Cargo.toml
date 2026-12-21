@@ -7,9 +7,6 @@ repository.workspace = true
 description = "TUI client for buran over the hub"
 
 [dependencies]
-# The config loader (global + project merge) lives in the `buran` crate;
-# the TUI consumes only its `[tui]` section, not the harness runtime.
-buran = { path = "../buran" }
 buran-core = { path = "../buran-core" }
 uuid.workspace = true
 jiff.workspace = true
@@ -18,8 +15,11 @@ serde.workspace = true
 serde_json.workspace = true
 anyhow.workspace = true
 thiserror.workspace = true
-clap.workspace = true
 tracing.workspace = true
+# Installs the ring rustls provider before any TLS config is built (the
+# two-backend workspace rule); the call was previously re-exported by the
+# `buran` crate, which this lib no longer depends on.
+hclient-tls-rustls = "0.1.0-alpha.17"
 tracing-subscriber.workspace = true
 # default-features = false: feature unification would force the sibling
 # connectome deps to compile under --no-default-features (ADR 0016).
