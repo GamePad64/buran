@@ -35,17 +35,25 @@ Two binaries in the standard bundle; one binary does it all.
 
 Busybox-style: one file, subcommands.
 
-| Subcommand | Today's equivalent |
-|---|---|
-| `buran serve` (default) | `buran serve` — unchanged, the zero-tool ACP server |
-| `buran tui` | `buran-tui` (bu-tui) |
-| `buran hub` | `buran-hub serve` |
-| `buran hub attach` | `buran-hub attach` (stdio bridge for external ACP clients) |
-| `buran webui` | `buran-webui` |
-| `buran tool shell` | `shell-mcp` — a full MCP-over-stdio server as a subcommand |
-| `buran doctor` / `sessions` / `mcp list` / `subagents` | unchanged |
+Owner-settled surface (each subcommand is THE product, no aliases of
+convenience):
 
-- `buran serve` in the monolith runs the SAME code as `buran-agent`
+| Subcommand | Meaning | Today's equivalent |
+|---|---|---|
+| `buran agent --acp` | the ACP server (explicit; `--acp` names the dialect) | `buran serve` |
+| `buran` (default, no args) | the TUI, attaching to a hub if one is found, else a private one | `bu-tui` |
+| `buran hub` | the hub; a command aimed at systemd units / scripting | `buran-hub serve` |
+| `buran hub attach` | stdio bridge for external ACP clients (Zed) | `buran-hub attach` |
+| `buran webui` | the webui server | `buran-webui` |
+| `buran tool shell` | shell MCP-over-stdio server as a subcommand | `shell-mcp` |
+| `buran doctor` / `sessions` / `mcp list` / `subagents` | unchanged | — |
+
+- The default subcommand is the TUI, NOT the agent: humans type
+  `buran`; machines get told explicitly (`buran agent --acp` from hub
+  units, `.mcp.json`, systemd). The old implicit `serve` default is
+  retired.
+
+- `buran agent --acp` in the monolith runs the SAME code as `buran-agent`
   (one lib crate); the difference is what the *binary* links, not what
   the process does.
 - `buran tool shell` is a separate PROCESS (the binary re-executes
