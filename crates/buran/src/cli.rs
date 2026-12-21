@@ -47,6 +47,9 @@ pub enum Command {
     /// The TUI client (today's `buran-tui` binary, folded into the
     /// monolith by ADR 0022)
     Tui(TuiArgs),
+    /// Attach this process's stdio to a hub's unix socket (the ACP
+    /// stdio bridge; today's `buran-hub attach`, folded in by ADR 0022)
+    Attach(AttachArgs),
 }
 
 #[derive(clap::Args, Debug)]
@@ -123,12 +126,41 @@ pub struct TuiArgs {
     pub agent: String,
 }
 
+// Manual Default (not derive): `agent`'s derived None would be an empty
+// string, silently diverging from the clap `default_value` above. The
+// monolith's no-args TUI path builds TuiArgs programmatically and must
+// match what the CLI surface actually produces.
+impl Default for TuiArgs {
+    fn default() -> Self {
+        Self {
+            hub: None,
+            resume: None,
+            fork: None,
+            agent: "buran-agent serve".to_string(),
+        }
+    }
+}
+
+#[derive(clap::Args, Debug, Default)]
+pub struct AttachArgs {
+    /// Dialect flag, mirroring `serve --acp`: bare `attach` prints the
+    /// same deprecation hint and behaves as `--acp`.
+    #[arg(long)]
+    pub acp: bool,
+    /// Hub socket path override; without it the locator resolves
+    /// explicit > BURAN_HUB_SOCKET > state record > systemd > private
+    /// spawn (a private hub lives for the attach session).
+    #[arg(long)]
+    pub socket: Option<std::path::PathBuf>,
+}
+
 /// Where the no-args default dispatch sends the caller.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DefaultChoice {
     /// Both stdin and stdout are TTYs: run the interactive TUI.
     Tui,
-    /// At least one stream is piped: run (once wired) the attach path.
+    /// At least one stream is piped: run the attach path (the stdio
+    /// bridge to a hub socket).
     Attach,
 }
 
@@ -150,11 +182,20 @@ pub fn dispatch_default(stdin_tty: bool, stdout_tty: bool) -> DefaultChoice {
 /// for anything the caller does not handle (monolith-only surfaces like
 /// `tui`).
 pub fn dispatch_command(cmd: Command) -> anyhow::Result<()> {
+    // The deprecation hint names the spelling the user actually typed
+    // (`agent` included — it is an alias, not an excuse).
+    let typed_hint = match cmd {
+        Command::Serve(_) => Some("serve"),
+        Command::Agent(_) => Some("agent"),
+        _ => None,
+    };
     match cmd {
         Command::Serve(args) | Command::Agent(args) => {
-            if !args.acp {
+            if let Some(typed) = typed_hint
+                && !args.acp
+            {
                 eprintln!(
-                    "note: bare `serve` is deprecated; use `serve --acp` (behaving as --acp)"
+                    "note: bare `{typed}` is deprecated; use `{typed} --acp` (behaving as --acp)"
                 );
             }
             buran::run::serve(

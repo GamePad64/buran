@@ -50,6 +50,11 @@ tracing-appender.workspace = true
 # the thin agent bin does not touch any of these. Optional: pulled in
 # only through the `client-full` feature below.
 buran-tui = { path = "../buran-tui", optional = true }
+# The attach bridge (`attach --acp` ≡ `buran-hub attach`) reuses the
+# hub's stdio↔socket bridge verbatim. default-features = false per the
+# ADR 0016 discipline: the hub's connectome layer must not be forced
+# into the monolith graph.
+buran-hub = { path = "../buran-hub", default-features = false, optional = true }
 ratatui = { version = "0.30", optional = true }
 crossterm = { version = "0.29", optional = true }
 ratcn = { version = "=0.2.0", features = ["crossterm"], optional = true }
@@ -61,7 +66,7 @@ ratcn = { version = "=0.2.0", features = ["crossterm"], optional = true }
 default = ["client-full"]
 # Client-side surfaces of the monolith (ADR 0022): the TUI stack only —
 # hub/webui/shell-mcp are separate crates and stay out of this graph.
-client-full = ["dep:buran-tui", "dep:ratatui", "dep:crossterm", "dep:ratcn"]
+client-full = ["dep:buran-tui", "dep:buran-hub", "dep:ratatui", "dep:crossterm", "dep:ratcn"]
 
 [dev-dependencies]
 assert_cmd.workspace = true

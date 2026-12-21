@@ -69,6 +69,18 @@ fn thin_agent_bin_has_no_client_symbols() {
         );
     }
 
+    // Task 4 additions: the attach bridge lives in buran-hub (a
+    // client-full-only dep). The thin agent must not carry the hub's
+    // server side or the bridge — only buran-hub-client's locator could
+    // legitimately appear, and it does not (the thin graph links no hub
+    // crates at all; pinned by these needles).
+    for needle in ["buran-hub/src/", "buran_hub::attach"] {
+        assert!(
+            !haystack.contains(needle),
+            "thin agent binary contains `{needle}` symbols; the client-full gate leaked"
+        );
+    }
+
     // The size ceiling only means something on a stripped release
     // artifact (the debug build is ~300 MB of debug info), and a release
     // build is too slow for the default gate. Opt in when touching the

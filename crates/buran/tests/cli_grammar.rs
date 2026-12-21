@@ -151,24 +151,28 @@ fn dispatch_default_is_pinned() {
     assert_eq!(dispatch_default(false, false), DefaultChoice::Attach);
 }
 
-/// Step 3: pipe both streams of a real child — the attach stub must
-/// fire (stderr message, non-zero exit), not the TUI.
+/// Step 3 (updated in Task 4): pipe both streams of a real child — the
+/// attach path runs, never the TUI, and never the old stub marker.
+/// The exit code is NOT pinned here: the locator may private-spawn a
+/// hub (exit 0 after the immediate stdin EOF) or fail to find any hub
+/// binary (non-zero) — both are legitimate attach-path outcomes, and
+/// which one fires depends on the environment.
 #[test]
-fn piped_default_dispatch_hits_attach_stub() {
+fn piped_default_dispatch_goes_to_attach_not_tui() {
     let output = std::process::Command::new(env!("CARGO_BIN_EXE_buran"))
+        .env_remove("BURAN_HUB_SOCKET")
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
         .output()
         .expect("spawn the monolith");
-    assert!(
-        !output.status.success(),
-        "attach stub must exit non-zero, got {}",
-        output.status
-    );
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
-        stderr.contains("attach: wired in task 4"),
-        "stderr was: {stderr}"
+        !stderr.contains("attach: wired in task 4"),
+        "the attach stub marker must be gone, stderr was: {stderr}"
+    );
+    assert!(
+        !stderr.contains("this `buran` binary was built without the client-full feature"),
+        "piped dispatch must not hit the thin-build bail, stderr was: {stderr}"
     );
 }

@@ -30,11 +30,32 @@ fn main() -> anyhow::Result<()> {
                 .build()?;
             rt.block_on(run_tui(args))
         }
+        // `attach --acp` ≡ today's `buran-hub attach`; bare `attach` is
+        // deprecated the same way `serve` is — a stderr hint, then the
+        // same handler (the dialect is already ACP-over-stdio).
+        #[cfg(feature = "client-full")]
+        Some(Command::Attach(args)) => {
+            if !args.acp {
+                eprintln!(
+                    "note: bare `attach` is deprecated; use `attach --acp` (behaving as --acp)"
+                );
+            }
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(buran_hub::attach::run(args.socket))
+        }
         // Thin build (`--no-default-features`): no client surfaces are
         // compiled in — every command names the binary that handles it.
         #[cfg(not(feature = "client-full"))]
-        Some(Command::Tui(_)) => {
-            anyhow::bail!("tui: this `buran` binary was built without the client-full feature")
+        Some(cmd @ (Command::Tui(_) | Command::Attach(_))) => {
+            anyhow::bail!(
+                "{}: this `buran` binary was built without the client-full feature",
+                match cmd {
+                    Command::Tui(_) => "tui",
+                    _ => "attach",
+                }
+            )
         }
         // No args: a real terminal on both streams means a human — TUI;
         // anything piped means a caller — the attach path (Task 4).
@@ -48,12 +69,7 @@ fn main() -> anyhow::Result<()> {
                     let rt = tokio::runtime::Builder::new_current_thread()
                         .enable_all()
                         .build()?;
-                    rt.block_on(run_tui(buran::cli::TuiArgs {
-                        hub: None,
-                        resume: None,
-                        fork: None,
-                        agent: "buran-agent serve".to_string(),
-                    }))
+                    rt.block_on(run_tui(buran::cli::TuiArgs::default()))
                 }
                 #[cfg(not(feature = "client-full"))]
                 {
@@ -63,8 +79,24 @@ fn main() -> anyhow::Result<()> {
                 }
             }
             DefaultChoice::Attach => {
-                eprintln!("attach: wired in task 4");
-                std::process::exit(1);
+                // The stdio bridge to a hub socket (ADR 0022): locator
+                // defaults apply when no explicit socket was given —
+                // including the private-spawn fallback (a hub appears
+                // for this attach session, exactly like `buran-hub
+                // attach`). The locator needs tokio.
+                #[cfg(feature = "client-full")]
+                {
+                    let rt = tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()?;
+                    rt.block_on(buran_hub::attach::run(None))
+                }
+                #[cfg(not(feature = "client-full"))]
+                {
+                    anyhow::bail!(
+                        "attach: this `buran` binary was built without the client-full feature"
+                    )
+                }
             }
         },
     }

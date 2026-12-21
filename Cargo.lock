@@ -575,6 +575,7 @@ dependencies = [
  "assert_cmd",
  "axum",
  "buran-core",
+ "buran-hub",
  "buran-tui",
  "clap",
  "crossterm",
