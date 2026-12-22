@@ -117,6 +117,9 @@ fn agent_env(home: &std::path::Path) -> Vec<(String, String)> {
         format!("#!/bin/sh\nexec \"{}\" \"$@\"\n", buran_bin().display()),
     )
     .unwrap();
+    // Alias for default_agent_bin's PATH-first `buran-agent` lookup — a
+    // real installed buran-agent must not shadow this stub.
+    std::fs::hard_link(&stub, stub_dir.join("buran-agent")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

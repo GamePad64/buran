@@ -92,6 +92,11 @@ done
         ),
     )
     .unwrap();
+    // Cover BOTH names default_agent_bin resolves: `buran-agent`
+    // (PATH-first) and legacy `buran`. Without the agent-name alias a
+    // REAL installed buran-agent on the machine's PATH shadows the stub
+    // and the test exercises the wrong binary.
+    std::fs::hard_link(&stub, stub_dir.join("buran-agent")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

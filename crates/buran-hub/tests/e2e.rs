@@ -225,6 +225,9 @@ fn stub_path(root: &std::path::Path, real_buran: &std::path::Path) -> std::path:
     );
     let stub = stub_dir.join("buran"); // the spawner's hard-coded `"buran serve"` name
     std::fs::write(&stub, script).unwrap();
+    // Alias for default_agent_bin's PATH-first `buran-agent` lookup — a
+    // real installed buran-agent must not shadow this stub.
+    std::fs::hard_link(&stub, stub_dir.join("buran-agent")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;

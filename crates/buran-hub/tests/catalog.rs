@@ -75,6 +75,10 @@ done
 "#;
     let stub = stub_dir.join("buran");
     std::fs::write(&stub, format!("#!/bin/bash\n{script}")).unwrap();
+    // Cover BOTH names default_agent_bin resolves (`buran-agent`
+    // PATH-first, legacy `buran`) so a real installed buran-agent on the
+    // machine's PATH cannot shadow the stub.
+    std::fs::hard_link(&stub, stub_dir.join("buran-agent")).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
