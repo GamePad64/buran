@@ -1727,7 +1727,8 @@ mod tests {
         let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
         let theme = Theme::default_dark();
         let area = Rect::new(0, 0, 80, 24);
-        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         let mut layout = DrawLayout::default();
         terminal
             .draw(|frame| layout = draw(frame, area, &mut app, &mut ratcn, &theme))
