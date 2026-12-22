@@ -69,11 +69,13 @@ tools with ids from `list()`). Peer-to-peer mailboxes remain out of scope
 
 ## Config
 
-- New `[hub.subagents]` section: `enabled` (default **false**, opt-in),
-  `max_children`, `timeout_secs` — ADR 0011's knobs move here.
-- The monolith's `[subagents]` section is removed; reading a config that
-  contains it logs a deprecation warning pointing at `[hub.subagents]`
-  (ignored, not an error).
+- The existing `[subagents]` section is kept unchanged — `enabled`
+  (default **false**, opt-in), `max_children`, `timeout_secs`, `model`.
+  ADR 0011's knobs do not move to `[hub.subagents]`: renaming a working
+  section breaks existing configs for no gain. The section becomes the
+  single source of truth for the hub-side service.
+- No deprecation machinery: the old process model's code is deleted, the
+  config section survives as-is.
 - Session registration stays pure config: the doctor/first-run flow
   offers to add the subagents MCP server entry to `.mcp.json` (a config
   line, no harness code branch). The harness still knows nothing about
@@ -83,7 +85,7 @@ tools with ids from `list()`). Peer-to-peer mailboxes remain out of scope
 
 - Delete `crates/buran/src/subagents.rs` and its spawn/wait driver.
 - `buran subagents` → thin status command: shows whether the hub is
-  running, whether `[hub.subagents].enabled` is set, the live child list
+  running, whether `[subagents].enabled` is set, the live child list
   (via the hub state file / registry snapshot), and prints the
   `.mcp.json` registration snippet otherwise.
 - `tests/subagents_server.rs` and `tests/cli_subagents.rs` are reworked:
@@ -100,7 +102,7 @@ tools with ids from `list()`). Peer-to-peer mailboxes remain out of scope
   (`max_children`).
 - Registry/transcript: `subagent_of` head marker written and listed.
 - Monolith: thin CLI status output against a running hub fixture and a
-  non-running hub; deprecation warning on legacy `[subagents]` config.
+  non-running hub.
 
 ## Out of scope (v1)
 
