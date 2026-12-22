@@ -346,6 +346,46 @@ pub fn dispatch_command(cmd: Command) -> anyhow::Result<()> {
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
             buran::subagents::run(config, serve)
         }
+        // `tool subagents` shares the bare alias's handler here so the
+        // THIN agent bin (dispatch_command is its whole dispatch) can
+        // serve the facade too: an agent child's .mcp.json facade must
+        // run on buran-agent, which carries no monolith binary.
+        #[cfg(feature = "subagents")]
+        Command::Tool(buran::cli::ToolSub {
+            cmd: buran::cli::ToolCommand::Subagents { serve },
+        }) => {
+            let project = std::env::current_dir().ok();
+            let config =
+                buran_core::config::Config::load(project.as_deref(), |v| std::env::var(v).ok())
+                    .map_err(|e| anyhow::anyhow!("{e}"))?;
+            buran::subagents::run(config, serve)
+        }
+        // `tool shell` must dispatch here too, for the same reason: a
+        // hub-spawned agent child loads the repo's .mcp.json (which
+        // registers `buran tool shell`) and serves it from the THIN
+        // buran-agent process. shell-mcp is a light workspace crate —
+        // it rides client-full (not the thin graph, keeping agent
+        // purity), and the monolith's bin dispatch stays as the
+        // idempotent second arm.
+        #[cfg(feature = "client-full")]
+        Command::Tool(buran::cli::ToolSub {
+            cmd:
+                buran::cli::ToolCommand::Shell {
+                    max_timeout_ms,
+                    max_output_bytes,
+                    kill_grace_ms,
+                },
+        }) => {
+            let limits = shell_mcp::limits::Limits {
+                max_timeout_ms,
+                max_output_bytes,
+                kill_grace_ms,
+            };
+            let rt = tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()?;
+            rt.block_on(shell_mcp::serve::run(limits))
+        }
         Command::Mcp { cmd } => match cmd {
             buran::cli::McpCommand::List => buran::run::mcp_list(),
         },

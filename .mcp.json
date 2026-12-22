@@ -12,6 +12,7 @@
       "type": "stdio",
       "command": "buran",
       "args": [
+        "tool",
         "subagents",
         "--serve"
       ]
