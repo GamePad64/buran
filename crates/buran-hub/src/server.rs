@@ -1278,6 +1278,35 @@ async fn dispatch(
                 Err("connectome is not enabled on this hub (start with --connectome)".to_string())
             }
         },
+        // Subagents facade attach (ADR 0019, Task 1): a spawned agent
+        // child authenticates by claiming its hub session id over this
+        // dialect route; the hub validates the claim against the registry
+        // (the claim is NOT the authority) and answers the facade's MCP
+        // server descriptor. The facade instance itself lives in-process;
+        // later tasks expose its tools over the child's stdio MCP server.
+        "_buran/subagentsAttach" => {
+            let claimed_session = params
+                .get("sessionId")
+                .and_then(|s| s.as_str())
+                .unwrap_or_default()
+                .to_string();
+            let endpoints = crate::subagents_mcp::HubEndpoints {
+                registry: state.registry.clone(),
+                mux: (*state.mux).clone(),
+                config: buran_core::config::Config::load(
+                    std::env::current_dir().ok().as_deref(),
+                    |var| std::env::var(var).ok(),
+                )
+                .map_err(|e| format!("config load failed: {e}"))?,
+            };
+            match crate::subagents_mcp::SubagentsFacade::attach(endpoints, claimed_session).await {
+                Ok(_facade) => Ok(serde_json::json!({
+                    "server": "buran-subagents",
+                    "tools": ["list"],
+                })),
+                Err(error) => Err(error.to_string()),
+            }
+        }
         other => Err(format!("method not found: {other}")),
     }
 }

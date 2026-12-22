@@ -15,3 +15,4 @@ pub mod serve_cli;
 pub mod server;
 pub mod session_mux;
 pub mod state_file;
+pub mod subagents_mcp;

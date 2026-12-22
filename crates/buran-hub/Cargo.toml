@@ -28,6 +28,9 @@ agent-client-protocol = { version = "5", features = ["stdio", "process"] }
 # The catalog (ADR 0020): the hub scans the sessions store directly —
 # the disk store is the record, the registry only mirrors children.
 buran-core = { path = "../buran-core" }
+# The subagents facade (ADR 0019): rmcp server-handler macros for the
+# tool surface (`list` now; spawn/send/wait later).
+rmcp = { workspace = true, default-features = false, features = ["server", "macros"] }
 
 [features]
 default = ["connectome"]
