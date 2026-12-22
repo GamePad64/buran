@@ -7,9 +7,6 @@ repository.workspace = true
 description = "TUI client for buran over the hub"
 
 [dependencies]
-buran-core = { path = "../buran-core" }
-uuid.workspace = true
-jiff.workspace = true
 tokio.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -20,13 +17,9 @@ tracing.workspace = true
 # two-backend workspace rule); the call was previously re-exported by the
 # `buran` crate, which this lib no longer depends on.
 hclient-tls-rustls = "0.1.0-alpha.17"
-tracing-subscriber.workspace = true
 # default-features = false: feature unification would force the sibling
 # connectome deps to compile under --no-default-features (ADR 0016).
 buran-hub-client = { path = "../buran-hub-client", default-features = false }
-# Feature-gated sibling dep (ADR 0016): the QR renderer only renders when
-# the hub announced a connectome link.
-buran-connectome = { path = "../buran-connectome", optional = true }
 
 # TestBackend (render tests) ships unconditionally in 0.30 via ratatui-core.
 ratatui = "0.30"
@@ -36,13 +29,7 @@ similar = "3.3"
 # Multi-session mode (ADR 0016): TUI-owned hub over ACP-over-HTTP.
 # SSE decode ships in the default build (used by buran's LLM client too).
 hclient = { version = "0.1.0-alpha.20", features = ["default-transport", "json"] }
-dirs.workspace = true
 tui-markdown = "0.3.15"
-agent-client-protocol = { version = "5", features = ["stdio", "process"] }
-
-[features]
-default = ["connectome"]
-connectome = ["dep:buran-connectome"]
 
 [dev-dependencies]
 tempfile = "3"
