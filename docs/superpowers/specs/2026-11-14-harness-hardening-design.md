@@ -234,4 +234,3 @@ Testing:
 - Exact Rust target triple for the "rva23" string in the release matrix.
 - Background health monitoring for MCP (vs pure on-call restart).
 - Any TUI affordance for mode display or switching (explicit non-goal for v1.5.1).
-

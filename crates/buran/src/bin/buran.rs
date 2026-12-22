@@ -32,6 +32,18 @@ fn main() -> anyhow::Result<()> {
                     .map_err(anyhow::Error::msg)?;
             buran::subagents::run(config, serve)
         }
+        // `tool subagents` — the visible namespace form of the hidden
+        // bare alias above: same handler, same flags.
+        #[cfg(feature = "subagents")]
+        Some(Command::Tool(buran::cli::ToolSub {
+            cmd: buran::cli::ToolCommand::Subagents { serve },
+        })) => {
+            let project = std::env::current_dir().ok();
+            let config =
+                buran_core::config::Config::load(project.as_deref(), |v| std::env::var(v).ok())
+                    .map_err(anyhow::Error::msg)?;
+            buran::subagents::run(config, serve)
+        }
         // The hub surface (Task 5): `buran hub` ≡ `buran-hub`. Bare
         // `buran hub` (None) defaults to Serve — the old binary did, and
         // units/scripts must survive the wrapper's retirement unchanged.

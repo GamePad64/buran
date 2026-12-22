@@ -1,9 +1,49 @@
 {
   "mcpServers": {
+    "shell": {
+      "type": "stdio",
+      "command": "buran",
+      "args": [
+        "tool",
+        "shell"
+      ]
+    },
+    "subagents": {
+      "type": "stdio",
+      "command": "buran",
+      "args": [
+        "subagents",
+        "--serve"
+      ]
+    },
+    "http-client": {
+      "type": "stdio",
+      "command": "act",
+      "args": [
+        "run",
+        "--mcp",
+        "oci://actpkg.dev/library/http-client"
+      ]
+    },
+    "servo": {
+      "type": "stdio",
+      "command": "act",
+      "args": [
+        "run",
+        "--mcp",
+        "oci://actpkg.dev/library/servo"
+      ]
+    },
     "act-filesystem": {
       "type": "stdio",
       "command": "act",
-      "args": ["run", "--mcp", "oci://actpkg.dev/library/filesystem", "--allow", "fs"]
+      "args": [
+        "run",
+        "--mcp",
+        "oci://actpkg.dev/library/filesystem",
+        "--allow",
+        "fs"
+      ]
     }
   }
 }

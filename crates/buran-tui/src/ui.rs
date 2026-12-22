@@ -97,62 +97,8 @@ pub enum Action {
     Submit(String),
     /// Quit the app.
     Quit,
-    /// Open the session picker (Ctrl-R).
-    OpenPicker,
-    /// User picked a session in the picker; the loop switches.
-    SwitchSession(String),
     /// Nothing (consumed by the view: typing, scrolling, modal answers).
     None,
-}
-
-/// The session picker overlay. Opened with Ctrl-R when no turn is in
-/// flight and no permission modal is up; `rows`/`hidden` come from
-/// [`crate::sessions::catalog`].
-#[derive(Default)]
-pub struct Picker {
-    pub rows: Vec<crate::sessions::SessionRow>,
-    pub hidden: usize,
-    /// The id of the row the picker cursor is on (`None` = not moved yet;
-    /// the render reads the first row). Value-keyed so filtering the rows
-    /// cannot leave the cursor pointing at the wrong row. Managed together
-    /// with the scroll offset: the List reports both in one message, and
-    /// they must move atomically.
-    pub focused: Option<String>,
-    /// The top row of the 12-row window, as reported by the List with each
-    /// focus move. App-owned so the window follows the cursor across frames.
-    pub scroll_offset: usize,
-}
-
-impl Picker {
-    /// The id of the row the picker's cursor sits on, or the first row when
-    /// the cursor has not moved yet (the picker opens cursor-less; the first
-    /// arrow key moves onto the first row).
-    pub fn focused_id(&self) -> Option<String> {
-        let ids: Vec<&str> = self.rows.iter().map(|r| r.id.as_str()).collect();
-        if self.focused.as_deref().is_some_and(|id| ids.contains(&id)) {
-            self.focused.clone()
-        } else {
-            ids.first().map(|id| (*id).to_string())
-        }
-    }
-
-    /// Moves the cursor, wrapping circularly like the slash menu: Up on the
-    /// first row jumps to the last and back. The ratcn List clamps at the
-    /// edges (linear-nav stays put, no wrap), so the wrap is ours.
-    pub fn move_focus(&mut self, delta: i32, offset: usize) {
-        let len = self.rows.len();
-        if len == 0 {
-            return;
-        }
-        let current = self
-            .rows
-            .iter()
-            .position(|r| Some(&r.id) == self.focused.as_ref())
-            .unwrap_or(0);
-        let target = (current as i32 + delta).rem_euclid(len as i32) as usize;
-        self.focused = Some(self.rows[target].id.clone());
-        self.scroll_offset = offset;
-    }
 }
 
 /// One row of the slash-completion menu: the protocol's AvailableCommand
@@ -165,8 +111,9 @@ pub struct CommandRow {
 
 /// Whole UI state: transcript, the multi-line input (a ratcn
 /// [`TextAreaState`]), pending permission question, scroll offset (`None`
-/// = stick to bottom), turn status, the picker overlay when open, and the
-/// command registry + menu state.
+/// = stick to bottom), turn status, and the command registry + menu state.
+/// Session switching lives on the multi loop's Overview screen (ADR 0016);
+/// this view has no picker.
 #[derive(Default)]
 pub struct App {
     pub entries: Vec<Entry>,
@@ -181,7 +128,6 @@ pub struct App {
     /// Manual scroll offset from the bottom; `None` follows the tail.
     pub scroll: Option<u16>,
     pub streaming: bool,
-    pub picker: Option<Picker>,
     /// Slash commands from the agent's announcement (empty until one
     /// arrives: an old agent = no menu, '/' just types).
     pub commands: Vec<CommandRow>,
@@ -301,18 +247,15 @@ impl App {
     }
 
     /// Clears the input.
-    pub fn clear_input(&mut self) {
+    pub fn clear_input(&mut self, ) {
         self.input_state = TextAreaState::default();
     }
 
     /// Whether turn cancellation is available: a turn is streaming AND
     /// nothing else owns Esc (the permission modal answers the question,
-    /// the picker and the slash menu close themselves on Esc).
+    /// the slash menu closes itself on Esc).
     pub fn can_cancel(&self) -> bool {
-        self.streaming
-            && self.question.is_none()
-            && self.picker.is_none()
-            && self.menu_selected.is_none()
+        self.streaming && self.question.is_none() && self.menu_selected.is_none()
     }
 }
 
@@ -422,10 +365,10 @@ impl App {
     }
 
     /// Maps a key press to an action. Global keys are intercepted first
-    /// (the permission modal, the picker, quit, submit, the slash menu);
-    /// everything else routes through `ratcn`, which edits the input line
-    /// (readline keys: Ctrl+W, Alt+Backspace, Ctrl+K, Home/End, arrows)
-    /// and returns the new state as a message this method applies.
+    /// (the permission modal, quit, submit, the slash menu); everything
+    /// else routes through `ratcn`, which edits the input line (readline
+    /// keys: Ctrl+W, Alt+Backspace, Ctrl+K, Home/End, arrows) and returns
+    /// the new state as a message this method applies.
     pub fn on_key(&mut self, ratcn: &mut Ratcn<App, Msg>, key: KeyEvent) -> Action {
         if self.question.is_some() {
             let answer = match key.code {
@@ -440,44 +383,6 @@ impl App {
             return Action::None;
         }
 
-        // The picker captures the keyboard while open: navigation and
-        // confirm/cancel are its keys; everything else is dropped so a
-        // stray character cannot leak into the input buffer of a session
-        // the user is about to leave. The modal takes over the surface
-        // when open, so routing through `ratcn` would never reach the
-        // input line anyway — but the picker also needs circular wrap,
-        // which ratcn's linear navigation does not do, so Up/Down are
-        // intercepted before any surface routing.
-        if let Some(picker) = self.picker.as_mut() {
-            return match key.code {
-                KeyCode::Up => {
-                    picker.move_focus(-1, 0);
-                    Action::None
-                }
-                KeyCode::Down => {
-                    picker.move_focus(1, 0);
-                    Action::None
-                }
-                KeyCode::Enter => {
-                    let picker = self.picker.take().expect("checked Some above");
-                    match picker
-                        .rows
-                        .iter()
-                        .find(|row| Some(&row.id) == picker.focused.as_ref())
-                        .or_else(|| picker.rows.first())
-                    {
-                        Some(row) => Action::SwitchSession(row.id.clone()),
-                        None => Action::None,
-                    }
-                }
-                KeyCode::Esc => {
-                    self.picker = None;
-                    Action::None
-                }
-                _ => Action::None,
-            };
-        }
-
         // Ctrl+C: a selection in the input is a COPY request (ratcn's
         // field routes Ctrl+C itself and copies, without ending the
         // selection) — quit only when the clipboard stays empty.
@@ -490,16 +395,6 @@ impl App {
         }
         if key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL) {
             return Action::Quit;
-        }
-        // Picker opens only when idle: a switch mid-turn would race the
-        // in-flight prompt (and ACP prompt/stop semantics are not worth
-        // untangling for v1 of the picker). The status line says so.
-        if key.code == KeyCode::Char('r') && key.modifiers.contains(KeyModifiers::CONTROL) {
-            return if self.streaming {
-                Action::None
-            } else {
-                Action::OpenPicker
-            };
         }
 
         // Slash menu: '/' opens it (empty query = all commands), Tab
@@ -696,28 +591,13 @@ impl App {
     }
 
     /// Applies one runtime message. The message type is deliberately
-    /// narrow (input + focus): the transcript, the picker, and the modal
-    /// stay app-owned.
+    /// narrow (input + focus): the transcript, and the modal stay
+    /// app-owned.
     pub fn update(&mut self, msg: Msg) {
         match msg {
             Msg::InputChanged(state) => self.input_state = state,
             Msg::PermissionAnswered(answer) => self.answer_question(answer),
             Msg::FocusMoved(focus) => self.focus = focus,
-            Msg::PickerFocused(id, offset) => {
-                if let Some(picker) = self.picker.as_mut() {
-                    picker.focused = Some(id);
-                    picker.scroll_offset = offset;
-                }
-            }
-            // Enter is intercepted in `on_key` before the surface sees it
-            // (the result must be an Action for the event loop); a runtime
-            // commit that slips through — a click — just parks the cursor.
-            Msg::PickerSelected(_) => {}
-            Msg::PickerScroll(offset) => {
-                if let Some(picker) = self.picker.as_mut() {
-                    picker.scroll_offset = offset;
-                }
-            }
             Msg::MenuFocused(name, offset) => {
                 self.menu_focus = Some(name);
                 self.menu_scroll_offset = offset;
@@ -738,26 +618,12 @@ impl App {
 
 /// Messages the ratcn component runtime can emit. The input line is a
 /// ratcn `TextArea` (Task 2), so each edit arrives as a new
-/// [`TextAreaState`]; the picker, the modal, and the transcript stay
-/// app-owned and never produce messages.
+/// [`TextAreaState`]; the modal and the transcript stay app-owned and
+/// never produce messages.
 #[derive(Clone, Debug)]
 pub enum Msg {
     /// The input text, cursor, or selection changed; store the state.
     InputChanged(TextAreaState),
-    /// The picker's cursor moved to the row `id`, the window starting at
-    /// `offset`. The app owns both, so the List reports them together and
-    /// they are stored atomically.
-    #[allow(dead_code)]
-    PickerFocused(String, usize),
-    /// The picker committed a row (Enter/Space/click through the runtime).
-    /// Deliberately ignored in [`App::update`]: the app intercepts Enter
-    /// while the picker is open and answers [`Action::SwitchSession`]
-    /// directly, because the action has to travel back through the event
-    /// loop, which messages cannot do.
-    PickerSelected(#[allow(dead_code)] String),
-    /// The picker's window moved to start at `offset`.
-    #[allow(dead_code)]
-    PickerScroll(usize),
     /// The slash menu's cursor moved to the command `name` (value-keyed:
     /// filtering renumbers rows, the name does not), window at `offset`.
     #[allow(dead_code)]
@@ -806,106 +672,15 @@ pub fn declare_input_field(ctx: &mut DeclareCtx<'_, App, Msg>) {
     }
 }
 
-/// The picker's List, declared as a modal layer: components paint during
-/// `render`, before `draw` paints the transcript, so an overlay that
-/// covered the transcript has to be a ratcn layer — a plain component
-/// would be painted over by the transcript paragraph. The modal also
-/// dims what it covers and routes keys to its subtree (no menu keys
-/// reach the input line while it is open). Cursor and window are
-/// value-keyed: the id from [`Picker::focused_id`] and the stored offset.
-fn declare_picker(ctx: &mut DeclareCtx<'_, App, Msg>, theme: &Theme) {
-    let Some(picker) = ctx.state().picker.as_ref() else {
-        return;
-    };
-    // 3/4 width, up to 12 rows + footer + 2 border lines, centered.
-    let area = ctx.area();
-    let width = (area.width * 3 / 4).max(40).min(area.width);
-    let list_height = picker.rows.len().min(12) as u16;
-    let height = (list_height + 3).min(area.height);
-    let box_area = Rect {
-        x: area.x + (area.width - width) / 2,
-        y: area.y + (area.height - height) / 2,
-        width,
-        height,
-    };
-    let inner = Block::default().borders(Borders::ALL).inner(box_area);
-    let list_area = if picker.hidden > 0 {
-        Rect {
-            height: inner.height.saturating_sub(1),
-            ..inner
-        }
-    } else {
-        inner
-    };
-    let footer_area = Rect {
-        y: inner.y + inner.height.saturating_sub(1),
-        height: 1.min(inner.height),
-        ..inner
-    };
-    ctx.modal_scope(
-        ChildId::Static("picker"),
-        box_area,
-        ScopeOptions::default(),
-        |ctx| {
-            // Opaque base: Clear wipes the glyphs beneath the box, then the
-            // theme's surface fills it — the dimmed transcript never shows
-            // through the picker.
-            ctx.paint_widget(Clear, box_area);
-            ctx.paint_widget(
-                Block::default().style(Style::default().bg(theme.surface)),
-                box_area,
-            );
-            let rows = &ctx.state().picker.as_ref().expect("checked above").rows;
-            let items: Vec<ListItem<String>> = rows
-                .iter()
-                .map(|row| ListItem::new(row.id.clone(), picker_row_label(row)))
-                .collect();
-            let empty = items.is_empty();
-            ctx.component(
-                ChildId::Static("list"),
-                List::new(items)
-                    .item_focus(
-                        |app: &App| app.picker.as_ref().and_then(Picker::focused_id),
-                        Msg::PickerFocused,
-                    )
-                    .selection(
-                        |app: &App| app.picker.as_ref().and_then(Picker::focused_id),
-                        Msg::PickerSelected,
-                    )
-                    .focus_symbol(" > "),
-                list_area,
-            );
-            if empty {
-                ctx.paint_widget(
-                    Paragraph::new("no sessions in this directory")
-                        .style(Style::default().fg(Color::DarkGray)),
-                    list_area,
-                );
-            }
-            let hidden = ctx.state().picker.as_ref().map_or(0, |p| p.hidden);
-            if hidden > 0 {
-                ctx.paint_widget(
-                    Paragraph::new(Span::styled(
-                        format!("  {hidden} more in other directories (resume there to see them)"),
-                        Style::default().fg(Color::DarkGray),
-                    )),
-                    footer_area,
-                );
-            }
-        },
-    );
-}
-
 /// Renders one frame. The ratcn runtime declares the frame first — the
-/// input line as a [`TextArea`], the picker as a modal layer with its
-/// [`List`], the slash menu as a popup layer with its own [`List`] — then
-/// transcript/status paint as plain ratatui widgets (they sit beneath the
-/// ratcn layers, which is exactly why the overlays are layers).
-/// The inner geometry one `draw` pass actually painted. Draw is the
-/// SINGLE source of truth for these rects — callers (the multi loop's
-/// mouse path, future split layouts) must consume them, never re-derive
-/// coordinates by hand (that drift is what let the session tab overwrite
-/// the tab bar).
+/// input line as a [`TextArea`], the slash menu as a popup layer with its
+/// own [`List`] — then transcript/status paint as plain ratatui widgets
+/// (they sit beneath the ratcn layers, which is exactly why the overlays
+/// are layers). The inner geometry one `draw` pass actually painted.
+/// Draw is the SINGLE source of truth for these rects — callers (the multi
+/// loop's mouse path, future split layouts) must consume them, never
+/// re-derive coordinates by hand (that drift is what let the session tab
+/// overwrite the tab bar).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DrawLayout {
     /// The scrollable transcript region: `App::on_mouse`'s `transcript`
@@ -955,12 +730,11 @@ pub fn draw(
     // frozen prompt in `render_input` paints over the unchallenged row.
     render_input(frame, app, input);
 
-    // Overlays last: the input field, then the modal/popup layers, which
-    // dim what they cover and paint opaquely above the base widgets.
+    // Overlays last: the input field, then the popup layer, which dims
+    // what it covers and paints opaquely above the base widgets.
     ratcn.render(frame, area, app, theme, |ctx| {
         declare_input_field(ctx);
         declare_menu(ctx, theme);
-        declare_picker(ctx, theme);
         declare_modal(ctx);
     });
 
@@ -969,26 +743,6 @@ pub fn draw(
         input,
         status,
     }
-}
-
-/// One picker row: `age  dir  title [archived]`.
-fn picker_row_label(row: &crate::sessions::SessionRow) -> String {
-    // Registry rows without a transcript carry no stamp: the age cell
-    // stays blank instead of showing a bogus bucket.
-    let age = row
-        .started_at
-        .map(|t| crate::sessions::relative_age(t, jiff::Timestamp::now()))
-        .unwrap_or_default();
-    // cwd shortened to its last component: the picker is filtered to
-    // one directory anyway, and the full path eats the title.
-    let dir = row
-        .cwd
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| row.cwd.display().to_string());
-    let title = row.title.clone().unwrap_or_else(|| "(empty)".into());
-    let tag = if row.archived { " [archived]" } else { "" };
-    format!("{age:>4}  {dir}  {title}{tag}")
 }
 
 /// The slash menu's List, declared as a popup layer so it paints above the
@@ -1243,7 +997,9 @@ fn status_segments(app: &App, info: Option<&SessionInfo>) -> Vec<StatusSegment> 
     let dim = Style::default().fg(Color::DarkGray);
     let mut segments: Vec<StatusSegment> = Vec::new();
 
-    // Left blocks: the turn state (spinner / permission hint).
+    // Left blocks: the turn state (spinner / permission hint). Session
+    // switching lives on the Overview screen (Esc/F2), so the hints point
+    // there, not at a picker that no longer exists.
     if app.question.is_some() {
         segments.push(StatusSegment {
             text: " permission? ".into(),
@@ -1260,13 +1016,13 @@ fn status_segments(app: &App, info: Option<&SessionInfo>) -> Vec<StatusSegment> 
             right: false,
         });
         segments.push(StatusSegment {
-            text: " streaming… (Esc: cancel the turn; Ctrl-R waits) ".into(),
+            text: " streaming… (Esc: cancel the turn) ".into(),
             style: dim,
             right: false,
         });
     } else {
         segments.push(StatusSegment {
-            text: " ready (Ctrl-R: sessions) ".into(),
+            text: " ready (Esc: overview) ".into(),
             style: dim,
             right: false,
         });
@@ -1938,11 +1694,8 @@ mod tests {
         // The permission question owns Esc; cancel must not fire through it.
         app.question = Some(test_question("tool"));
         assert!(!app.can_cancel());
-        // The picker and the slash menu also consume Esc.
+        // The slash menu also consumes Esc.
         app.question = None;
-        app.picker = Some(Picker::default());
-        assert!(!app.can_cancel());
-        app.picker = None;
         app.menu_selected = Some(0);
         assert!(!app.can_cancel());
     }

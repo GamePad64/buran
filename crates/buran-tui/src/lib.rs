@@ -15,7 +15,6 @@ pub mod markdown;
 pub mod multi;
 pub mod overview;
 pub mod session_actor;
-pub mod sessions;
 pub mod theme;
 pub mod transport;
 pub mod ui;

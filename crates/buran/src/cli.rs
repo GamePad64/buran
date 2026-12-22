@@ -38,7 +38,12 @@ pub enum Command {
     /// (agent_purity.rs) — the variant itself is cfg'd out there, so
     /// clap rejects the subcommand outright on a thin build (no pointer
     /// arm exists; the feature gate is the answer).
+    ///
+    /// Hidden: the visible form is `buran tool subagents` — bundled MCP
+    /// servers live under `buran tool <name>`; this bare alias stays for
+    /// existing configs/scripts.
     #[cfg(feature = "subagents")]
+    #[command(hide = true)]
     Subagents {
         /// Serve the MCP-over-stdio facade instead of printing status.
         /// Requires the hub and the BURAN_SESSION_ID env claim (the hub exports
@@ -155,6 +160,16 @@ pub enum ToolCommand {
         /// termination request.
         #[arg(long, default_value_t = 3_000)]
         kill_grace_ms: u64,
+    },
+    /// Subagents over the hub (ADR 0019): the same handler as the
+    /// hidden bare `subagents` alias — status printout, or `--serve`
+    /// the delegation MCP facade on stdio. The visible registration
+    /// form for `.mcp.json`: `buran tool subagents --serve`.
+    #[cfg(feature = "subagents")]
+    Subagents {
+        /// Serve the MCP-over-stdio facade instead of printing status.
+        #[arg(long)]
+        serve: bool,
     },
 }
 

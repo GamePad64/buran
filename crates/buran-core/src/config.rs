@@ -695,8 +695,8 @@ impl Config {
                 }));
             }
 
-            let mcp_json = project_dir.join(".mcp.json");
-            if mcp_json.is_file() {
+            let mcp_json = find_mcp_json(project_dir);
+            if let Some(mcp_json) = mcp_json {
                 let (servers, skipped) = read_mcp_json_with_report(&mcp_json)?;
                 for SkippedMcpServer { name, reason } in skipped {
                     tracing::warn!("skipped .mcp.json server `{name}`: {reason}");
@@ -992,6 +992,18 @@ fn parse_config_str(text: &str) -> Result<ConfigFile, ConfigError> {
 // ---------------------------------------------------------------------------
 // `.mcp.json` tolerant parsing (fix: mixed-transport files failed wholesale)
 // ---------------------------------------------------------------------------
+/// Locate the `.mcp.json` for a project: walk from `project_dir` up to the
+/// filesystem root and return the NEAREST `.mcp.json` (Claude Code's rule).
+/// Rationale: a workspace often keeps one shared `.mcp.json` above the repo
+/// (dogfood: `/mnt/devenv/workspace/.mcp.json` serves several repos), while
+/// a repo's own `.mcp.json` must win over any ancestor's — hence nearest.
+fn find_mcp_json(project_dir: &Path) -> Option<PathBuf> {
+    project_dir
+        .ancestors()
+        .map(|dir| dir.join(".mcp.json"))
+        .find(|path| path.is_file())
+}
+
 // Real-world `.mcp.json` files (Claude Code, Gemini CLI, VS Code) routinely
 // mix transport types: `"type": "http"|"sse"` entries carry `url` and no
 // `command`. Deserializing `command` as required made ONE remote entry
@@ -1123,6 +1135,24 @@ mod mcp_json_tests {
             ["context7", "gitlab.com"],
             "remote entries are skipped, not fatal"
         );
+    }
+
+    #[test]
+    fn find_mcp_json_walks_up_nearest_wins() {
+        let dir = tempfile::tempdir().unwrap();
+        let workspace = dir.path().join("workspace");
+        let repo = workspace.join("repo").join("crate");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(workspace.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        // No repo-level file: the ancestor's is found.
+        assert_eq!(find_mcp_json(&repo), Some(workspace.join(".mcp.json")));
+        // A repo-level file wins over the ancestor's (nearest).
+        std::fs::write(repo.join(".mcp.json"), r#"{"mcpServers":{}}"#).unwrap();
+        assert_eq!(find_mcp_json(&repo), Some(repo.join(".mcp.json")));
+        // Nothing anywhere: None, no error.
+        let empty = dir.path().join("empty");
+        std::fs::create_dir(&empty).unwrap();
+        assert_eq!(find_mcp_json(&empty), None);
     }
 
     #[test]

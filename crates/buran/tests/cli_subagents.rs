@@ -69,6 +69,18 @@ fn status_reports_enabled_and_snippet_when_disabled() {
     assert!(out.contains("enabled"));
 }
 
+/// The visible namespace: `buran tool subagents` dispatches identically
+/// to the hidden `buran subagents` alias (bundled MCP servers live under
+/// `buran tool <name>`).
+#[test]
+fn tool_subagents_dispatches_like_the_alias() {
+    let home = home();
+    let (out, _err, code) = run(home.path(), &[], &["tool", "subagents"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("not running"));
+    assert!(out.contains(".mcp.json"));
+}
+
 /// `--serve` without the env claim is an honest error on stderr and a
 /// non-zero exit — never a facade that serves the wrong caller.
 #[test]

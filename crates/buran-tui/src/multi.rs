@@ -300,7 +300,7 @@ pub async fn run_multi(
                     } else if let Screen::Session(i) = app.screen {
                         // Esc during a live turn cancels it (the rich
                         // view's can_cancel mirrors single mode's rule:
-                        // the modal/picker Esc is consumed inside
+                        // the modal Esc is consumed inside
                         // App::on_key first).
                         let live = manager
                             .slot_view(i)
@@ -343,10 +343,10 @@ pub async fn run_multi(
                                 }
                                 // Quit (Ctrl+C on an empty input) must
                                 // exit cleanly through the loop's terminal
-                                // restore. OpenPicker/SwitchSession are
-                                // single-mode flows — multi's own r-picker
-                                // and load path live on Overview — so they
-                                // are consumed as no-ops here.
+                                // restore. There is no picker: session
+                                // switching lives on Overview (ADR 0016),
+                                // so nothing else the view can emit needs
+                                // loop-level handling.
                                 Some(ui::Action::Quit) => step = MultiStep::Quit,
                                 _ => {}
                             }
@@ -695,13 +695,11 @@ fn cursor_max(app: &MultiApp, manager: &SessionManager) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
 
     /// Ctrl+C on a session tab must surface as `Action::Quit` from the
     /// view (the loop maps it to `MultiStep::Quit`, which runs the
-    /// terminal restore) — it must not be swallowed like the
-    /// single-mode-only picker/switch actions.
+    /// terminal restore).
     #[test]
     fn ctrl_c_in_session_view_yields_quit() {
         let mut app = App::default();

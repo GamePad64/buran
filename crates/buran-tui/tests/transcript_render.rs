@@ -401,3 +401,9 @@ fn screen_with_owned(app: &mut App, width: u16, height: u16) -> String {
         .collect::<Vec<_>>()
         .join("\n")
 }
+
+// Picker removal note (2026-12): the `overlays_are_opaque` test below
+// once also covered the Ctrl-R session picker overlay; the picker was
+// deleted with the single-session loop (ADR 0016 — the multi loop's
+// Overview screen owns the session catalog now). The slash-menu opacity
+// pin remains.
