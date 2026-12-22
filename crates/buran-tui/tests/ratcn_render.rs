@@ -12,7 +12,15 @@ fn ratcn_renders_offscreen() {
     let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
+        .draw(|frame| {
+            buran_tui::ui::draw(
+                frame,
+                frame.area(),
+                &mut app,
+                &mut ratcn,
+                &Theme::default_dark(),
+            )
+        })
         .unwrap();
     // No panic = the runtime painted through our draw fn.
 }

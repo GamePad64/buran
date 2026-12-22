@@ -251,7 +251,7 @@ pub async fn run_multi(
                         render_overview(frame, body, &rows, app.cursor, &cwd.to_string_lossy())
                     }
                     Screen::Session(i) => {
-                        render_session_view(frame, &mut manager, i, &mut ratcn, theme)
+                        render_session_view(frame, body, &mut manager, i, &mut ratcn, theme)
                     }
                 }
                 if let Some(draft) = &app.new_overlay {
@@ -378,13 +378,16 @@ pub async fn run_multi(
 /// modal) through the same `ui::draw` the single loop uses.
 fn render_session_view(
     frame: &mut ratatui::Frame,
+    area: ratatui::layout::Rect,
     manager: &mut SessionManager,
     index: usize,
     ratcn: &mut Ratcn<App, Msg>,
     theme: &ratcn::Theme,
 ) {
+    // Draw strictly inside the BODY area: ui::draw owning the full
+    // frame overwrote the tab bar with the chat window's first row.
     if let Some(view) = manager.slot_view_mut(index) {
-        ui::draw(frame, view, ratcn, theme);
+        ui::draw(frame, area, view, ratcn, theme);
     }
 }
 

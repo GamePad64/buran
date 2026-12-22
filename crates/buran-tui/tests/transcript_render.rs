@@ -24,7 +24,15 @@ fn screen_with(entries: Vec<Entry>, width: u16, height: u16) -> String {
     let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
+        .draw(|frame| {
+            buran_tui::ui::draw(
+                frame,
+                frame.area(),
+                &mut app,
+                &mut ratcn,
+                &Theme::default_dark(),
+            )
+        })
         .expect("draw");
 
     let backend = terminal.backend();
@@ -98,7 +106,15 @@ fn follow_mode_reaches_the_bottom_of_wrapped_content() {
     let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(40, 10)).expect("test backend");
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
+        .draw(|frame| {
+            buran_tui::ui::draw(
+                frame,
+                frame.area(),
+                &mut app,
+                &mut ratcn,
+                &Theme::default_dark(),
+            )
+        })
         .expect("draw");
 
     let backend = terminal.backend();
@@ -245,7 +261,13 @@ fn streaming_spinner_glyph_differs_between_frames() {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("backend");
             terminal
                 .draw(|frame| {
-                    buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark())
+                    buran_tui::ui::draw(
+                        frame,
+                        frame.area(),
+                        &mut app,
+                        &mut ratcn,
+                        &Theme::default_dark(),
+                    )
                 })
                 .expect("draw");
             // The status row is the last row (above it: border, input).
@@ -358,7 +380,9 @@ fn screen_with_owned(app: &mut App, width: u16, height: u16) -> String {
     let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, app, &mut ratcn, &Theme::default_dark()))
+        .draw(|frame| {
+            buran_tui::ui::draw(frame, frame.area(), app, &mut ratcn, &Theme::default_dark())
+        })
         .expect("draw");
     (0..height)
         .map(|y| {

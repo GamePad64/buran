@@ -901,8 +901,17 @@ fn declare_picker(ctx: &mut DeclareCtx<'_, App, Msg>, theme: &Theme) {
 /// [`List`], the slash menu as a popup layer with its own [`List`] — then
 /// transcript/status paint as plain ratatui widgets (they sit beneath the
 /// ratcn layers, which is exactly why the overlays are layers).
-pub fn draw(frame: &mut Frame, app: &mut App, ratcn: &mut Ratcn<App, Msg>, theme: &Theme) {
-    let area = frame.area();
+pub fn draw(
+    frame: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    ratcn: &mut Ratcn<App, Msg>,
+    theme: &Theme,
+) {
+    // The caller owns the layout: the multi loop passes the BODY area
+    // (everything below the tab bar), render tests pass frame.area().
+    // Drawing the full frame here overwrote the tab bar with the chat
+    // window's first row.
     // The bottom band is four rows: top border (───), the input line
     // (❯ + field), the bottom border (───), the status line.
     let [transcript, bottom] =
@@ -1665,7 +1674,7 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
         let theme = Theme::default_dark();
         terminal
-            .draw(|frame| draw(frame, &mut app, &mut ratcn, &theme))
+            .draw(|frame| draw(frame, frame.area(), &mut app, &mut ratcn, &theme))
             .unwrap();
         let screen: String = (0..24u16)
             .map(|y| {
@@ -1751,7 +1760,7 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         let mut frame_with = |app: &mut App| {
             terminal
-                .draw(|frame| draw(frame, app, &mut ratcn, &theme))
+                .draw(|frame| draw(frame, frame.area(), app, &mut ratcn, &theme))
                 .unwrap();
         };
         let area = Rect::new(0, 0, 80, 24);
@@ -1823,7 +1832,7 @@ mod tests {
         let mut ratcn = Ratcn::new();
         app.scroll = Some(40);
         terminal
-            .draw(|frame| draw(frame, &mut app, &mut ratcn, &theme))
+            .draw(|frame| draw(frame, frame.area(), &mut app, &mut ratcn, &theme))
             .unwrap();
         let buffer = terminal.backend().buffer();
         // Thumb glyphs are '█' variants (ratatui uses '█' by default); the

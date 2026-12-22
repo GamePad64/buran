@@ -127,7 +127,15 @@ fn menu_renders_rows_with_marker() {
     send_key(&mut app, &mut ratcn, key(KeyCode::Char('/')));
     let mut terminal = Terminal::new(TestBackend::new(80, 12)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
+        .draw(|frame| {
+            buran_tui::ui::draw(
+                frame,
+                frame.area(),
+                &mut app,
+                &mut ratcn,
+                &Theme::default_dark(),
+            )
+        })
         .unwrap();
     let backend = terminal.backend();
     let screen: String = (0..12)
@@ -181,7 +189,15 @@ fn menu_renders_all_rows_not_just_two() {
     send_key(&mut app, &mut ratcn, key(KeyCode::Char('/')));
     let mut terminal = Terminal::new(TestBackend::new(80, 14)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
+        .draw(|frame| {
+            buran_tui::ui::draw(
+                frame,
+                frame.area(),
+                &mut app,
+                &mut ratcn,
+                &Theme::default_dark(),
+            )
+        })
         .unwrap();
     let backend = terminal.backend();
     let screen: String = (0..14)
@@ -236,7 +252,15 @@ fn input_row_renders_prompt_and_text() {
     type_text(&mut app, &mut ratcn, "ab");
     let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
+        .draw(|frame| {
+            buran_tui::ui::draw(
+                frame,
+                frame.area(),
+                &mut app,
+                &mut ratcn,
+                &Theme::default_dark(),
+            )
+        })
         .unwrap();
     let backend = terminal.backend();
     // The input row sits between the two border lines (three rows up from
@@ -264,7 +288,15 @@ fn input_row_keeps_the_query_while_menu_is_open() {
     assert_eq!(app.menu_selected, Some(0));
     let mut terminal = Terminal::new(TestBackend::new(20, 5)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
+        .draw(|frame| {
+            buran_tui::ui::draw(
+                frame,
+                frame.area(),
+                &mut app,
+                &mut ratcn,
+                &Theme::default_dark(),
+            )
+        })
         .unwrap();
     let backend = terminal.backend();
     let row: String = (0..20)
@@ -293,7 +325,15 @@ fn frozen_input_renders_while_modal_is_up() {
     // (second from the bottom) uncovered.
     let mut terminal = Terminal::new(TestBackend::new(40, 24)).unwrap();
     terminal
-        .draw(|frame| buran_tui::ui::draw(frame, &mut app, &mut ratcn, &Theme::default_dark()))
+        .draw(|frame| {
+            buran_tui::ui::draw(
+                frame,
+                frame.area(),
+                &mut app,
+                &mut ratcn,
+                &Theme::default_dark(),
+            )
+        })
         .unwrap();
     let backend = terminal.backend();
     let row: String = (0..40)
