@@ -52,6 +52,7 @@ async fn hub_with(agent_bin: &str) -> HubEndpoints {
         bundled_fs_fallback: false,
         agent_bin: agent_bin.to_string(),
         id_source: Arc::new(std::sync::Mutex::new(0)),
+        spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
     }
 }
 
@@ -163,6 +164,51 @@ async fn spawn_rejects_model_override_in_v1() {
         err.to_string().contains("model override not supported"),
         "got: {err}"
     );
+}
+
+/// Regression (review round 2, Important): the cap lock must be
+/// HUB-GLOBAL (on the shared `HubEndpoints`), not per-facade — two
+/// callers attach DISTINCT facades over the SAME endpoints, so with
+/// `max_children = 1` exactly one more spawn can succeed. True
+/// concurrent racing is not deterministically expressible with real
+/// child spawns, so the strongest fixture-expressible form is
+/// exercised: two facades, sequential spawns, second must hit the cap —
+/// which fails if either facade carried its own lock AND fails to fail
+/// if the count itself were per-facade. The lock sharing is additionally
+/// asserted structurally (both facades' endpoints clone one Arc).
+#[tokio::test]
+async fn cap_lock_is_shared_across_facades() {
+    let mut hub = hub().await;
+    hub.config.subagents.max_children = 1;
+    hub.registry
+        .upsert(entry("caller-a", SessionState::Live))
+        .await;
+    hub.registry
+        .upsert(entry("caller-b", SessionState::Live))
+        .await;
+    let facade_a = SubagentsFacade::attach(hub.clone(), "caller-a".to_string())
+        .await
+        .unwrap();
+    let facade_b = SubagentsFacade::attach(hub.clone(), "caller-b".to_string())
+        .await
+        .unwrap();
+    // Structural: the two facades share one endpoints bundle (one lock).
+    assert!(
+        Arc::ptr_eq(
+            &facade_a.endpoints.spawn_lock,
+            &facade_b.endpoints.spawn_lock
+        ),
+        "spawn_lock must be one Arc shared by every facade over these endpoints"
+    );
+    facade_a
+        .spawn("a".to_string(), None, None)
+        .await
+        .expect("first caller's spawn under the cap");
+    let err = match facade_b.spawn("b".to_string(), None, None).await {
+        Ok(id) => panic!("second caller's spawn must hit the cap, got {id}"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("max_children"), "got: {err}");
 }
 
 #[tokio::test]

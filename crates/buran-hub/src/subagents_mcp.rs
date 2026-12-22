@@ -41,6 +41,14 @@ pub struct HubEndpoints {
     /// `session/new` handler's counter is per-connection; the facade has
     /// no connection, so it owns one (Arc'd: facade clones share it).
     pub id_source: Arc<std::sync::Mutex<u64>>,
+    /// Cap atomicity (review round 2): the depth check → live-children
+    /// count → registry upsert sequence must not interleave across
+    /// concurrent spawns. The lock lives HERE, not on the facade —
+    /// endpoints are shared hub state (every caller's facade clones the
+    /// same bundle), so the exclusion is hub-global; a per-facade lock
+    /// would only serialize one caller's spawns against each other and
+    /// let two different callers race past `max_children`.
+    pub spawn_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl HubEndpoints {
@@ -61,6 +69,7 @@ impl HubEndpoints {
             bundled_fs_fallback: state.bundled_fs_fallback,
             agent_bin: crate::server::default_agent_bin(),
             id_source: Arc::new(std::sync::Mutex::new(0)),
+            spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
         })
     }
 
@@ -103,15 +112,11 @@ pub fn is_descendant(entry: &SessionEntry, caller: &str) -> bool {
 /// is validated at attach time against the registry; every later method
 /// (`spawn`/`send`/`wait`) is attributed to it.
 pub struct SubagentsFacade {
-    endpoints: HubEndpoints,
+    /// Public read-only for tests/introspection: e.g. asserting that two
+    /// facades attached over the same hub state share one `spawn_lock`
+    /// Arc (the cap race's hub-global exclusion).
+    pub endpoints: HubEndpoints,
     caller: String,
-    /// Cap atomicity (review focus): depth check → live-children count →
-    /// registry upsert of the child entry must not interleave across
-    /// concurrent spawns from multiple callers, or two racers can both
-    /// pass a `max_children = 1` check and spawn two children. The spawn
-    /// sequence (through the registry upsert AND the process spawn) runs
-    /// under this mutex.
-    spawn_lock: tokio::sync::Mutex<()>,
     tool_router: ToolRouter<Self>,
 }
 
@@ -136,7 +141,6 @@ impl SubagentsFacade {
         Ok(Self {
             endpoints,
             caller: claimed_session,
-            spawn_lock: tokio::sync::Mutex::new(()),
             tool_router: Self::tool_router(),
         })
     }
@@ -148,11 +152,13 @@ impl SubagentsFacade {
     /// dropped on purpose — `wait`, in a later task, subscribes to the
     /// pump). Returns the new hub session id.
     ///
-    /// Atomicity: the whole check-and-claim sequence runs under one
-    /// dedicated mutex — a concurrent spawn cannot slip between the cap
-    /// count and the registry upsert. The process spawn itself also holds
-    /// the lock: a slow handshake serializes further spawns rather than
-    /// racing the cap, which is the conservative side of the trade.
+    /// Atomicity: the check-and-claim sequence runs under one
+    /// HUB-GLOBAL mutex (on `HubEndpoints`, shared by every caller's
+    /// facade — a per-facade lock would let two callers race past the
+    /// cap). The process spawn holds the lock too: a slow handshake
+    /// serializes further spawns rather than racing the cap, which is
+    /// the conservative side of the trade. The fire-and-forget prompt
+    /// runs after the lock is released.
     pub async fn spawn(
         &self,
         prompt: String,
@@ -177,7 +183,7 @@ impl SubagentsFacade {
         if model.is_some() {
             return Err(FacadeError::ModelOverride);
         }
-        let _permit = self.spawn_lock.lock().await;
+        let _permit = self.endpoints.spawn_lock.lock().await;
         // Depth ≤ 2: a caller that is itself a subagent cannot spawn.
         if caller_entry.subagent_of.is_some() {
             return Err(FacadeError::DepthLimit(self.caller.clone()));
@@ -215,7 +221,7 @@ impl SubagentsFacade {
         // the child, stamp its transcript id, attach to the mux, start
         // the pump; a failed spawn leaves the entry Dead so the cap slot
         // frees itself.
-        let link = crate::agent::spawn_process_with(
+        let link = match crate::agent::spawn_process_with(
             &entry,
             Arc::clone(&self.endpoints.delegator),
             self.endpoints.bundled_fs_fallback,
@@ -224,18 +230,20 @@ impl SubagentsFacade {
             Some(self.endpoints.mux.death_sender()),
         )
         .await
-        .map_err(|e| {
-            // Flip the claimed slot Dead: a failed spawn must not
-            // permanently consume a cap slot.
-            let mut dead = entry.clone();
-            dead.state = SessionState::Dead {
-                reason: e.to_string(),
-            };
-            // Best-effort: the registry handle cannot fail this.
-            let registry = self.endpoints.registry.clone();
-            tokio::spawn(async move { registry.upsert(dead).await });
-            FacadeError::Spawn(e.to_string())
-        })?;
+        {
+            Ok(link) => link,
+            // Flip the claimed slot Dead synchronously-in-context: a failed
+            // spawn must not permanently consume a cap slot (and the
+            // registry handle's upsert is infallible — no error to thread).
+            Err(e) => {
+                let mut dead = entry;
+                dead.state = SessionState::Dead {
+                    reason: e.to_string(),
+                };
+                self.endpoints.registry.upsert(dead).await;
+                return Err(FacadeError::Spawn(e.to_string()));
+            }
+        };
         let mut stamped = entry;
         stamped.store_id = Some(link.agent_session_id().to_string());
         self.endpoints.registry.upsert(stamped).await;
@@ -243,6 +251,10 @@ impl SubagentsFacade {
         self.endpoints.mux.ensure_session_pump(&child_id).await;
         // Fire-and-forget initial prompt: the oneshot receiver is dropped
         // intentionally (`wait` in a later task follows the pump stream).
+        // Released from the cap lock first — a slow turn must not block
+        // further spawns (the claimed Live entry already counts, so
+        // releasing before prompting stays cap-correct).
+        drop(_permit);
         let _ = self
             .endpoints
             .mux
