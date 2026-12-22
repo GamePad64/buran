@@ -338,15 +338,15 @@ impl SubagentsFacade {
     /// Block until a session's CURRENT TURN ends and return the final
     /// assistant text (ADR 0019, Task 4).
     ///
-    /// Turn-end signal: `prompt_turn`'s completion task resolves the
-    /// turn outcome (the `PromptResponse`, i.e. the stop reason) only
-    /// AFTER the 300 ms straggler hold, so awaiting that oneshot via a
-    /// fresh `subscribe_direct` pump subscription IS the turn-end
-    /// marker — no new mux plumbing, no wire change. The pump delivers
-    /// every update before the outcome resolves, so by marker time the
-    /// chunks seen on the subscription are the complete turn's text
-    /// (genuinely slow stragglers past the hold are lost to `wait`, the
-    /// documented trade in `prompt_turn`).
+    /// Turn-end signal: a per-session watch-channel GENERATION counter
+    /// that `prompt_turn`'s completion task bumps after the turn lock
+    /// release and its 300 ms straggler hold (`SessionMux::
+    /// turn_end_watcher`). The pump subscription is armed BEFORE the
+    /// watcher, so by marker time the complete turn's chunks are
+    /// collected or buffered (genuinely slow stragglers past the hold
+    /// are lost to `wait`, the documented trade in `prompt_turn`).
+    /// `wait` never prompts — spawn/send fire the turn; this rides
+    /// along.
     ///
     /// Guards: the caller's own session is refused (the caller is
     /// mid-turn — it invoked this tool — so waiting would deadlock), and
@@ -355,9 +355,12 @@ impl SubagentsFacade {
     ///
     /// Live: subscribe + await the marker; `timeout_secs` (default
     /// `config.subagents.timeout_secs`) bounds the wait with an honest
-    /// error. Dead: the final agent step is read from the transcript
-    /// via the store replay/fold reader (the resurrection path's own
-    /// machinery); missing/unreadable transcript errors honestly.
+    /// error. A turn that completed inside the completion task's 300 ms
+    /// window (lock released, bump pending) is recovered from the fresh
+    /// subscription's buffer. Dead: the final agent step is read from
+    /// the transcript via the store replay/fold reader (the
+    /// resurrection path's own machinery); missing/unreadable
+    /// transcript errors honestly.
     pub async fn wait(
         &self,
         session_id: String,
@@ -425,11 +428,6 @@ impl SubagentsFacade {
                     ));
                 }
             };
-        if !turn_in_flight {
-            return Err(format!(
-                "session {session_id}: no turn in flight to wait on (spawn or send first)"
-            ));
-        }
         let mut text = String::new();
         let collect = |update: &crate::session_mux::AcpEnvelope, text: &mut String| {
             if let crate::session_mux::MuxParams::Update(notification) = &update.params
@@ -439,6 +437,21 @@ impl SubagentsFacade {
                 text.push_str(&t.text);
             }
         };
+        if !turn_in_flight {
+            // The turn may have ended INSIDE the completion task's
+            // 300 ms window (lock released, watch bump pending): the
+            // fresh subscription already holds its chunks, so drain
+            // non-blockingly and return them before erroring.
+            while let Ok(update) = updates.try_recv() {
+                collect(&update, &mut text);
+            }
+            if !text.is_empty() {
+                return Ok(text);
+            }
+            return Err(format!(
+                "session {session_id}: no turn in flight to wait on (spawn or send first; retry wait if a turn may be starting)"
+            ));
+        }
         let wait = async {
             loop {
                 tokio::select! {
@@ -532,7 +545,9 @@ impl SubagentsFacade {
     /// MCP `send` tool: prompt a live sibling/top-level session. Errors
     /// surface in the result payload (the MCP shape: the model reads
     /// them), not as JSON-RPC errors.
-    #[tool(description = "Send a prompt to a live hub agent session (session_id, prompt)")]
+    #[tool(
+        description = "Send a prompt to a live hub agent session (session_id, prompt). If the session is mid-turn (sent: false), retry the send after its turn ends — e.g. wait on it first, then send again"
+    )]
     async fn send_tool(
         &self,
         rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<
@@ -553,7 +568,7 @@ impl SubagentsFacade {
     /// returns the final assistant text. Same payload-error shape as
     /// `send`.
     #[tool(
-        description = "Wait for a hub agent session's turn to end; returns its final text (session_id, timeout_secs?)"
+        description = "Wait for a hub agent session's current turn to end; returns its final text (session_id, timeout_secs?). Call this right after send/spawn; if it reports no turn in flight, retry — the turn may just have finished and its text is recovered from the stream buffer"
     )]
     async fn wait_tool(
         &self,

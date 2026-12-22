@@ -384,6 +384,54 @@ fn seed_transcript(dir: &std::path::Path, text: &str) -> String {
     id
 }
 
+/// Like `FAKE_AGENT`, but the prompt arm DELAYS before answering and
+/// emits a SECOND chunk after the response: the first chunk proves the
+/// subscription raced the turn correctly, the tail chunk (sent during
+/// the completion task's 300 ms straggler hold, before the watch
+/// generation bump) proves `wait`'s post-marker drain recovers chunks
+/// that were still buffered when the marker fired.
+const FAKE_AGENT_TAIL: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"fake-child"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      # Delay BEFORE responding: `wait` must be subscribed by then.
+      sleep 0.4
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-child","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"the word"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"stopReason":"end_turn"}}\n' "$id"
+      # Tail chunk inside the 300 ms completion hold: buffered when the
+      # marker fires, recovered by the drain.
+      sleep 0.15
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-child","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":" plus tail"}}}}\n'
+      ;;
+  esac
+done
+"#;
+
+#[tokio::test]
+async fn wait_drains_tail_chunk_buffered_at_marker() {
+    let quoted = FAKE_AGENT_TAIL.replace('\'', r#"'\''"#);
+    let hub = hub_with(&format!("bash -c '{quoted}'")).await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    let facade = SubagentsFacade::attach(hub, "parent".to_string())
+        .await
+        .unwrap();
+    let id = facade
+        .spawn("say the word".to_string(), None, None)
+        .await
+        .unwrap();
+    let text = facade.wait(id, Some(10)).await.expect("wait succeeds");
+    assert_eq!(text, "the word plus tail");
+}
+
 #[tokio::test]
 async fn wait_returns_final_text_after_turn() {
     let hub = hub().await;
