@@ -109,3 +109,15 @@ tools with ids from `list()`). Peer-to-peer mailboxes remain out of scope
 `interrupt`, peer-to-peer sibling channels/mailboxes, A2A, depth > 2,
 cross-machine workers (v3 reuses the same tool interface over a
 different transport).
+
+## Security posture (final-fix I3, recorded 2026-12-22)
+
+Facade callers may operate on ALL sessions of their hub: `list`/`send`/`wait`
+accept any live hub session id — depth restricts only `spawn`, and the
+ancestor guard is one step (a child cannot wait on its parent). This is
+accepted deliberately under the single-user, local-hub trust model: every
+facade caller is an agent process spawned by the user's own hub, inside the
+user's own security perimeter, so per-session scoping would be a permission
+system without a threat to answer. Cross-user / multi-tenant isolation is
+v3/A2A territory (opaque tasks, worker perimeters per the roadmap); when
+that lands, this wide scope is the thing that must be narrowed first.

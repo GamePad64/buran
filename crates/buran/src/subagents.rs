@@ -11,11 +11,13 @@
 //!   section is disabled. Stdout is free here (the stdout ban applies
 //!   under `serve` and under `--serve`).
 //! - **`--serve`**: the MCP-over-stdio facade process itself — the thing
-//!   `.mcp.json` points at. It reads the agent's `BURAN_SESSION_ID` env
-//!   claim, attaches over the hub socket (`_buran/subagentsAttach`, the
-//!   claim is validated hub-side against the registry), then serves the
-//!   hub's `SubagentsFacade` rmcp handler on THIS process's stdio.
-//!   NOTHING but the MCP protocol may reach stdout in this mode.
+//!   `.mcp.json` points at. It reads the `BURAN_SESSION_ID` env claim —
+//!   exported by the HUB into the agent child's environment at spawn
+//!   time (the hub owns the spawn, so the hub is the claim's authority;
+//!   the claim is then validated hub-side against the registry over
+//!   `_buran/subagentsAttach`) — attaches over the hub socket, then
+//!   serves the hub's `SubagentsFacade` rmcp handler on THIS process's
+//!   stdio. NOTHING but the MCP protocol may reach stdout in this mode.
 
 use buran_hub_client::locator;
 use rmcp::service::ServiceExt;
@@ -131,7 +133,10 @@ fn serve_facade() -> anyhow::Result<()> {
         anyhow::anyhow!(
             "BURAN_SESSION_ID is not set: the subagents facade must run as an MCP server \
              inside a hub-spawned agent session (register `buran subagents --serve` in \
-             .mcp.json; the agent process exports the claim)"
+             .mcp.json; the HUB exports BURAN_SESSION_ID=<hub session id> into the \
+             spawned agent child's environment at spawn time — a facade registered \
+             outside a hub-spawned session must set that env var itself in its \
+             .mcp.json `env` block)"
         )
     })?;
     let rt = tokio::runtime::Builder::new_multi_thread()

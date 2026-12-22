@@ -41,7 +41,9 @@ pub enum Command {
     #[cfg(feature = "subagents")]
     Subagents {
         /// Serve the MCP-over-stdio facade instead of printing status.
-        /// Requires the hub and the agent's BURAN_SESSION_ID env claim.
+        /// Requires the hub and the BURAN_SESSION_ID env claim (the hub exports
+        /// it into spawned agent children; external registrations set it
+        /// in the .mcp.json env block).
         #[arg(long)]
         serve: bool,
     },
