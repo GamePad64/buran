@@ -80,6 +80,15 @@ impl HubEndpoints {
     }
 }
 
+/// Arguments of the MCP `send` tool (rmcp extracts tool parameters from
+/// the arguments object via `Parameters<T>` — bare scalar parameters are
+/// not context-extractable).
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SendParams {
+    pub session_id: String,
+    pub prompt: String,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum FacadeError {
     #[error("unknown session: {0}")]
@@ -267,6 +276,50 @@ impl SubagentsFacade {
         Ok(child_id)
     }
 
+    /// Prompt an EXISTING live hub session (ADR 0019, Task 3):
+    /// fire-and-forget like `spawn`'s initial prompt — the oneshot is
+    /// dropped, `wait` (a later task) observes completion. Busy is the
+    /// backpressure signal: a mid-turn target is rejected, not queued.
+    /// Self-send is refused: the caller's own turn would deadlock on
+    /// itself (the caller is mid-turn when it invokes this tool).
+    pub async fn send(&self, session_id: String, prompt: String) -> Result<(), String> {
+        if session_id == self.caller {
+            return Err(format!(
+                "refusing to send to the caller's own session ({session_id}); that would deadlock on your own turn"
+            ));
+        }
+        let entry = self
+            .endpoints
+            .registry
+            .get(&session_id)
+            .await
+            .ok_or_else(|| format!("unknown session: {session_id}"))?;
+        if entry.state != SessionState::Live {
+            return Err(format!(
+                "session {session_id} is not live ({:?})",
+                entry.state
+            ));
+        }
+        match self
+            .endpoints
+            .mux
+            .prompt_turn(
+                &session_id,
+                vec![ContentBlock::Text(TextContent::new(prompt))],
+            )
+            .await
+        {
+            Ok(_rx) => {
+                tracing::info!(caller = %self.caller, target = %session_id, "subagents send");
+                Ok(())
+            }
+            Err(crate::session_mux::MuxError::Busy) => Err(format!(
+                "session {session_id} is mid-turn; retry later (busy is the backpressure signal)"
+            )),
+            Err(e) => Err(e.to_string()),
+        }
+    }
+
     /// Mirror of the hub registry: which sessions exist (the caller picks
     /// a target from these for a later `spawn`/`send`).
     pub async fn list(&self) -> Vec<SessionEntry> {
@@ -292,6 +345,26 @@ impl SubagentsFacade {
             })
             .collect();
         Ok(rmcp::handler::server::wrapper::Json(sessions))
+    }
+
+    /// MCP `send` tool: prompt a live sibling/top-level session. Errors
+    /// surface in the result payload (the MCP shape: the model reads
+    /// them), not as JSON-RPC errors.
+    #[tool(description = "Send a prompt to a live hub agent session (session_id, prompt)")]
+    async fn send_tool(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<
+            SendParams,
+        >,
+    ) -> Result<rmcp::handler::server::wrapper::Json<serde_json::Value>, McpError> {
+        match self.send(params.session_id, params.prompt).await {
+            Ok(()) => Ok(rmcp::handler::server::wrapper::Json(serde_json::json!({
+                "sent": true
+            }))),
+            Err(e) => Ok(rmcp::handler::server::wrapper::Json(
+                serde_json::json!({ "sent": false, "error": e }),
+            )),
+        }
     }
 }
 

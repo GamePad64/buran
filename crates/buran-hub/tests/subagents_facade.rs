@@ -212,6 +212,62 @@ async fn cap_lock_is_shared_across_facades() {
 }
 
 #[tokio::test]
+async fn send_to_self_rejected() {
+    let hub = hub().await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    let facade = SubagentsFacade::attach(hub, "parent".to_string())
+        .await
+        .unwrap();
+    let err = match facade.send("parent".to_string(), "hi".to_string()).await {
+        Ok(()) => panic!("send to own session must fail (deadlock guard)"),
+        Err(e) => e,
+    };
+    assert!(err.contains("own session"), "got: {err}");
+}
+
+#[tokio::test]
+async fn send_unknown_session_is_clear_error() {
+    let hub = hub().await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    let facade = SubagentsFacade::attach(hub, "parent".to_string())
+        .await
+        .unwrap();
+    let err = match facade.send("ghost".to_string(), "hi".to_string()).await {
+        Ok(()) => panic!("send to an unknown session must fail"),
+        Err(e) => e,
+    };
+    assert!(err.contains("unknown session"), "got: {err}");
+}
+
+#[tokio::test]
+async fn send_rejects_not_live_session() {
+    let hub = hub().await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    hub.registry
+        .upsert(entry(
+            "dead-s",
+            SessionState::Dead {
+                reason: "exited".to_string(),
+            },
+        ))
+        .await;
+    let facade = SubagentsFacade::attach(hub, "parent".to_string())
+        .await
+        .unwrap();
+    let err = match facade.send("dead-s".to_string(), "hi".to_string()).await {
+        Ok(()) => panic!("send to a Dead session must fail"),
+        Err(e) => e,
+    };
+    assert!(err.contains("not live"), "got: {err}");
+}
+
+#[tokio::test]
 async fn attach_rejects_unknown_session() {
     let hub = hub().await;
     let err = match SubagentsFacade::attach(hub, "no-such-id".to_string()).await {

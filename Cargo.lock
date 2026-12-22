@@ -652,6 +652,8 @@ dependencies = [
  "clap",
  "getrandom 0.3.4",
  "jiff 1.1.1",
+ "rmcp",
+ "schemars 1.2.3",
  "serde",
  "serde_json",
  "tempfile",
