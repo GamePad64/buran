@@ -182,6 +182,7 @@ impl HubState {
                         crate::registry::SessionEntry {
                             id: session_id.clone(),
                             store_id: Some(session_id.clone()),
+                            subagent_of: None,
                             cwd: head.cwd.to_string_lossy().into_owned(),
                             agent_bin: crate::server::default_agent_bin(),
                             state: crate::registry::SessionState::Dead {
@@ -1041,6 +1042,7 @@ async fn dispatch(
             let entry = SessionEntry {
                 id: session_id.clone(),
                 store_id: None,
+                subagent_of: None,
                 cwd,
                 agent_bin: default_agent_bin(),
                 state: SessionState::Live,
@@ -1290,15 +1292,7 @@ async fn dispatch(
                 .and_then(|s| s.as_str())
                 .unwrap_or_default()
                 .to_string();
-            let endpoints = crate::subagents_mcp::HubEndpoints {
-                registry: state.registry.clone(),
-                mux: (*state.mux).clone(),
-                config: buran_core::config::Config::load(
-                    std::env::current_dir().ok().as_deref(),
-                    |var| std::env::var(var).ok(),
-                )
-                .map_err(|e| format!("config load failed: {e}"))?,
-            };
+            let endpoints = crate::subagents_mcp::HubEndpoints::from_hub_state(state)?;
             match crate::subagents_mcp::SubagentsFacade::attach(endpoints, claimed_session).await {
                 Ok(_facade) => Ok(serde_json::json!({
                     "server": "buran-subagents",
@@ -1834,6 +1828,7 @@ done
             .upsert(crate::registry::SessionEntry {
                 id: "s1".into(),
                 store_id: None,
+                subagent_of: None,
                 cwd: "/tmp/proj".into(),
                 agent_bin: "buran serve --acp".into(),
                 state: SessionState::Live,

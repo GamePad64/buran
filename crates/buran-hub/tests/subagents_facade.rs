@@ -1,25 +1,65 @@
-//! Subagents facade skeleton tests (ADR 0019, Task 1): attach handshake
-//! caller validation against the registry, and the `list` tool's mirror.
+//! Subagents facade tests (ADR 0019): attach handshake caller validation
+//! against the registry, the `list` tool's mirror, and (Task 2) `spawn` —
+//! the child as a live hub session with the depth-≤-2 rule and the
+//! `max_children` cap.
 //!
-//! In-process fixture, no sockets and no agent children: `attach` talks to
-//! `RegistryHandle` directly (that IS the validation surface); the e2e.rs
-//! harness (real hub + real children) covers the wire path and is not
-//! extractable as `mod common`.
+//! In-process fixture, no sockets: `attach`/`spawn` talk to
+//! `RegistryHandle` directly (that IS the validation surface), and the
+//! spawned children run a canned fake-agent script (the agent.rs unit
+//! tests' pattern — no real `buran` binary needed; the handshake is the
+//! only thing a spawn test must prove). The e2e.rs harness (real hub +
+//! real children) covers the wire path and is not extractable as
+//! `mod common`.
 
+use std::sync::Arc;
+
+use buran_hub::capabilities::Delegator;
 use buran_hub::registry::{Registry, SessionEntry, SessionState};
 use buran_hub::subagents_mcp::{HubEndpoints, SubagentsFacade};
 
+/// Canned ACP agent: answers `initialize` and `session/new`, parks on
+/// reads (a spawned child must stay alive; the process is reaped when the
+/// test's registry/mux drop tears the connection down). Same shape as
+/// `agent.rs`'s `fake_agent_script`.
+const FAKE_AGENT: &str = r#"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed 's/.*"id":"\([^"]*\)".*/\1/')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"protocolVersion":1,"agentCapabilities":{},"authMethods":[]}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"fake-child"}}\n' "$id"
+      ;;
+  esac
+done
+"#;
+
 /// A minimal in-process hub: empty registry + unattached mux + default
 /// config with the `[subagents]` section turned on (the default `Config`
-/// load would leave it disabled — opt-in by design, ADR 0011).
-async fn hub() -> HubEndpoints {
+/// load would leave it disabled — opt-in by design, ADR 0011). The
+/// facade's spawn path spawns real children from `agent_bin`, so tests
+/// point it at the canned fake-agent script (shell command, as the
+/// spawn path shell-splits it).
+async fn hub_with(agent_bin: &str) -> HubEndpoints {
     let mut config = buran_core::config::Config::load(None, |_| None).expect("default config");
     config.subagents.enabled = true;
     HubEndpoints {
         registry: Registry::new().handle(),
         mux: buran_hub::session_mux::SessionMux::unattached(),
         config,
+        delegator: Arc::new(Delegator::new()),
+        bundled_fs_fallback: false,
+        agent_bin: agent_bin.to_string(),
+        id_source: Arc::new(std::sync::Mutex::new(0)),
     }
+}
+
+async fn hub() -> HubEndpoints {
+    // The spawner shell-splits `agent_bin`, so the script rides inside a
+    // quoted `bash -c` (the agent.rs unit tests' exact wrapping).
+    let quoted = FAKE_AGENT.replace('\'', r#"'\''"#);
+    hub_with(&format!("bash -c '{quoted}'")).await
 }
 
 fn entry(id: &str, state: SessionState) -> SessionEntry {
@@ -29,7 +69,100 @@ fn entry(id: &str, state: SessionState) -> SessionEntry {
         cwd: ".".to_string(),
         agent_bin: "buran serve --acp".to_string(),
         state,
+        subagent_of: None,
     }
+}
+
+/// An entry marked as a child of `parent` (the depth check's input: a
+/// caller whose own entry is itself a subagent must not spawn).
+fn child_entry(id: &str, state: SessionState, parent: &str) -> SessionEntry {
+    SessionEntry {
+        subagent_of: Some(parent.to_string()),
+        ..entry(id, state)
+    }
+}
+
+#[tokio::test]
+async fn spawn_creates_live_session_and_returns_id() {
+    let hub = hub().await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    let facade = SubagentsFacade::attach(hub.clone(), "parent".to_string())
+        .await
+        .unwrap();
+    let id = facade
+        .spawn("do a thing".to_string(), None, None)
+        .await
+        .unwrap();
+    let e = hub.registry.get(&id).await.expect("spawned entry");
+    assert_eq!(e.state, SessionState::Live);
+    // The child carries the lineage marker (the runtime authority for
+    // the depth rule and the cap's counting).
+    assert_eq!(e.subagent_of.as_deref(), Some("parent"));
+}
+
+#[tokio::test]
+async fn spawn_from_child_rejected_depth() {
+    let hub = hub().await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    hub.registry
+        .upsert(child_entry("child", SessionState::Live, "parent"))
+        .await;
+    let facade = SubagentsFacade::attach(hub, "child".to_string())
+        .await
+        .unwrap();
+    let err = match facade.spawn("x".to_string(), None, None).await {
+        Ok(id) => panic!("spawn from a child must fail, got {id}"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("depth"), "got: {err}");
+}
+
+#[tokio::test]
+async fn spawn_enforces_max_children() {
+    let mut hub = hub().await;
+    hub.config.subagents.max_children = 1;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    let facade = SubagentsFacade::attach(hub.clone(), "parent".to_string())
+        .await
+        .unwrap();
+    facade
+        .spawn("a".to_string(), None, None)
+        .await
+        .expect("first spawn under the cap");
+    // The first child is Live and counts; second spawn hits the cap.
+    let err = match facade.spawn("b".to_string(), None, None).await {
+        Ok(id) => panic!("spawn over max_children must fail, got {id}"),
+        Err(e) => e,
+    };
+    assert!(err.to_string().contains("max_children"), "got: {err}");
+}
+
+#[tokio::test]
+async fn spawn_rejects_model_override_in_v1() {
+    let hub = hub().await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    let facade = SubagentsFacade::attach(hub, "parent".to_string())
+        .await
+        .unwrap();
+    let err = match facade
+        .spawn("x".to_string(), None, Some("mock/big".to_string()))
+        .await
+    {
+        Ok(id) => panic!("model override must be rejected honestly, got {id}"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("model override not supported"),
+        "got: {err}"
+    );
 }
 
 #[tokio::test]

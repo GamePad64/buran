@@ -41,12 +41,19 @@ pub struct SessionEntry {
     /// answered `session/new`; recorded from the ProcessLink right
     /// after the first successful spawn.
     pub store_id: Option<String>,
+    /// Lineage marker (ADR 0019 spawn): `Some(caller_id)` for sessions the
+    /// subagents facade spawned — the runtime authority for the depth rule
+    /// (a caller whose own entry is marked cannot spawn again) and the
+    /// `max_children` cap's count of live children. Top-level sessions are
+    /// `None`.
+    pub subagent_of: Option<String>,
 }
 
 #[cfg(test)]
 fn test_entry(id: &str, cwd: &str) -> SessionEntry {
     SessionEntry {
         store_id: None,
+        subagent_of: None,
         id: id.to_string(),
         cwd: cwd.to_string(),
         agent_bin: "buran serve".to_string(),
