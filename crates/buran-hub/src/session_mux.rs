@@ -204,6 +204,12 @@ pub trait AgentLink: Send + Sync + 'static {
 struct SessionCore {
     /// Held for the duration of a turn; `try_lock` failure means Busy.
     turn_lock: Arc<tokio::sync::Mutex<()>>,
+    /// Turn-end generation, SENDER side (ADR 0019 subagents `wait`):
+    /// bumped by the `prompt_turn` completion task AFTER the lock
+    /// release + 300 ms straggler hold. Watchers
+    /// (`turn_end_watcher`) subscribe before the in-flight check, so
+    /// each bump lands only on watchers that armed during the turn.
+    turn_ends_tx: tokio::sync::watch::Sender<u64>,
     subscribers: tokio::sync::Mutex<HashMap<String, mpsc::Sender<AcpEnvelope>>>,
     /// Pump-started guard: the update pump is spawned at most once per
     /// session (the agent's update stream is take-once).
@@ -455,8 +461,10 @@ impl SessionMux {
         sessions
             .entry(session_id.to_string())
             .or_insert_with(|| {
+                let (turn_ends_tx, _) = tokio::sync::watch::channel(0u64);
                 Arc::new(SessionCore {
                     turn_lock: Arc::new(tokio::sync::Mutex::new(())),
+                    turn_ends_tx,
                     subscribers: tokio::sync::Mutex::new(HashMap::new()),
                     pump_started: tokio::sync::OnceCell::new(),
                 })
@@ -650,6 +658,11 @@ impl SessionMux {
         let mux = self.clone();
         let attached = self.is_attached(session_id).await;
         let sid = session_id.to_string();
+        // The completion task bumps this AFTER the lock release + 300 ms
+        // hold (the `wait` marker — see `turn_end_watcher`). Cloned
+        // from the core so the channel lives exactly as long as the
+        // session does.
+        let turn_ends = core.turn_ends_tx.clone();
         let (outcome_tx, outcome_rx) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let outcome = worker.await;
@@ -686,6 +699,11 @@ impl SessionMux {
             // First send wins; the caller may have dropped the receiver
             // (client disconnected mid-turn), which is fine.
             let _ = outcome_tx.send(report);
+            // The wait marker (see `turn_end_watcher`): every watcher
+            // that armed during this turn is released here — AFTER the
+            // lock drop and the straggler hold, so `wait`'s tail-chunk
+            // drain covers the turn's final chunks.
+            turn_ends.send_modify(|generation| *generation += 1);
             if attached && failed {
                 mux.announce_dead(&sid);
             }
@@ -705,6 +723,37 @@ impl SessionMux {
     pub async fn ensure_session_pump(&self, session_id: &str) {
         let core = self.core(session_id).await;
         self.ensure_pump(session_id, &core).await;
+    }
+
+    /// Watcher for the CURRENT turn's end (ADR 0019 subagents `wait`).
+    /// Each `prompt_turn` completion bumps a per-session generation
+    /// counter (the `turn_ends` watch channel) AFTER the 300 ms
+    /// straggler hold and the lock release, so `changed()` on the
+    /// returned receiver IS the turn-end marker — no new broadcast, no
+    /// wire change. Subscribing happens BEFORE the in-flight check so a
+    /// turn that ends between the two steps cannot be missed.
+    ///
+    /// Returns `(watcher, turn_in_flight)`: `turn_in_flight` is the
+    /// turn lock's instantaneous state — `false` means no turn is
+    /// running, so there is nothing to wait on (the caller errors
+    /// honestly; a finished turn's outcome lives in the transcript
+    /// once the registry flips the entry Dead).
+    ///
+    /// `None` when the session has no mux core at all (never attached,
+    /// never prompted).
+    pub async fn turn_end_watcher(
+        &self,
+        session_id: &str,
+    ) -> Option<(tokio::sync::watch::Receiver<u64>, bool)> {
+        let sessions = self.sessions.lock().await;
+        let core = sessions.get(session_id)?.clone();
+        drop(sessions);
+        // Subscribe first: a fresh receiver marks the CURRENT generation
+        // as seen, so it fires only on the NEXT bump — never on a
+        // release that already happened.
+        let watcher = core.turn_ends_tx.subscribe();
+        let turn_in_flight = core.turn_lock.try_lock().is_err();
+        Some((watcher, turn_in_flight))
     }
 
     /// Run one turn. A concurrent turn in flight makes this return

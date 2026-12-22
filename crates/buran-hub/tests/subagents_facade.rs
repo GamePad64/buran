@@ -1,7 +1,8 @@
 //! Subagents facade tests (ADR 0019): attach handshake caller validation
-//! against the registry, the `list` tool's mirror, and (Task 2) `spawn` —
+//! against the registry, the `list` tool's mirror, (Task 2) `spawn` —
 //! the child as a live hub session with the depth-≤-2 rule and the
-//! `max_children` cap.
+//! `max_children` cap, (Task 3) `send`, and (Task 4) `wait` — the
+//! turn-completion marker on the session pump plus Dead-from-transcript.
 //!
 //! In-process fixture, no sockets: `attach`/`spawn` talk to
 //! `RegistryHandle` directly (that IS the validation surface), and the
@@ -30,6 +31,12 @@ while IFS= read -r line; do
       ;;
     *'"method":"session/new"'*)
       printf '{"jsonrpc":"2.0","id":"%s","result":{"sessionId":"fake-child"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      # Stream a chunk notification BEFORE the response (the same order
+      # a real agent produces), then end the turn.
+      printf '{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"fake-child","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"the word"}}}}\n'
+      printf '{"jsonrpc":"2.0","id":"%s","result":{"stopReason":"end_turn"}}\n' "$id"
       ;;
   esac
 done
@@ -61,6 +68,30 @@ async fn hub() -> HubEndpoints {
     // quoted `bash -c` (the agent.rs unit tests' exact wrapping).
     let quoted = FAKE_AGENT.replace('\'', r#"'\''"#);
     hub_with(&format!("bash -c '{quoted}'")).await
+}
+
+/// A fresh throwaway directory (XDG_STATE_HOME override target). Tests
+/// must run serially against the process-global env var, so no
+/// `#[serial]` here — instead each Dead-transcript test seeds its own
+/// dir and re-points the env immediately before the facade call reads
+/// the store; within one test the env is set exactly once, and the
+/// happy-path spawn test never reads the store at all.
+fn tempdir() -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "buran-subagents-test-{}-{}",
+        std::process::id(),
+        now_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    dir
+}
+
+fn now_nanos() -> u128 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos()
 }
 
 fn entry(id: &str, state: SessionState) -> SessionEntry {
@@ -318,4 +349,141 @@ async fn list_mirrors_registry() {
     let mut ids: Vec<String> = facade.list().await.into_iter().map(|e| e.id).collect();
     ids.sort();
     assert_eq!(ids, vec!["s1".to_string(), "s2".to_string()]);
+}
+
+// ---- Task 4: `wait` ----
+
+/// Append one user step and one agent step carrying `text` (the shape
+/// `atif::emit::message_event` writes for a `ChatMessage`, folded back
+/// by `fold_history` on the reader side) into a fresh transcript under
+/// `dir`, returning the store id.
+fn seed_transcript(dir: &std::path::Path, text: &str) -> String {
+    let store = buran_core::store::Store::new(dir);
+    let mut file = store
+        .create(buran_core::session::SessionHead {
+            model: "mock-model".into(),
+            provider: "mock".into(),
+            started_at: buran_core::store::timestamp_now(),
+            cwd: std::env::current_dir().unwrap_or_default(),
+            forked_from: None,
+            subagent_of: None,
+            project_id: None,
+        })
+        .expect("create transcript");
+    let id = file.id().to_string();
+    file.append(&buran_core::atif::emit::message_event(
+        &id,
+        &buran_core::llm::ChatMessage::user("go"),
+    ))
+    .expect("append user step");
+    file.append(&buran_core::atif::emit::message_event(
+        &id,
+        &buran_core::llm::ChatMessage::assistant(text),
+    ))
+    .expect("append agent step");
+    id
+}
+
+#[tokio::test]
+async fn wait_returns_final_text_after_turn() {
+    let hub = hub().await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    let facade = SubagentsFacade::attach(hub, "parent".to_string())
+        .await
+        .unwrap();
+    let id = facade
+        .spawn("say the word".to_string(), None, None)
+        .await
+        .unwrap();
+    let text = facade.wait(id, Some(10)).await.expect("wait succeeds");
+    assert_eq!(text, "the word");
+}
+
+#[tokio::test]
+async fn wait_on_dead_child_reads_transcript() {
+    let hub = hub().await;
+    // `Store::default_root()` resolves XDG_STATE_HOME per env; point it
+    // at a fresh dir and seed the transcript there.
+    let state_dir = tempdir();
+    // SAFETY: nextest runs each test in its own process, so no other
+    // test's threads observe this write (the standard caveat does not
+    // apply); in-process env is the same resolution the real child
+    // agents inherit (`Store::default_root()`).
+    unsafe { std::env::set_var("XDG_STATE_HOME", &state_dir) };
+    let store_dir = state_dir.join("buran/sessions");
+    let store_id = seed_transcript(&store_dir, "done long ago");
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    hub.registry
+        .upsert(child_entry(
+            "dead-child",
+            SessionState::Dead {
+                reason: "exited".into(),
+            },
+            "parent",
+        ))
+        .await;
+    // Stamp the store id so `wait` knows which transcript to read (the
+    // spawn path does the same stamping from the handshake link).
+    let mut e = hub.registry.get("dead-child").await.unwrap();
+    e.store_id = Some(store_id);
+    hub.registry.upsert(e).await;
+    let facade = SubagentsFacade::attach(hub, "parent".to_string())
+        .await
+        .unwrap();
+    let text = facade
+        .wait("dead-child".to_string(), None)
+        .await
+        .expect("dead transcript resolves");
+    assert_eq!(text, "done long ago");
+}
+
+#[tokio::test]
+async fn wait_on_ancestor_rejected() {
+    let hub = hub().await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    hub.registry
+        .upsert(child_entry("child", SessionState::Live, "parent"))
+        .await;
+    let facade = SubagentsFacade::attach(hub, "child".to_string())
+        .await
+        .unwrap();
+    let err = match facade.wait("parent".to_string(), None).await {
+        Ok(t) => panic!("waiting on an ancestor must fail, got {t}"),
+        Err(e) => e,
+    };
+    assert!(
+        err.contains("ancestor") || err.contains("own session"),
+        "got: {err}"
+    );
+}
+
+#[tokio::test]
+async fn wait_dead_without_transcript_errors_honestly() {
+    let hub = hub().await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    hub.registry
+        .upsert(child_entry(
+            "gone",
+            SessionState::Dead {
+                reason: "spawn failed".into(),
+            },
+            "parent",
+        ))
+        .await;
+    let facade = SubagentsFacade::attach(hub, "parent".to_string())
+        .await
+        .unwrap();
+    let err = match facade.wait("gone".to_string(), None).await {
+        Ok(t) => panic!("a Dead child with no transcript must fail, got {t}"),
+        Err(e) => e,
+    };
+    assert!(err.contains("no transcript"), "got: {err}");
 }

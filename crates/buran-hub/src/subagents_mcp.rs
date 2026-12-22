@@ -10,7 +10,7 @@
 
 use std::sync::Arc;
 
-use agent_client_protocol::v1::schema::{ContentBlock, TextContent};
+use agent_client_protocol::v1::schema::{ContentBlock, SessionUpdate, TextContent};
 use rmcp::handler::server::router::tool::ToolRouter;
 use rmcp::model::ServerConfig;
 use rmcp::{ErrorData as McpError, ServerHandler, tool, tool_handler, tool_router};
@@ -87,6 +87,15 @@ impl HubEndpoints {
 pub struct SendParams {
     pub session_id: String,
     pub prompt: String,
+}
+
+/// Arguments of the MCP `wait` tool (same `Parameters<T>` constraint as
+/// `SendParams`).
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct WaitParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -326,6 +335,179 @@ impl SubagentsFacade {
         self.endpoints.registry.list().await
     }
 
+    /// Block until a session's CURRENT TURN ends and return the final
+    /// assistant text (ADR 0019, Task 4).
+    ///
+    /// Turn-end signal: `prompt_turn`'s completion task resolves the
+    /// turn outcome (the `PromptResponse`, i.e. the stop reason) only
+    /// AFTER the 300 ms straggler hold, so awaiting that oneshot via a
+    /// fresh `subscribe_direct` pump subscription IS the turn-end
+    /// marker — no new mux plumbing, no wire change. The pump delivers
+    /// every update before the outcome resolves, so by marker time the
+    /// chunks seen on the subscription are the complete turn's text
+    /// (genuinely slow stragglers past the hold are lost to `wait`, the
+    /// documented trade in `prompt_turn`).
+    ///
+    /// Guards: the caller's own session is refused (the caller is
+    /// mid-turn — it invoked this tool — so waiting would deadlock), and
+    /// so is any of the caller's ancestors (one-step `subagent_of`
+    /// walk; depth ≤ 2).
+    ///
+    /// Live: subscribe + await the marker; `timeout_secs` (default
+    /// `config.subagents.timeout_secs`) bounds the wait with an honest
+    /// error. Dead: the final agent step is read from the transcript
+    /// via the store replay/fold reader (the resurrection path's own
+    /// machinery); missing/unreadable transcript errors honestly.
+    pub async fn wait(
+        &self,
+        session_id: String,
+        timeout_secs: Option<u64>,
+    ) -> Result<String, String> {
+        if session_id == self.caller {
+            return Err(format!(
+                "refusing to wait on the caller's own session ({session_id}); the caller is mid-turn — waiting would deadlock"
+            ));
+        }
+        // Ancestor walk: with depth ≤ 2 the caller's own entry tells the
+        // whole story — if the caller is itself a subagent, its parent
+        // is the only ancestor and is off-limits (waiting on an ancestor
+        // that is waiting on this caller is a cycle).
+        let caller_entry = self
+            .endpoints
+            .registry
+            .get(&self.caller)
+            .await
+            .ok_or_else(|| format!("unknown session: {}", self.caller))?;
+        if caller_entry.subagent_of.as_deref() == Some(session_id.as_str()) {
+            return Err(format!(
+                "refusing to wait on {session_id}: it is the caller's ancestor (a subagent cannot wait on its parent)"
+            ));
+        }
+        let entry = self
+            .endpoints
+            .registry
+            .get(&session_id)
+            .await
+            .ok_or_else(|| format!("unknown session: {session_id}"))?;
+        if matches!(entry.state, SessionState::Dead { .. }) {
+            return Self::final_text_from_transcript(&session_id, entry.store_id.as_deref());
+        }
+        self.wait_live(&session_id, timeout_secs).await
+    }
+
+    /// Live path: subscribe to the pump FIRST (chunks must not be
+    /// missed), then await the CURRENT turn's end — the turn lock
+    /// release, the same signal `prompt_turn`'s completion task gives
+    /// after its 300 ms straggler hold — and extract the agent text the
+    /// pump delivered. `wait` never prompts: spawn/send fire the turn,
+    /// this only rides along. A quiet drain after the marker picks up
+    /// chunks still buffered in the subscription channel.
+    async fn wait_live(
+        &self,
+        session_id: &str,
+        timeout_secs: Option<u64>,
+    ) -> Result<String, String> {
+        let secs = timeout_secs.unwrap_or(self.endpoints.config.subagents.timeout_secs);
+        let mut updates = self
+            .endpoints
+            .mux
+            .subscribe_direct(
+                session_id,
+                crate::session_mux::ClientRef(format!("subagents-wait-{session_id}")),
+            )
+            .await;
+        let (mut marker, turn_in_flight) =
+            match self.endpoints.mux.turn_end_watcher(session_id).await {
+                Some(pair) => pair,
+                None => {
+                    return Err(format!(
+                        "session {session_id}: no live mux session to wait on"
+                    ));
+                }
+            };
+        if !turn_in_flight {
+            return Err(format!(
+                "session {session_id}: no turn in flight to wait on (spawn or send first)"
+            ));
+        }
+        let mut text = String::new();
+        let collect = |update: &crate::session_mux::AcpEnvelope, text: &mut String| {
+            if let crate::session_mux::MuxParams::Update(notification) = &update.params
+                && let SessionUpdate::AgentMessageChunk(chunk) = &notification.update
+                && let ContentBlock::Text(t) = &chunk.content
+            {
+                text.push_str(&t.text);
+            }
+        };
+        let wait = async {
+            loop {
+                tokio::select! {
+                    biased;
+                    // The completion task releases the turn lock after
+                    // its 300 ms straggler hold — reaching this arm
+                    // means the tail chunks are already collected or
+                    // buffered.
+                    _ = marker.changed() => break,
+                    update = updates.recv() => match update {
+                        Some(update) => collect(&update, &mut text),
+                        None => break,
+                    },
+                }
+            }
+            // Post-marker drain: the pump is concurrent with this task,
+            // so buffered chunks land after the marker.
+            while let Ok(update) = updates.try_recv() {
+                collect(&update, &mut text);
+            }
+        };
+        if tokio::time::timeout(std::time::Duration::from_secs(secs), wait)
+            .await
+            .is_err()
+        {
+            return Err(format!(
+                "wait timed out after {secs}s; the session is still running"
+            ));
+        }
+        if text.is_empty() {
+            return Err(format!(
+                "session {session_id}: the turn ended but no agent text arrived"
+            ));
+        }
+        Ok(text)
+    }
+
+    /// Dead path: the final agent step's text from the transcript, via
+    /// the SAME replay + fold machinery the resurrection path uses.
+    /// Missing/unreadable transcript → honest error (no invented text).
+    fn final_text_from_transcript(
+        session_id: &str,
+        store_id: Option<&str>,
+    ) -> Result<String, String> {
+        let Some(store_id) = store_id else {
+            return Err(format!(
+                "session {session_id} is Dead and no transcript holds a final answer"
+            ));
+        };
+        let store = buran_core::store::Store::new(buran_core::store::Store::default_root());
+        let records = store.replay(store_id).map_err(|e| match e {
+            buran_core::store::StoreError::NotFound(_) => {
+                format!("session {session_id} is Dead and no transcript holds a final answer")
+            }
+            other => format!("session {session_id}: transcript unreadable: {other}"),
+        })?;
+        let (history, _, _) = buran_core::atif::fold::fold_history(&records);
+        let last = history
+            .iter()
+            .rev()
+            .find(|m| m.role == buran_core::llm::Role::Assistant && m.content.is_some());
+        match last {
+            Some(m) => Ok(m.content.clone().expect("content checked above")),
+            None => Err(format!(
+                "session {session_id} is Dead and no transcript holds a final answer"
+            )),
+        }
+    }
+
     /// MCP `list` tool (Task 1 skeleton; spawn/send/wait come later).
     /// Returns a JSON array of `{id, state, cwd}`.
     #[tool(description = "List hub-managed agent sessions (id, state, cwd)")]
@@ -363,6 +545,28 @@ impl SubagentsFacade {
             }))),
             Err(e) => Ok(rmcp::handler::server::wrapper::Json(
                 serde_json::json!({ "sent": false, "error": e }),
+            )),
+        }
+    }
+
+    /// MCP `wait` tool: block until a session's current turn ends;
+    /// returns the final assistant text. Same payload-error shape as
+    /// `send`.
+    #[tool(
+        description = "Wait for a hub agent session's turn to end; returns its final text (session_id, timeout_secs?)"
+    )]
+    async fn wait_tool(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<
+            WaitParams,
+        >,
+    ) -> Result<rmcp::handler::server::wrapper::Json<serde_json::Value>, McpError> {
+        match self.wait(params.session_id, params.timeout_secs).await {
+            Ok(text) => Ok(rmcp::handler::server::wrapper::Json(
+                serde_json::json!({ "done": true, "text": text }),
+            )),
+            Err(e) => Ok(rmcp::handler::server::wrapper::Json(
+                serde_json::json!({ "done": false, "error": e }),
             )),
         }
     }
