@@ -1,8 +1,10 @@
 # ADR 0019: buran-hub as the subagent service — superseding ADR 0011's process model
 
-- Status: proposed (supersedes the process model of ADR 0011; its permission
-  and injection-hygiene rulings carry over)
-- Date: 2026-12-20
+- Status: accepted (2026-12-22; supersedes the process model of ADR 0011;
+  its permission and injection-hygiene rulings carry over). The MCP facade
+  transport is ruled MCP-over-stdio, served in-process by the hub —
+  see `docs/superpowers/specs/2026-12-22-hub-subagents-design.md`.
+- Date: 2026-12-20 (accepted 2026-12-22)
 - Deciders: buran owner (Alexander), design chat
 
 ## Context
