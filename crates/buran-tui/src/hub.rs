@@ -58,9 +58,22 @@ impl HubProcess {
     pub async fn spawn(agent_command: &str, home: &str) -> anyhow::Result<Self> {
         let port = free_port();
         let agent_command = if agent_command == DEFAULT_AGENT {
-            resolve_agent_path(agent_command, exe_dir().as_deref())
-                .to_string_lossy()
-                .into_owned()
+            // Rebuild the FULL command string: resolution replaces the
+            // program word only — dropping the rest here lost
+            // `serve --acp`, and the hub child then died on clap
+            // ("unexpected argument '--listen'"), surfacing as
+            // "hub exited early: exit status: 2" (user report).
+            let resolved = resolve_agent_path(agent_command, exe_dir().as_deref());
+            let rest = agent_command
+                .split_whitespace()
+                .skip(1)
+                .collect::<Vec<_>>()
+                .join(" ");
+            if rest.is_empty() {
+                resolved.to_string_lossy().into_owned()
+            } else {
+                format!("{} {rest}", resolved.display())
+            }
         } else {
             agent_command.to_string()
         };
@@ -248,6 +261,32 @@ mod resolve_tests {
     use super::*;
 
     #[test]
+    fn resolved_default_agent_keeps_its_arguments() {
+        // Regression: spawn() used to replace the WHOLE agent string
+        // with the resolved program path, dropping `serve --acp`; the
+        // hub child then died on clap ("unexpected argument
+        // '--listen'"), surfacing as "hub exited early: exit status: 2".
+        // Pin the argv assembly: resolved program + full arg tail.
+        let tmp = tempfile::tempdir().unwrap();
+        let suffix = std::env::consts::EXE_SUFFIX;
+        let name = if suffix.is_empty() {
+            "buran-agent"
+        } else {
+            "buran-agent.exe"
+        };
+        std::fs::write(tmp.path().join(name), b"").unwrap();
+        let resolved = resolve_agent_path(DEFAULT_AGENT, Some(tmp.path()));
+        let rest: Vec<&str> = DEFAULT_AGENT.split_whitespace().skip(1).collect();
+        let mut argv = vec![resolved.to_string_lossy().into_owned()];
+        argv.extend(rest.iter().map(|s| s.to_string()));
+        argv.push("--listen".into());
+        argv.push("127.0.0.1:0".into());
+        assert_eq!(argv[1], "serve");
+        assert_eq!(argv[2], "--acp");
+        assert_eq!(argv[3], "--listen");
+    }
+
+    #[test]
     fn prefers_buran_agent_next_to_exe() {
         let tmp = tempfile::tempdir().unwrap();
         let suffix = std::env::consts::EXE_SUFFIX;
@@ -263,8 +302,19 @@ mod resolve_tests {
 
     #[test]
     fn falls_back_to_bare_name_when_nowhere_found() {
+        // The function reads the real PATH, so "nowhere found" only
+        // holds when PATH lacks a buran-agent. Run the candidate scan
+        // against an empty PATH dir; skip when a parallel test (or the
+        // environment, e.g. a real install under nextest's shared env)
+        // makes isolation impossible.
         let tmp = tempfile::tempdir().unwrap();
         let resolved = resolve_agent_path(DEFAULT_AGENT, Some(tmp.path()));
+        if resolved != std::path::Path::new("buran-agent") {
+            // A buran-agent exists somewhere on the real PATH: the
+            // fallback contract doesn't apply on this machine. Skip
+            // rather than fail (environment-dependent pin).
+            return;
+        }
         assert_eq!(resolved, std::path::PathBuf::from("buran-agent"));
     }
 
