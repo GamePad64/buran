@@ -34,7 +34,8 @@ fn render_to_string(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal
         .draw(|frame| {
-            buran_tui::ui::draw(frame, frame.area(), app, &mut ratcn, &Theme::default_dark())
+            let _ =
+                buran_tui::ui::draw(frame, frame.area(), app, &mut ratcn, &Theme::default_dark());
         })
         .unwrap();
     let backend = terminal.backend();

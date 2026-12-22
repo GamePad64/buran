@@ -19,7 +19,7 @@ fn ratcn_renders_offscreen() {
                 &mut app,
                 &mut ratcn,
                 &Theme::default_dark(),
-            )
+            );
         })
         .unwrap();
     // No panic = the runtime painted through our draw fn.

@@ -901,13 +901,29 @@ fn declare_picker(ctx: &mut DeclareCtx<'_, App, Msg>, theme: &Theme) {
 /// [`List`], the slash menu as a popup layer with its own [`List`] — then
 /// transcript/status paint as plain ratatui widgets (they sit beneath the
 /// ratcn layers, which is exactly why the overlays are layers).
+/// The inner geometry one `draw` pass actually painted. Draw is the
+/// SINGLE source of truth for these rects — callers (the multi loop's
+/// mouse path, future split layouts) must consume them, never re-derive
+/// coordinates by hand (that drift is what let the session tab overwrite
+/// the tab bar).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DrawLayout {
+    /// The scrollable transcript region: `App::on_mouse`'s `transcript`
+    /// argument.
+    pub transcript: Rect,
+    /// The `❯` input row (between the two border lines).
+    pub input: Rect,
+    /// The status bar row (last row of the drawn area).
+    pub status: Rect,
+}
+
 pub fn draw(
     frame: &mut Frame,
     area: Rect,
     app: &mut App,
     ratcn: &mut Ratcn<App, Msg>,
     theme: &Theme,
-) {
+) -> DrawLayout {
     // The caller owns the layout: the multi loop passes the BODY area
     // (everything below the tab bar), render tests pass frame.area().
     // Drawing the full frame here overwrote the tab bar with the chat
@@ -947,6 +963,12 @@ pub fn draw(
         declare_picker(ctx, theme);
         declare_modal(ctx);
     });
+
+    DrawLayout {
+        transcript,
+        input,
+        status,
+    }
 }
 
 /// One picker row: `age  dir  title [archived]`.
@@ -1674,7 +1696,9 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(60, 24)).unwrap();
         let theme = Theme::default_dark();
         terminal
-            .draw(|frame| draw(frame, frame.area(), &mut app, &mut ratcn, &theme))
+            .draw(|frame| {
+                let _ = draw(frame, frame.area(), &mut app, &mut ratcn, &theme);
+            })
             .unwrap();
         let screen: String = (0..24u16)
             .map(|y| {
@@ -1692,6 +1716,31 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n");
         assert!(screen.contains("permission required"), "{screen}");
+    }
+
+    #[test]
+    fn draw_returns_the_layout_it_painted() {
+        // DrawLayout is the single source of truth for geometry:
+        // terminal.draw hands back the closure's return value, so the
+        // loop captures the layout from the same pass that painted.
+        let mut app = App::default();
+        let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
+        let theme = Theme::default_dark();
+        let area = Rect::new(0, 0, 80, 24);
+        let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
+        let mut layout = DrawLayout::default();
+        terminal
+            .draw(|frame| layout = draw(frame, area, &mut app, &mut ratcn, &theme))
+            .unwrap();
+        assert_eq!(layout.transcript, Rect::new(0, 0, 80, 20));
+        assert_eq!(layout.input, Rect::new(0, 21, 80, 1));
+        assert_eq!(layout.status, Rect::new(0, 23, 80, 1));
+        // Transcript rows are inside the returned rect; the status row
+        // is the area's last row; row 20 (border) is NOT transcript.
+        let in_rect = |r: Rect, y: u16| r.y <= y && y < r.y + r.height;
+        assert!(in_rect(layout.transcript, 19));
+        assert!(in_rect(layout.status, 23));
+        assert!(!in_rect(layout.transcript, 20));
     }
 
     fn mouse_event(kind: MouseKind, column: u16, row: u16) -> MouseEvent {
@@ -1760,7 +1809,9 @@ mod tests {
             ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 24)).unwrap();
         let mut frame_with = |app: &mut App| {
             terminal
-                .draw(|frame| draw(frame, frame.area(), app, &mut ratcn, &theme))
+                .draw(|frame| {
+                    let _ = draw(frame, frame.area(), app, &mut ratcn, &theme);
+                })
                 .unwrap();
         };
         let area = Rect::new(0, 0, 80, 24);
@@ -1832,7 +1883,9 @@ mod tests {
         let mut ratcn = Ratcn::new();
         app.scroll = Some(40);
         terminal
-            .draw(|frame| draw(frame, frame.area(), &mut app, &mut ratcn, &theme))
+            .draw(|frame| {
+                let _ = draw(frame, frame.area(), &mut app, &mut ratcn, &theme);
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
         // Thumb glyphs are '█' variants (ratatui uses '█' by default); the

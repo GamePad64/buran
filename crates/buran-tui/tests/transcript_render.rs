@@ -31,7 +31,7 @@ fn screen_with(entries: Vec<Entry>, width: u16, height: u16) -> String {
                 &mut app,
                 &mut ratcn,
                 &Theme::default_dark(),
-            )
+            );
         })
         .expect("draw");
 
@@ -113,7 +113,7 @@ fn follow_mode_reaches_the_bottom_of_wrapped_content() {
                 &mut app,
                 &mut ratcn,
                 &Theme::default_dark(),
-            )
+            );
         })
         .expect("draw");
 
@@ -261,13 +261,13 @@ fn streaming_spinner_glyph_differs_between_frames() {
             let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("backend");
             terminal
                 .draw(|frame| {
-                    buran_tui::ui::draw(
+                    let _ = buran_tui::ui::draw(
                         frame,
                         frame.area(),
                         &mut app,
                         &mut ratcn,
                         &Theme::default_dark(),
-                    )
+                    );
                 })
                 .expect("draw");
             // The status row is the last row (above it: border, input).
@@ -381,7 +381,8 @@ fn screen_with_owned(app: &mut App, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).expect("test backend");
     terminal
         .draw(|frame| {
-            buran_tui::ui::draw(frame, frame.area(), app, &mut ratcn, &Theme::default_dark())
+            let _ =
+                buran_tui::ui::draw(frame, frame.area(), app, &mut ratcn, &Theme::default_dark());
         })
         .expect("draw");
     (0..height)

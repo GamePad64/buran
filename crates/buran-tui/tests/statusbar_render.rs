@@ -14,7 +14,9 @@ fn status_bar_right_blocks_reach_the_right_edge() {
     let mut ratcn: Ratcn<App, buran_tui::ui::Msg> = Ratcn::new();
     let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(80, 10)).unwrap();
     terminal
-        .draw(|f| buran_tui::ui::draw(f, f.area(), &mut app, &mut ratcn, &Theme::default_dark()))
+        .draw(|f| {
+            let _ = buran_tui::ui::draw(f, f.area(), &mut app, &mut ratcn, &Theme::default_dark());
+        })
         .unwrap();
     let mut row9 = String::new();
     for y in 6..10u16 {

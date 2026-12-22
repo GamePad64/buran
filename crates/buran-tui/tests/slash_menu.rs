@@ -134,7 +134,7 @@ fn menu_renders_rows_with_marker() {
                 &mut app,
                 &mut ratcn,
                 &Theme::default_dark(),
-            )
+            );
         })
         .unwrap();
     let backend = terminal.backend();
@@ -196,7 +196,7 @@ fn menu_renders_all_rows_not_just_two() {
                 &mut app,
                 &mut ratcn,
                 &Theme::default_dark(),
-            )
+            );
         })
         .unwrap();
     let backend = terminal.backend();
@@ -259,7 +259,7 @@ fn input_row_renders_prompt_and_text() {
                 &mut app,
                 &mut ratcn,
                 &Theme::default_dark(),
-            )
+            );
         })
         .unwrap();
     let backend = terminal.backend();
@@ -295,7 +295,7 @@ fn input_row_keeps_the_query_while_menu_is_open() {
                 &mut app,
                 &mut ratcn,
                 &Theme::default_dark(),
-            )
+            );
         })
         .unwrap();
     let backend = terminal.backend();
@@ -332,7 +332,7 @@ fn frozen_input_renders_while_modal_is_up() {
                 &mut app,
                 &mut ratcn,
                 &Theme::default_dark(),
-            )
+            );
         })
         .unwrap();
     let backend = terminal.backend();

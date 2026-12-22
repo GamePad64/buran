@@ -241,6 +241,7 @@ pub async fn run_multi(
             project: cwd.to_string_lossy().into_owned(),
         };
 
+        let mut layout = ui::DrawLayout::default();
         terminal
             .draw(|frame| {
                 let [bar, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)])
@@ -251,7 +252,8 @@ pub async fn run_multi(
                         render_overview(frame, body, &rows, app.cursor, &cwd.to_string_lossy())
                     }
                     Screen::Session(i) => {
-                        render_session_view(frame, body, &mut manager, i, &mut ratcn, theme)
+                        layout =
+                            render_session_view(frame, body, &mut manager, i, &mut ratcn, theme)
                     }
                 }
                 if let Some(draft) = &app.new_overlay {
@@ -354,6 +356,19 @@ pub async fn run_multi(
                         on_key(&mut app, &mut manager, key)
                     }
                 }
+                // Mouse: wheel scroll and scrollbar drag on the focused
+                // session's transcript, using the rect the LAST draw
+                // reported (DrawLayout is the single source of truth for
+                // geometry — never re-derived by hand here).
+                Some(Event::Mouse(mouse)) => {
+                    if let Screen::Session(i) = app.screen {
+                        let mouse = ratcn::runtime::MouseEvent::from(mouse);
+                        if let Some(view) = manager.slot_view_mut(i) {
+                            view.on_mouse(mouse, layout.transcript);
+                        }
+                    }
+                    MultiStep::Continue
+                }
                 Some(_) => MultiStep::Continue,
                 None => MultiStep::Quit,
             },
@@ -383,11 +398,13 @@ fn render_session_view(
     index: usize,
     ratcn: &mut Ratcn<App, Msg>,
     theme: &ratcn::Theme,
-) {
+) -> ui::DrawLayout {
     // Draw strictly inside the BODY area: ui::draw owning the full
     // frame overwrote the tab bar with the chat window's first row.
     if let Some(view) = manager.slot_view_mut(index) {
-        ui::draw(frame, area, view, ratcn, theme);
+        ui::draw(frame, area, view, ratcn, theme)
+    } else {
+        ui::DrawLayout::default()
     }
 }
 
