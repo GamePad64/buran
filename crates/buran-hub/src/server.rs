@@ -1280,12 +1280,15 @@ async fn dispatch(
                 Err("connectome is not enabled on this hub (start with --connectome)".to_string())
             }
         },
-        // Subagents facade attach (ADR 0019, Task 1): a spawned agent
+        // Subagents facade attach (ADR 0019, Task 5): a spawned agent
         // child authenticates by claiming its hub session id over this
         // dialect route; the hub validates the claim against the registry
-        // (the claim is NOT the authority) and answers the facade's MCP
-        // server descriptor. The facade instance itself lives in-process;
-        // later tasks expose its tools over the child's stdio MCP server.
+        // (the claim is NOT the authority) and answers the attach
+        // descriptor: the tool names (with `spawn` withheld for a child
+        // — the honest-tool-list rule) and the subagents config. The
+        // facade's tools are served over the child's own stdio MCP
+        // process (`buran subagents --serve`), which performs this
+        // round-trip before serving rmcp.
         "_buran/subagentsAttach" => {
             let claimed_session = params
                 .get("sessionId")
@@ -1293,13 +1296,31 @@ async fn dispatch(
                 .unwrap_or_default()
                 .to_string();
             let endpoints = crate::subagents_mcp::HubEndpoints::from_hub_state(state)?;
-            match crate::subagents_mcp::SubagentsFacade::attach(endpoints, claimed_session).await {
-                Ok(_facade) => Ok(serde_json::json!({
-                    "server": "buran-subagents",
-                    "tools": ["list"],
-                })),
-                Err(error) => Err(error.to_string()),
-            }
+            let depth2 = endpoints
+                .registry
+                .get(&claimed_session)
+                .await
+                .map(|e| e.subagent_of.is_some())
+                .unwrap_or(false);
+            let facade = crate::subagents_mcp::SubagentsFacade::attach_depth_aware(
+                endpoints,
+                claimed_session.clone(),
+                !depth2,
+            )
+            .await
+            .map_err(|error| error.to_string())?;
+            let tools: Vec<String> = facade
+                .tool_list_names()
+                .into_iter()
+                .map(|t| t.name.to_string())
+                .collect();
+            Ok(serde_json::json!({
+                "server": "buran-subagents",
+                "sessionId": claimed_session,
+                "tools": tools,
+                "maxChildren": facade.endpoints.config.subagents.max_children,
+                "timeoutSecs": facade.endpoints.config.subagents.timeout_secs,
+            }))
         }
         other => Err(format!("method not found: {other}")),
     }

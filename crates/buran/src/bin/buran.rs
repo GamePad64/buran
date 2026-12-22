@@ -6,9 +6,9 @@
 
 #[cfg(feature = "client-full")]
 use anyhow::Context;
-use buran::cli::{
-    Cli, Command, DefaultChoice, HubCommand, ToolCommand, dispatch_command, dispatch_default,
-};
+#[cfg(feature = "client-full")]
+use buran::cli::HubCommand;
+use buran::cli::{Cli, Command, DefaultChoice, ToolCommand, dispatch_command, dispatch_default};
 use clap::Parser;
 use std::io::IsTerminal;
 
@@ -21,10 +21,17 @@ fn main() -> anyhow::Result<()> {
             cmd @ (Command::Serve(_)
             | Command::Agent(_)
             | Command::Doctor { .. }
-            | Command::Subagents
             | Command::Mcp { .. }
             | Command::Sessions { .. }),
         ) => dispatch_command(cmd),
+        #[cfg(feature = "subagents")]
+        Some(Command::Subagents { serve }) => {
+            let project = std::env::current_dir().ok();
+            let config =
+                buran_core::config::Config::load(project.as_deref(), |v| std::env::var(v).ok())
+                    .map_err(anyhow::Error::msg)?;
+            buran::subagents::run(config, serve)
+        }
         // The hub surface (Task 5): `buran hub` ≡ `buran-hub`. Bare
         // `buran hub` (None) defaults to Serve — the old binary did, and
         // units/scripts must survive the wrapper's retirement unchanged.

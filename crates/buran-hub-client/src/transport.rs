@@ -68,6 +68,47 @@ pub type SocketConnection = HubConnection<UnixStream>;
 
 impl<W: AsyncWriteExt + Unpin + Send> HubConnection<W> {
     /// Send a request and await the correlated JSON-RPC response result.
+    /// Send a raw `_buran/*` dialect request (a method the typed
+    /// [`HubRequest`] enum does not carry — the buran-specific extensions
+    /// stay out of the typed protocol until a second client needs them).
+    pub async fn send_raw(
+        &mut self,
+        method: &str,
+        params: serde_json::Value,
+    ) -> anyhow::Result<serde_json::Value> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let envelope = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        let payload = serde_json::to_vec(&envelope)?;
+        framing::write_frame(&mut self.writer, &payload).await?;
+        self.writer.flush().await?;
+        loop {
+            match self.events.recv().await {
+                Some(Event::Response(v)) => {
+                    if v.get("id") == Some(&serde_json::json!(id)) {
+                        if let Some(err) = v.get("error") {
+                            anyhow::bail!("hub request failed: {err}");
+                        }
+                        return Ok(v.get("result").cloned().unwrap_or(serde_json::Value::Null));
+                    }
+                }
+                Some(Event::Update(u)) => {
+                    if let Some(tx) = &self.update_tx {
+                        let _ = tx.send(u.clone());
+                    }
+                    self.pending_updates.push_back(u);
+                    continue;
+                }
+                None => anyhow::bail!("hub connection closed"),
+            }
+        }
+    }
+
     pub async fn send(&mut self, req: HubRequest) -> anyhow::Result<serde_json::Value> {
         let id = self.next_id;
         self.next_id += 1;

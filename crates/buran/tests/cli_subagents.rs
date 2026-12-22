@@ -1,112 +1,97 @@
-//! CLI surface of the subagent child flags: clap accepts the spawner's
-//! argument shapes without error (the flags are machine-set, ADR 0011).
+//! The thin `buran subagents` CLI (ADR 0019): status when the hub is not
+//! running, and the `--serve` MCP facade mode.
 
 use std::process::{Command, Stdio};
 
-/// Minimal HOME: no sessions store, config load still succeeds (no
-/// provider is fine — clap parsing fails before any provider use).
-fn home_with_empty_store() -> tempfile::TempDir {
+/// Minimal isolated HOME (no global config, no hub state record).
+fn home() -> tempfile::TempDir {
     let home = tempfile::tempdir().unwrap();
     std::fs::create_dir_all(home.path().join(".config/buran")).unwrap();
     home
 }
 
-#[test]
-fn subagent_provider_flag_is_accepted() {
-    // The triple form from the spawner parses (no clap error).
-    let home = home_with_empty_store();
-    let out = Command::new(env!("CARGO_BIN_EXE_buran-agent"))
-        .args([
-            "serve",
-            "--subagent",
-            "--subagent-of",
-            "p1",
-            "--subagent-provider=http://cheap/v1|cheap-model|CHEAP_KEY",
-        ])
-        .env("HOME", home.path())
+fn run(
+    home_dir: &std::path::Path,
+    extra_env: &[(&str, &str)],
+    args: &[&str],
+) -> (String, String, Option<i32>) {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_buran"));
+    cmd.args(args)
+        .env("HOME", home_dir)
+        .env_remove("XDG_STATE_HOME")
+        .env_remove("BURAN_HUB_SOCKET")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .expect("run buran");
-    // output() already waits; silence no-wait lint by asserting status exists.
-    let _ = out.status;
-    // It proceeds into serve (stdin EOF ends it); clap errors would exit
-    // non-zero with usage text mentioning "unexpected argument".
-    let err = String::from_utf8_lossy(&out.stderr);
+        .stderr(Stdio::piped());
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    let out = cmd.output().expect("run buran");
+    (
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+        out.status.code(),
+    )
+}
+
+#[test]
+fn status_reports_missing_hub_and_prints_registration_snippet() {
+    // Run in a temp HOME with no hub state file and `[subagents]` at its
+    // default (disabled).
+    let home = home();
+    let (out, _err, code) = run(home.path(), &[], &["subagents"]);
+    assert_eq!(code, Some(0));
     assert!(
-        !err.contains("unexpected argument"),
-        "the provider flag must parse: {err}"
+        out.contains("not running"),
+        "status mentions the hub: {out}"
+    );
+    assert!(
+        out.contains(".mcp.json"),
+        "status prints the registration hint: {out}"
+    );
+    assert!(
+        out.contains("\"subagents\", \"--serve\""),
+        "the snippet names the facade command: {out}"
     );
 }
 
 #[test]
-fn provider_override_reaches_the_child_provider() {
-    let home = tempfile::tempdir().unwrap();
-    std::fs::create_dir_all(home.path().join(".config/buran")).unwrap();
+fn status_reports_enabled_and_snippet_when_disabled() {
+    let home = home();
     std::fs::write(
         home.path().join(".config/buran/config.toml"),
-        "[providers.main]\nbase_url = \"http://parent.test/v1\"\napi_key = \"x\"\n[roles]\nsession = \"main/parent-model\"\n",
+        "[subagents]\nenabled = true\n",
     )
     .unwrap();
+    let (out, _err, code) = run(home.path(), &[], &["subagents"]);
+    assert_eq!(code, Some(0));
+    assert!(out.contains("not running"));
+    assert!(out.contains("enabled"));
+}
 
-    let mut child = Command::new(env!("CARGO_BIN_EXE_buran-agent"))
-        .args([
-            "serve",
-            "--subagent",
-            "--subagent-of",
-            "PARENT-X",
-            "--subagent-provider=http://cheap.test/v1|cheap-model|CHEAP_KEY",
-        ])
-        .env("HOME", home.path())
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-        .expect("spawn");
-
-    // Drive the handshake READING BETWEEN WRITES: the SDK's init guard
-    // needs the initialize response observed before session/new arrives —
-    // a write-all-at-once pipe drive races it (manual repro).
-    let stdout = child.stdout.take().expect("stdout");
-    let mut stdout = std::io::BufReader::new(stdout);
-    use std::io::BufRead as _;
-    use std::io::Write as _;
-    let mut stdin = child.stdin.take().expect("stdin");
-    let send = |stdin: &mut std::process::ChildStdin, line: &str| {
-        writeln!(stdin, "{line}").unwrap();
-        stdin.flush().unwrap();
-    };
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":1,"processInfo":{"name":"t","version":"0"}}}"#,
-    );
-    let mut line = String::new();
-    stdout.read_line(&mut line).expect("init response");
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
-    );
-    send(
-        &mut stdin,
-        r#"{"jsonrpc":"2.0","id":2,"method":"session/new","params":{"cwd":"/tmp","mcpServers":[]}}"#,
-    );
-    line.clear();
-    stdout.read_line(&mut line).expect("new response");
-    // Head written by newSession; stop the child and reap it.
-    child.kill().ok();
-    child.wait().ok();
-
-    let store = home.path().join(".local/state/buran/sessions");
-    let mut found = false;
-    for e in std::fs::read_dir(&store).into_iter().flatten().flatten() {
-        let text = std::fs::read_to_string(e.path()).unwrap_or_default();
-        if text.contains("cheap-model") {
-            found = true;
-        }
-    }
+/// `--serve` without the env claim is an honest error on stderr and a
+/// non-zero exit — never a facade that serves the wrong caller.
+#[test]
+fn serve_without_session_claim_fails_honestly() {
+    let home = home();
+    let (_out, err, code) = run(home.path(), &[], &["subagents", "--serve"]);
+    assert_ne!(code, Some(0));
     assert!(
-        found,
-        "the override model lands in the child transcript head"
+        err.contains("BURAN_SESSION_ID"),
+        "the error names the missing claim: {err}"
     );
+}
+
+/// `--serve` with a bogus claim: the hub is not running here, so attach
+/// fails honestly (stderr, non-zero) rather than serving tools.
+#[test]
+fn serve_with_unknown_claim_fails_honestly() {
+    let home = home();
+    let (_out, err, code) = run(
+        home.path(),
+        &[("BURAN_SESSION_ID", "hub-123-1")],
+        &["subagents", "--serve"],
+    );
+    assert_ne!(code, Some(0));
+    assert!(!err.is_empty(), "an error is reported: {err}");
 }

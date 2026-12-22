@@ -8,5 +8,6 @@ pub mod injection;
 pub mod llm;
 pub mod mcp;
 pub mod run;
+#[cfg(feature = "subagents")]
 pub mod subagents;
 pub mod title;

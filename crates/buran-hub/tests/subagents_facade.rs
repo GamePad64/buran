@@ -535,3 +535,40 @@ async fn wait_dead_without_transcript_errors_honestly() {
     };
     assert!(err.contains("no transcript"), "got: {err}");
 }
+
+/// Depth-2 honesty (Task 5): a facade attached with `advertise_spawn =
+/// false` (the depth-2 child's attach) hides `spawn` from the tool list,
+/// while the full attach lists it. Tool names come from the
+/// `#[tool_handler]` router's `list_all`.
+#[tokio::test]
+async fn depth2_facade_hides_spawn_from_the_tool_list() {
+    let hub = hub().await;
+    hub.registry
+        .upsert(child_entry("child", SessionState::Live, "parent"))
+        .await;
+    let full = SubagentsFacade::attach(hub.clone(), "child".to_string())
+        .await
+        .unwrap();
+    let full_names: Vec<String> = full
+        .tool_list_names()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(full_names.contains(&"spawn".to_string()), "{full_names:?}");
+
+    let withheld = SubagentsFacade::attach_depth_aware(hub, "child".to_string(), false)
+        .await
+        .unwrap();
+    let withheld_names: Vec<String> = withheld
+        .tool_list_names()
+        .into_iter()
+        .map(|t| t.name.to_string())
+        .collect();
+    assert!(
+        !withheld_names.contains(&"spawn".to_string()),
+        "spawn must be withheld: {withheld_names:?}"
+    );
+    assert!(withheld_names.contains(&"list".to_string()));
+    assert!(withheld_names.contains(&"send".to_string()));
+    assert!(withheld_names.contains(&"wait".to_string()));
+}

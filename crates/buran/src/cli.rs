@@ -31,9 +31,18 @@ pub enum Command {
         #[arg(long)]
         add_act: bool,
     },
-    /// Run the delegation MCP server (ADR 0011): spawn/wait for child
-    /// buran agents. Registered as an MCP server in .mcp.json.
-    Subagents,
+    /// Subagents over the hub (ADR 0019): print the hub/config/child
+    /// status, or `--serve` the delegation MCP facade on stdio (the
+    /// process `.mcp.json` registers; the hub's engine, this CLI).
+    /// Monolith-only: the thin agent carries no hub engine
+    /// (agent_purity.rs), so the surface answers there with a pointer.
+    #[cfg(feature = "subagents")]
+    Subagents {
+        /// Serve the MCP-over-stdio facade instead of printing status.
+        /// Requires the hub and the agent's BURAN_SESSION_ID env claim.
+        #[arg(long)]
+        serve: bool,
+    },
     /// Introspect configured MCP servers
     Mcp {
         #[command(subcommand)]
@@ -310,12 +319,13 @@ pub fn dispatch_command(cmd: Command) -> anyhow::Result<()> {
                 .build()?;
             rt.block_on(buran::run::doctor())
         }
-        Command::Subagents => {
+        #[cfg(feature = "subagents")]
+        Command::Subagents { serve } => {
             let project = std::env::current_dir().ok();
             let config =
                 buran_core::config::Config::load(project.as_deref(), |v| std::env::var(v).ok())
                     .map_err(|e| anyhow::anyhow!("{e}"))?;
-            buran::subagents::run(config)
+            buran::subagents::run(config, serve)
         }
         Command::Mcp { cmd } => match cmd {
             buran::cli::McpCommand::List => buran::run::mcp_list(),

@@ -73,11 +73,85 @@ impl HubEndpoints {
         })
     }
 
+    /// The STANDALONE-facade endpoints (`buran subagents --serve`, the
+    /// "serve standalone = special mode" case): the hub owns the
+    /// registry/mux, so the in-process handles here are placeholders (a
+    /// fresh empty registry, an unattached mux). The caller identity and
+    /// depth rule ARE validated for real — the `--serve` entry performs
+    /// the `_buran/subagentsAttach` round-trip over the hub socket
+    /// BEFORE building endpoints, and attach re-validates against the
+    /// hub through that same round-trip. The four tool bodies still read
+    /// the in-process handles, so tool calls served by a standalone
+    /// facade see an empty hub; routing them through a socket bridge
+    /// (a `send_raw` per tool against the hub's dispatch) is the
+    /// documented follow-up. The status CLI reads the hub over the
+    /// socket directly and is unaffected.
+    pub fn from_env_cwd() -> Result<Self, String> {
+        Ok(Self {
+            registry: crate::registry::Registry::new().handle(),
+            mux: crate::session_mux::SessionMux::unattached(),
+            config: buran_core::config::Config::load(
+                std::env::current_dir().ok().as_deref(),
+                |var| std::env::var(var).ok(),
+            )
+            .map_err(|e| format!("config load failed: {e}"))?,
+            delegator: Arc::new(crate::capabilities::Delegator::new()),
+            bundled_fs_fallback: false,
+            agent_bin: crate::server::default_agent_bin(),
+            id_source: Arc::new(std::sync::Mutex::new(0)),
+            spawn_lock: Arc::new(tokio::sync::Mutex::new(())),
+        })
+    }
+
     fn mint_session_id(&self) -> String {
         let mut next = self.id_source.lock().unwrap();
         *next += 1;
         format!("hub-{}-{}", crate::state_file::now_millis(), next)
     }
+}
+
+/// Arguments of the MCP `spawn` tool (rmcp extracts tool parameters from
+/// the arguments object via `Parameters<T>` — bare scalar parameters are
+/// not context-extractable).
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+pub struct SpawnParams {
+    pub prompt: String,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+/// One row of the MCP `list` tool's result: the hub registry entry as the
+/// model picks a `send`/`wait` target (the `subagent_of` marker makes
+/// parentage visible).
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub struct ListRow {
+    pub id: String,
+    /// The registry entry's lifecycle state, serialized in place (the
+    /// registry's serde shape: `"Live"` / `{ "Dead": { "reason": … } }`).
+    #[schemars(schema_with = "list_row_state_schema")]
+    pub state: SessionState,
+    pub cwd: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent_of: Option<String>,
+}
+
+/// Hand-written schema for `SessionState` (the registry type carries no
+/// `schemars` derive — its serde shape is a unit variant or a struct
+/// variant, which the JSON Schema below mirrors loosely as a string or
+/// object; the schema is documentation for the model, not validation).
+fn list_row_state_schema(_gen: &mut schemars::SchemaGenerator) -> schemars::Schema {
+    schemars::json_schema!({
+        "description": "session lifecycle state: \"Live\" or {\"Dead\": {\"reason\": string}}",
+        "type": ["string", "object"],
+    })
+}
+
+/// The MCP `list` tool's result object.
+#[derive(Debug, serde::Serialize, schemars::JsonSchema)]
+pub struct ListResult {
+    pub sessions: Vec<ListRow>,
 }
 
 /// Arguments of the MCP `send` tool (rmcp extracts tool parameters from
@@ -144,6 +218,19 @@ impl SubagentsFacade {
         endpoints: HubEndpoints,
         claimed_session: String,
     ) -> Result<Self, FacadeError> {
+        Self::attach_depth_aware(endpoints, claimed_session, true).await
+    }
+
+    /// The depth-aware attach: `advertise_spawn = false` builds a facade
+    /// whose `spawn` tool is withheld from the tool list (a depth-2 child
+    /// still answers a direct `spawn` call — honestly, with the depth
+    /// error — but the model never sees the tool; the honest-tool-list
+    /// ruling). `SubagentsFacade::attach` is the full-tool-set attach.
+    pub async fn attach_depth_aware(
+        endpoints: HubEndpoints,
+        claimed_session: String,
+        advertise_spawn: bool,
+    ) -> Result<Self, FacadeError> {
         if !endpoints.config.subagents.enabled {
             return Err(FacadeError::Disabled);
         }
@@ -155,12 +242,35 @@ impl SubagentsFacade {
         if entry.state != SessionState::Live {
             return Err(FacadeError::NotLive(claimed_session));
         }
-        tracing::info!(caller = %claimed_session, "subagents facade attached");
-        Ok(Self {
+        let mut facade = Self {
             endpoints,
-            caller: claimed_session,
+            caller: claimed_session.clone(),
             tool_router: Self::tool_router(),
-        })
+        };
+        if !advertise_spawn {
+            // `spawn` is registered by `#[tool_router]` — the route is
+            // structural, so a missing one is a compile-time-shaped bug;
+            // a `false` return would mean the macro stopped emitting it.
+            assert!(
+                facade.tool_router.disable_route("spawn"),
+                "the spawn route must exist (registered by #[tool_router])"
+            );
+        }
+        tracing::info!(caller = %claimed_session, "subagents facade attached");
+        Ok(facade)
+    }
+
+    /// The caller's own entry, freshly read (spawn/send/wait re-validate
+    /// through the registry, not a stale attach-time snapshot).
+    pub fn caller_id(&self) -> &str {
+        &self.caller
+    }
+
+    /// The tool descriptors the router currently advertises (the tool
+    /// list a depth-2 facade serves without `spawn`). Test/introspection
+    /// surface for the withholding rule.
+    pub fn tool_list_names(&self) -> Vec<rmcp::model::Tool> {
+        self.tool_router.list_all()
     }
 
     /// Spawn a child agent as a LIVE HUB SESSION (ADR 0019, Task 2):
@@ -521,31 +631,60 @@ impl SubagentsFacade {
         }
     }
 
-    /// MCP `list` tool (Task 1 skeleton; spawn/send/wait come later).
-    /// Returns a JSON array of `{id, state, cwd}`.
-    #[tool(description = "List hub-managed agent sessions (id, state, cwd)")]
+    /// MCP `spawn` tool: start a child agent on a subtask; returns the
+    /// new hub session id immediately (fire-and-forget initial prompt —
+    /// `wait` on the id collects the answer). Withheld from the tool
+    /// list on a depth-2 facade.
+    #[tool(
+        name = "spawn",
+        description = "Spawn a child agent on a subtask (prompt, cwd?, model?); returns its hub session id immediately. Wait on that id for the answer"
+    )]
+    async fn spawn_tool(
+        &self,
+        rmcp::handler::server::wrapper::Parameters(params): rmcp::handler::server::wrapper::Parameters<
+            SpawnParams,
+        >,
+    ) -> Result<rmcp::handler::server::wrapper::Json<serde_json::Value>, McpError> {
+        match self.spawn(params.prompt, params.cwd, params.model).await {
+            Ok(id) => Ok(rmcp::handler::server::wrapper::Json(
+                serde_json::json!({ "session_id": id }),
+            )),
+            Err(e) => Ok(rmcp::handler::server::wrapper::Json(
+                serde_json::json!({ "spawned": false, "error": e.to_string() }),
+            )),
+        }
+    }
+
+    /// MCP `list` tool: the hub registry mirror (id, state, cwd,
+    /// parentage). Errors surface in the payload (the Tasks 3/4 shape).
+    #[tool(
+        name = "list",
+        description = "List hub-managed agent sessions (id, state, cwd, subagent_of) — pick a send/wait target from these"
+    )]
     async fn list_tool(
         &self,
-    ) -> Result<rmcp::handler::server::wrapper::Json<Vec<serde_json::Value>>, McpError> {
-        let sessions: Vec<serde_json::Value> = self
+    ) -> Result<rmcp::handler::server::wrapper::Json<ListResult>, McpError> {
+        let sessions = self
             .list()
             .await
             .into_iter()
-            .map(|e| {
-                serde_json::json!({
-                    "id": e.id,
-                    "state": e.state,
-                    "cwd": e.cwd,
-                })
+            .map(|e| ListRow {
+                id: e.id,
+                state: e.state,
+                cwd: e.cwd,
+                subagent_of: e.subagent_of,
             })
             .collect();
-        Ok(rmcp::handler::server::wrapper::Json(sessions))
+        Ok(rmcp::handler::server::wrapper::Json(ListResult {
+            sessions,
+        }))
     }
 
     /// MCP `send` tool: prompt a live sibling/top-level session. Errors
     /// surface in the result payload (the MCP shape: the model reads
     /// them), not as JSON-RPC errors.
     #[tool(
+        name = "send",
         description = "Send a prompt to a live hub agent session (session_id, prompt). If the session is mid-turn (sent: false), retry the send after its turn ends — e.g. wait on it first, then send again"
     )]
     async fn send_tool(
@@ -568,6 +707,7 @@ impl SubagentsFacade {
     /// returns the final assistant text. Same payload-error shape as
     /// `send`.
     #[tool(
+        name = "wait",
         description = "Wait for a hub agent session's current turn to end; returns its final text (session_id, timeout_secs?). Call this right after send/spawn; if it reports no turn in flight, retry — the turn may just have finished and its text is recovered from the stream buffer"
     )]
     async fn wait_tool(
@@ -597,6 +737,10 @@ impl ServerHandler for SubagentsFacade {
                 .enable_tools()
                 .build(),
         )
-        .with_instructions("Hub-side subagent delegation (ADR 0019)")
+        .with_instructions(
+            "Hub-side subagent delegation (ADR 0019): spawn a child agent on a subtask, \
+             send follow-up prompts to live sessions, wait for a turn's final text, \
+             list sessions. Pick ids from `list`; call `wait` right after `spawn`/`send`.",
+        )
     }
 }

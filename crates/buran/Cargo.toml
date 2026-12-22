@@ -55,6 +55,12 @@ buran-tui = { path = "../buran-tui", optional = true }
 # ADR 0016 discipline: the hub's connectome layer must not be forced
 # into the monolith graph.
 buran-hub = { path = "../buran-hub", default-features = false, optional = true }
+# The subagents thin CLI's socket plumbing (ADR 0019): the liveness
+# probe, the framed hub round-trips (`_buran/subagentsAttach`), no
+# connectome. Optional: the thin agent bin does not carry the facade
+# (the design's "hub is the engine, monolith is the CLI" split — the
+# `subagents` feature gates the whole surface).
+buran-hub-client = { path = "../buran-hub-client", default-features = false, optional = true }
 # The web shell (`buran webui` ≡ `buran-webui`): the SPA statics are
 # rust-embed-embedded from the crate's own assets/ dir (checked in —
 # no node step at Rust build time), so the monolith links it like any
@@ -72,10 +78,15 @@ ratcn = { version = "=0.2.0", features = ["crossterm"], optional = true }
 # Default ON so plain `cargo build/test/clippy` in the workspace sees
 # the full monolith (dev UX unchanged); the thin agent bin is the
 # `--no-default-features` path and must carry none of these deps.
-default = ["client-full"]
+default = ["client-full", "subagents"]
 # Client-side surfaces of the monolith (ADR 0022): the TUI stack only —
 # hub/webui/shell-mcp are separate crates and stay out of this graph.
-client-full = ["dep:buran-tui", "dep:buran-hub", "dep:buran-webui", "dep:shell-mcp", "dep:ratatui", "dep:crossterm", "dep:ratcn"]
+client-full = ["dep:buran-tui", "dep:buran-webui", "dep:shell-mcp", "dep:ratatui", "dep:crossterm", "dep:ratcn"]
+# The hub-backed subagents surface (ADR 0019): the thin CLI, the
+# `--serve` facade engine (buran-hub's SubagentsFacade), and the socket
+# plumbing. Excluded from the thin agent graph (agent_purity.rs pins
+# it); the thin bin answers `subagents` with a pointer at the monolith.
+subagents = ["dep:buran-hub", "dep:buran-hub-client"]
 
 [dev-dependencies]
 assert_cmd.workspace = true
