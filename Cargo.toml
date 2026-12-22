@@ -38,8 +38,8 @@ axum = { version = "0.8", default-features = false, features = ["http1", "tokio"
 # buran at ~9 MB stripped (11.1 MB unstripped, 8.8 MB pre-LTO); budgets
 # are ≤ 15 MB binary / ≤ 10 MB session RSS / ≤ 100 ms cold start.
 [profile.release]
-lto = "fat"
-codegen-units = 1
+#lto = "fat"
+#codegen-units = 1
 opt-level = 3
 strip = true
 
