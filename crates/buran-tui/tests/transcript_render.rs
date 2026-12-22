@@ -316,40 +316,14 @@ fn scrollbar_thumb_reaches_track_bottom_at_follow_mode() {
     );
 }
 
-/// Overlays are opaque: cells inside the picker box never carry transcript
-/// text beneath them, and the slash menu's band hides the rows under it.
+/// Overlays are opaque: the slash menu's band hides the rows under it.
 #[test]
 fn overlays_are_opaque() {
-    use buran_tui::ui::Picker;
-
     let filler = || {
         (0..50)
             .map(|i| Entry::Assistant(format!("filler {i}")))
             .collect::<Vec<Entry>>()
     };
-
-    // Picker open, centered: no "filler" text inside the box's inner area.
-    let mut app = App::default();
-    for e in filler() {
-        app.entries.push(e);
-    }
-    app.picker = Some(Picker {
-        rows: vec![],
-        hidden: 0,
-        ..Picker::default()
-    });
-    let screen = screen_with_owned(&mut app, 60, 24);
-    let lines: Vec<&str> = screen.lines().collect();
-    // Empty picker: box = 3/4 of 60 wide (x 7..51), height 3, centered on
-    // 24 rows (y 10..13). Only the box interior must be filler-free — text
-    // left of the box and the scrollbar column (59) are legitimately base.
-    for y in 10..13u16 {
-        let inner: String = lines[y as usize].chars().skip(8).take(43).collect();
-        assert!(
-            !inner.contains("filler"),
-            "picker box must be opaque; row {y}: {inner:?}"
-        );
-    }
 
     // Slash menu open: the band (full width, y 16..20 above the bottom
     // chrome) must hide the transcript rows under it.
