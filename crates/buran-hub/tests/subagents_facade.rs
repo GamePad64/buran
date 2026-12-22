@@ -618,12 +618,16 @@ async fn standalone_facade_refuses_tool_calls_honestly() {
     );
 }
 
-/// Transcript marking (review round 1, Important): a facade spawn stamps
-/// the child's transcript head with `subagent_of = <hub parent id>` —
-/// the durable parent record that survives hub restarts and shows in
-/// `buran sessions`. The fixture's fake agent answers `session/new` with
-/// a fixed id ("fake-child"), which becomes the child's store id, so the
-/// stamped transcript is findable by that name.
+/// Transcript marking (review round 1, Important; final-fix C1): a
+/// facade spawn's FALLBACK stamp marks the child's transcript head with
+/// `subagent_of = <hub parent id>` — the durable parent record that
+/// survives hub restarts and shows in `buran sessions`. The primary
+/// mark is the child's own birth-time write (it receives
+/// `--subagent-of` at spawn; the production ordering is pinned in
+/// `buran-core/tests/store_lock.rs`); this fixture's fake agent never
+/// opens a transcript, so what this test actually exercises is the
+/// hub-side fallback rewrite on an unmarked, uncontended head — exactly
+/// the old-binary/foreign-agent_bin case the fallback exists for.
 #[tokio::test]
 async fn spawn_stamps_subagent_of_into_the_transcript_head() {
     // `Store::default_root()` resolves XDG_STATE_HOME; point it at a

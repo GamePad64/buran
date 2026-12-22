@@ -1,12 +1,12 @@
 //! Hub-side subagent delegation facade (ADR 0019, accepted 2026-12-22).
 //! A plain MCP-over-stdio server from the agent session's perspective
 //! (registered in .mcp.json); in-process it is the hub's own code
-//! calling RegistryHandle/SessionMux directly. Caller identity: the
-//! agent process passes its hub session id down one hop (BURAN_SESSION_ID,
-//! minted by the agent at spawn time); the hub validates the claim
-//! structurally against the registry — the env var is a claim, not the
-//! authority. This removes ADR 0011's sharp edge (env writes crossing
-//! processes): the hub-side validation is the only trust root.
+//! calling RegistryHandle/SessionMux directly. Caller identity: the HUB
+//! exports BURAN_SESSION_ID=<hub session id> into the spawned agent
+//! child's environment at spawn time (the hub owns the spawn, so it is
+//! the claim's authority — nothing mutates a foreign process's environ);
+//! the facade process inherits it and the hub validates the claim
+//! against the registry — the env var is a claim, not the authority.
 
 use std::sync::Arc;
 
@@ -381,6 +381,7 @@ impl SubagentsFacade {
             None,
             self.endpoints.mux.clone(),
             Some(self.endpoints.mux.death_sender()),
+            Some(&self.caller),
         )
         .await
         {
@@ -402,13 +403,14 @@ impl SubagentsFacade {
         stamped.store_id = Some(store_id.clone());
         self.endpoints.registry.upsert(stamped).await;
         // Durable parentage (ADR 0019; the design spec's transcript
-        // marking): stamp the child's transcript head with the hub
-        // session id of the parent. The registry is the runtime
-        // authority; the head marker is the durable record (survives hub
-        // restarts, shows in `buran sessions`). Best-effort: a stamping
-        // failure is logged, never fails the spawn (the session itself
-        // is fine; `sessions list` just misses the marker for this
-        // child).
+        // marking): the PRIMARY stamp happens at the child's birth —
+        // spawn passes the parent down as `--subagent --subagent-of`,
+        // and the child writes its own head marker during `session/new`,
+        // BEFORE its transcript writer ever contends with anyone. This
+        // hub-side rewrite is the FALLBACK for a child that predates the
+        // flag (a foreign agent_bin, an old binary): best-effort, bounded
+        // retry against the child's flock, warn (never fail the spawn)
+        // when even the retry loses.
         {
             let store = buran_core::store::Store::new(buran_core::store::Store::default_root());
             if let Err(e) = store.set_subagent_parent(&store_id, &self.caller) {
@@ -416,7 +418,7 @@ impl SubagentsFacade {
                     child = %child_id,
                     parent = %self.caller,
                     error = %e,
-                    "subagent_of transcript stamp failed (spawn continues)"
+                    "subagent_of transcript stamp fallback failed (the child was spawned                      with --subagent-of, so its own birth-time mark is expected to hold)"
                 );
             }
         }

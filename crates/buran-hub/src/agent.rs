@@ -113,11 +113,27 @@ fn cancelled_response() -> RequestPermissionResponse {
 /// `Config::load` resolves against the process cwd the child inherits),
 /// so only resume/fork selection goes on the command line. `cwd` stays
 /// in the signature for the tests that pin the arg shape.
-pub fn agent_args(_cwd: &std::path::Path, resume: Option<&str>) -> Vec<String> {
+pub fn agent_args(
+    _cwd: &std::path::Path,
+    resume: Option<&str>,
+    subagent_of: Option<&str>,
+) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(id) = resume {
         args.push("--resume".into());
         args.push(id.to_string());
+    }
+    // Subagent lineage (final-fix C1): the CHILD writes its own
+    // `subagent_of` head marker at `session/new` — the transcript is
+    // born with the marker, so no post-handshake cross-process stamp
+    // against the child's flock is ever needed. The flag doubles as the
+    // depth guard: a `--subagent` child filters the subagents MCP entry
+    // from its own config (depth <= 2), matching the pre-hub ADR 0011
+    // behavior.
+    if let Some(parent) = subagent_of {
+        args.push("--subagent".into());
+        args.push("--subagent-of".into());
+        args.push(parent.to_string());
     }
     args
 }
@@ -126,6 +142,11 @@ pub fn agent_args(_cwd: &std::path::Path, resume: Option<&str>) -> Vec<String> {
 /// open a fresh session in `cwd` (or resume `resume`). The ready-slot
 /// pattern from `buran-tui` guarantees an early child crash surfaces here
 /// as an error rather than a hang.
+// Eight params is the honest shape here: every field is an independent
+// spawn dimension (cwd, resume, binary, capability plumbing x3, hub
+// session id, subagent lineage). A config struct would just move the
+// lint; the test callsites pass mostly-None tuples either way.
+#[allow(clippy::too_many_arguments)]
 pub async fn spawn_agent(
     cwd: &std::path::Path,
     resume: Option<&str>,
@@ -134,6 +155,7 @@ pub async fn spawn_agent(
     bundled_fs_fallback: bool,
     mux: Option<SessionMux>,
     hub_session_id: Option<String>,
+    subagent_of: Option<&str>,
 ) -> Result<AgentProcess, AgentError> {
     // Own everything the parked connection task captures: the task
     // outlives this call's borrows (`'static` spawn requirement).
@@ -174,16 +196,26 @@ pub async fn spawn_agent(
     );
     let (del_read, del_write, del_term) =
         (Arc::clone(&delegator), Arc::clone(&delegator), delegator);
+    // The caller-identity claim (final-fix I2a): the HUB is the
+    // authority — it owns the spawn, so IT exports the hub session id
+    // into the child's environment. The child's `.mcp.json` facade
+    // process inherits it and claims it back over
+    // `_buran/subagentsAttach` (validated hub-side against the registry
+    // — the claim is a claim, not the authority). No ADR 0011-style
+    // cross-process env write: nothing mutates a foreign environ.
+    let hub_session_env = hub_session_for_perm.clone();
 
-    let agent = AcpAgent::new(
-        AcpAgent::from_str(&agent_bin)
-            .map_err(|source| AgentError::Spawn {
-                command: Box::new(agent_bin.clone()),
-                source: Box::new(source),
-            })?
-            .into_config()
-            .args(agent_args(&cwd, resume.as_deref())),
-    );
+    let mut agent_config = AcpAgent::from_str(&agent_bin)
+        .map_err(|source| AgentError::Spawn {
+            command: Box::new(agent_bin.clone()),
+            source: Box::new(source),
+        })?
+        .into_config()
+        .args(agent_args(&cwd, resume.as_deref(), subagent_of));
+    if let Some(hub_id) = &hub_session_env {
+        agent_config = agent_config.env("BURAN_SESSION_ID", hub_id);
+    }
+    let agent = AcpAgent::new(agent_config);
 
     tokio::spawn(async move {
         let report = |error: String| {
@@ -394,6 +426,7 @@ pub async fn spawn_process(
         Some(&entry.id),
         mux,
         death,
+        None,
     )
     .await
 }
@@ -407,6 +440,10 @@ pub async fn spawn_process_with(
     resume: Option<&str>,
     mux: SessionMux,
     death: Option<tokio::sync::broadcast::Sender<String>>,
+    // `Some(parent)` spawns the child as a SUBAGENT: the child marks its
+    // own transcript head at `session/new` (the birth-time stamp) and
+    // filters the subagents entry from its config (depth <= 2).
+    subagent_of: Option<&str>,
 ) -> Result<std::sync::Arc<ProcessLink>, AgentError> {
     let cwd = std::path::PathBuf::from(&entry.cwd);
     let process = spawn_agent(
@@ -417,6 +454,7 @@ pub async fn spawn_process_with(
         bundled_fs_fallback,
         Some(mux),
         Some(entry.id.clone()),
+        subagent_of,
     )
     .await?;
     // Child-death watcher (Task 13): the SDK publishes every
@@ -568,11 +606,18 @@ mod tests {
 
     #[test]
     fn agent_args_shape() {
-        let args = agent_args(std::path::Path::new("/tmp/proj"), Some("abc"));
+        let args = agent_args(std::path::Path::new("/tmp/proj"), Some("abc"), None);
         assert_eq!(args, vec!["--resume", "abc"]);
         assert_eq!(
-            agent_args(std::path::Path::new("/p"), None),
+            agent_args(std::path::Path::new("/p"), None, None),
             Vec::<String>::new()
+        );
+        // Final-fix C1: a subagent spawn carries the lineage down to the
+        // child, which stamps its own head at `session/new` (birth-time
+        // mark) and filters the subagents entry (depth <= 2).
+        assert_eq!(
+            agent_args(std::path::Path::new("/p"), None, Some("parent-id")),
+            vec!["--subagent", "--subagent-of", "parent-id"]
         );
     }
 
@@ -609,6 +654,7 @@ done
             &cmd,
             std::sync::Arc::new(crate::capabilities::Delegator::new()),
             false,
+            None,
             None,
             None,
         )
@@ -680,6 +726,7 @@ done
             false,
             None,
             Some("hub-sess".to_string()),
+            None,
         )
         .await
         .expect("spawn succeeds");
@@ -705,6 +752,7 @@ done
             "false",
             std::sync::Arc::new(crate::capabilities::Delegator::new()),
             false,
+            None,
             None,
             None,
         )

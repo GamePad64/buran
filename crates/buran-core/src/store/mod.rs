@@ -253,15 +253,32 @@ impl Store {
     /// Fails honestly when the session or its head patch is missing —
     /// never silently skips the marker (the durable parent record is the
     /// whole point).
+    ///
+    /// Contention: the production caller (the hub's facade spawn) runs
+    /// right after the child handshake, when the child's transcript
+    /// writer task has just opened the file and holds the flock for its
+    /// whole life (releasing only between appends). The plain
+    /// `acquire_write_lock` would fail `Locked` near-always; the stamp
+    /// therefore takes a BOUNDED blocking retry (see
+    /// [`acquire_write_lock_with_retry`] — the file is a cross-process
+    /// `flock`, so a separate child process is a real contender). The
+    /// caller still treats failure as best-effort (warn + continue).
     pub fn set_subagent_parent(&self, id: &str, parent: &str) -> Result<(), StoreError> {
         let path = self.path_for(id);
         if !path.exists() {
             return Err(StoreError::NotFound(id.to_string()));
         }
+        // Lock-free idempotence pre-check (`head` is a reader): the v1
+        // child stamps its own head at birth, so the hub's fallback
+        // rewrite usually finds the marker already in place and returns
+        // WITHOUT ever contending on the child's flock.
+        if replay::head_meta(&path)?.subagent_of.as_deref() == Some(parent) {
+            return Ok(());
+        }
         // Opened (and kept) only to prove the path is writable before
         // the lock; the rewrite below does its own I/O.
         let _file = OpenOptions::new().read(true).write(true).open(&path)?;
-        let _lock = acquire_write_lock(&path)?;
+        let _lock = acquire_write_lock_with_retry(&path)?;
         let mut head = replay::head_meta(&path)?;
         if head.subagent_of.as_deref() == Some(parent) {
             return Ok(());
@@ -329,13 +346,12 @@ impl Store {
     /// the write lock serializes against concurrent appends (an
     /// in-flight `SessionFile` append would race the body shift, so the
     /// caller must only use this on a transcript whose append handle is
-    /// either not yet handed out or already closed — the hub's spawn
-    /// path does it BEFORE the child's own writer opens the file… which
-    /// it cannot: the child is the opener. In practice: the hub stamps
-    /// the marker right after `spawn_process_with` returns, at which
-    /// point the child's writer holds no lock contention (the lock here
-    /// is the SAME flock, so a contended stamp blocks until the child's
-    /// handle closes — honest, bounded).
+    /// either not yet handed out or already idle between writes). The
+    /// hub's spawn-path stamp is the contended case: the child's writer
+    /// holds the flock for the child's whole life, so
+    /// `set_subagent_parent` takes it via the bounded retry and the
+    /// rewrite lands in the gap between the child's appends (the child's
+    /// appends themselves are serialized by the same flock).
     fn rewrite_head_pair(&self, path: &Path, line2: &str) -> Result<(), StoreError> {
         use std::io::{Read as _, Write as _};
         let mut meta_line = String::new();
@@ -444,6 +460,45 @@ fn acquire_write_lock(path: &std::path::Path) -> Result<fd_lock::RwLock<File>, S
     let mut lock = fd_lock::RwLock::new(OpenOptions::new().read(true).write(true).open(path)?);
     try_write_lock(&mut lock, path)?;
     Ok(lock)
+}
+
+/// The contention window `set_subagent_parent` accepts: five
+/// `try_write` attempts, 500 ms apart (~2.5 s ceiling). The contender is
+/// the child's own transcript writer — the spawn handshake returns as
+/// soon as `session/new` answers, while the child's writer task opens
+/// the file and takes the flock microseconds later, holds it for the
+/// child's whole life, and releases only between appends. The retry
+/// bridges that startup skew; it is bounded so a genuinely deadlocked
+/// holder surfaces as `Locked` instead of hanging the spawn. The lock is
+/// a cross-process `flock` (fd-lock), so a separate child process is a
+/// real contender — an in-process mutex would not even see it.
+const STAMP_RETRY_ATTEMPTS: u32 = 5;
+const STAMP_RETRY_DELAY_MS: u64 = 500;
+
+/// Bounded-blocking variant of [`acquire_write_lock`]: retries the
+/// non-blocking `try_write` a few times over a few seconds. Exists for
+/// the subagent-parent stamp, whose normal production ordering puts it
+/// in direct contention with the freshly spawned child's writer.
+fn acquire_write_lock_with_retry(
+    path: &std::path::Path,
+) -> Result<fd_lock::RwLock<File>, StoreError> {
+    let mut lock = fd_lock::RwLock::new(OpenOptions::new().read(true).write(true).open(path)?);
+    for attempt in 0..STAMP_RETRY_ATTEMPTS {
+        // Forget the guard inside the map: the borrowed temporary must
+        // die before `lock` moves into the return value.
+        match lock.try_write().map(std::mem::forget) {
+            Ok(()) => return Ok(lock),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                if attempt + 1 < STAMP_RETRY_ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(STAMP_RETRY_DELAY_MS));
+                }
+            }
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Err(StoreError::Locked {
+        path: path.to_path_buf(),
+    })
 }
 
 /// Non-blocking write-lock attempt; `WouldBlock` maps to
