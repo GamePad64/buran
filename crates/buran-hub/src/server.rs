@@ -107,6 +107,30 @@ pub struct ConnectomeLinkInfo {
 }
 
 impl HubState {
+    /// Subagents config as the attach route reads it (final-fix I2b):
+    /// the SERVER-side config (hub v1 rule), loaded once per call — a
+    /// broken config is an honest error, not a silent default. The
+    /// three accessors keep the route free of inline config plumbing.
+    fn subagents_config(&self) -> Result<buran_core::config::SubagentsConfig, String> {
+        buran_core::config::Config::load(std::env::current_dir().ok().as_deref(), |var| {
+            std::env::var(var).ok()
+        })
+        .map(|c| c.subagents)
+        .map_err(|e| format!("config load failed: {e}"))
+    }
+
+    fn config_subagents_enabled(&self) -> Result<bool, String> {
+        Ok(self.subagents_config()?.enabled)
+    }
+
+    fn subagents_max_children(&self) -> Result<usize, String> {
+        Ok(self.subagents_config()?.max_children)
+    }
+
+    fn subagents_timeout_secs(&self) -> Result<u64, String> {
+        Ok(self.subagents_config()?.timeout_secs)
+    }
+
     pub fn new(registry: RegistryHandle) -> Self {
         Self::with_delegator(
             registry,
@@ -1085,6 +1109,7 @@ async fn dispatch(
                 // same mux the session subscribes under.
                 (*state.mux).clone(),
                 Some(state.mux.death_sender()),
+                None,
             )
             .await
             {
@@ -1290,36 +1315,44 @@ async fn dispatch(
         // process (`buran subagents --serve`), which performs this
         // round-trip before serving rmcp.
         "_buran/subagentsAttach" => {
+            // Final-fix I2b: this route VALIDATES the claim and answers
+            // the descriptor — it does NOT serve the facade. The facade's
+            // tools run in the caller's own stdio MCP process
+            // (`buran subagents --serve`); serving an rmcp handler over
+            // this framed socket dialect is not a thing the v1 protocol
+            // speaks, so the earlier code that built a full facade here
+            // (and answered the descriptor from it) pretended to a
+            // serving this route never does. Validation is the real
+            // work: unknown/not-live caller → honest error; depth → the
+            // tool list the caller's facade must advertise.
             let claimed_session = params
                 .get("sessionId")
                 .and_then(|s| s.as_str())
                 .unwrap_or_default()
                 .to_string();
-            let endpoints = crate::subagents_mcp::HubEndpoints::from_hub_state(state)?;
-            let depth2 = endpoints
+            if !state.config_subagents_enabled()? {
+                return Err("subagents are disabled in the hub config".to_string());
+            }
+            let entry = state
                 .registry
                 .get(&claimed_session)
                 .await
-                .map(|e| e.subagent_of.is_some())
-                .unwrap_or(false);
-            let facade = crate::subagents_mcp::SubagentsFacade::attach_depth_aware(
-                endpoints,
-                claimed_session.clone(),
-                !depth2,
-            )
-            .await
-            .map_err(|error| error.to_string())?;
-            let tools: Vec<String> = facade
-                .tool_list_names()
-                .into_iter()
-                .map(|t| t.name.to_string())
-                .collect();
+                .ok_or_else(|| format!("unknown session: {claimed_session}"))?;
+            if entry.state != SessionState::Live {
+                return Err(format!("session {claimed_session} is not live"));
+            }
+            let depth2 = entry.subagent_of.is_some();
+            let tools: Vec<String> = if depth2 {
+                vec!["list".into(), "send".into(), "wait".into()]
+            } else {
+                vec!["spawn".into(), "list".into(), "send".into(), "wait".into()]
+            };
             Ok(serde_json::json!({
                 "server": "buran-subagents",
                 "sessionId": claimed_session,
                 "tools": tools,
-                "maxChildren": facade.endpoints.config.subagents.max_children,
-                "timeoutSecs": facade.endpoints.config.subagents.timeout_secs,
+                "maxChildren": state.subagents_max_children()?,
+                "timeoutSecs": state.subagents_timeout_secs()?,
             }))
         }
         other => Err(format!("method not found: {other}")),
