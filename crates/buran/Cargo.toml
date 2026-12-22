@@ -81,7 +81,7 @@ ratcn = { version = "=0.2.0", features = ["crossterm"], optional = true }
 default = ["client-full", "subagents"]
 # Client-side surfaces of the monolith (ADR 0022): the TUI stack only —
 # hub/webui/shell-mcp are separate crates and stay out of this graph.
-client-full = ["dep:buran-tui", "dep:buran-webui", "dep:shell-mcp", "dep:ratatui", "dep:crossterm", "dep:ratcn"]
+client-full = ["subagents", "dep:buran-tui", "dep:buran-webui", "dep:shell-mcp", "dep:ratatui", "dep:crossterm", "dep:ratcn"]
 # The hub-backed subagents surface (ADR 0019): the thin CLI, the
 # `--serve` facade engine (buran-hub's SubagentsFacade), and the socket
 # plumbing. Excluded from the thin agent graph (agent_purity.rs pins
