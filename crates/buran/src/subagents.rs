@@ -87,9 +87,10 @@ fn probe_socket(socket: &str) -> Result<String, std::io::Error> {
     Ok(socket.to_string())
 }
 
-/// The live child list: one framed `_buran/subagentsAttach` + `list`
-/// round-trip over the hub socket (the facade's OWN list tool — the same
-/// data `tools/call list` returns to the model).
+/// The live child list: `initialize` + `_buran/hubListSessions` over the
+/// hub socket (the catalog mirror — the status view runs outside any
+/// session, so there is no caller id to claim), filtered to `subagent_of`
+/// rows.
 fn list_children(socket: &std::path::Path) -> anyhow::Result<Vec<serde_json::Value>> {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -174,7 +175,10 @@ fn serve_facade() -> anyhow::Result<()> {
         // THIS process. From here on, stdout is the MCP channel only.
         let endpoints = buran_hub::subagents_mcp::HubEndpoints::from_env_cwd()
             .map_err(|e| anyhow::anyhow!("{e}"))?;
-        let facade = buran_hub::subagents_mcp::SubagentsFacade::attach_depth_aware(
+        // STANDALONE: tool calls are refused by the facade (the endpoints
+        // here are placeholders — see HubEndpoints::from_env_cwd); the
+        // attach round-trip above already validated the caller and depth.
+        let facade = buran_hub::subagents_mcp::SubagentsFacade::attach_standalone(
             endpoints, claimed, !depth2,
         )
         .await

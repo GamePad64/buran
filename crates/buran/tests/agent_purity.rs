@@ -78,6 +78,7 @@ fn thin_agent_bin_has_no_client_symbols() {
     // also join only through client-full — same needle discipline.
     for needle in [
         "buran-hub/src/",
+        "buran-hub-client/src/",
         "buran_hub::attach",
         "buran-webui/src/",
         "shell-mcp/src/",

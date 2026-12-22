@@ -209,6 +209,10 @@ pub struct SubagentsFacade {
     /// Arc (the cap race's hub-global exclusion).
     pub endpoints: HubEndpoints,
     caller: String,
+    /// True when this facade is served standalone (`buran subagents
+    /// --serve`): `call_tool` refuses every tool (the placeholder
+    /// endpoints would answer dishonestly — see the call_tool override).
+    standalone: bool,
     tool_router: ToolRouter<Self>,
 }
 
@@ -231,6 +235,26 @@ impl SubagentsFacade {
         claimed_session: String,
         advertise_spawn: bool,
     ) -> Result<Self, FacadeError> {
+        Self::attach_full(endpoints, claimed_session, advertise_spawn, false).await
+    }
+
+    /// The standalone attach (`buran subagents --serve`): same caller
+    /// validation, but the facade refuses tool calls (see the
+    /// `call_tool` override) because its endpoints are placeholders.
+    pub async fn attach_standalone(
+        endpoints: HubEndpoints,
+        claimed_session: String,
+        advertise_spawn: bool,
+    ) -> Result<Self, FacadeError> {
+        Self::attach_full(endpoints, claimed_session, advertise_spawn, true).await
+    }
+
+    async fn attach_full(
+        endpoints: HubEndpoints,
+        claimed_session: String,
+        advertise_spawn: bool,
+        standalone: bool,
+    ) -> Result<Self, FacadeError> {
         if !endpoints.config.subagents.enabled {
             return Err(FacadeError::Disabled);
         }
@@ -245,6 +269,7 @@ impl SubagentsFacade {
         let mut facade = Self {
             endpoints,
             caller: claimed_session.clone(),
+            standalone,
             tool_router: Self::tool_router(),
         };
         if !advertise_spawn {
@@ -373,8 +398,28 @@ impl SubagentsFacade {
             }
         };
         let mut stamped = entry;
-        stamped.store_id = Some(link.agent_session_id().to_string());
+        let store_id = link.agent_session_id().to_string();
+        stamped.store_id = Some(store_id.clone());
         self.endpoints.registry.upsert(stamped).await;
+        // Durable parentage (ADR 0019; the design spec's transcript
+        // marking): stamp the child's transcript head with the hub
+        // session id of the parent. The registry is the runtime
+        // authority; the head marker is the durable record (survives hub
+        // restarts, shows in `buran sessions`). Best-effort: a stamping
+        // failure is logged, never fails the spawn (the session itself
+        // is fine; `sessions list` just misses the marker for this
+        // child).
+        {
+            let store = buran_core::store::Store::new(buran_core::store::Store::default_root());
+            if let Err(e) = store.set_subagent_parent(&store_id, &self.caller) {
+                tracing::warn!(
+                    child = %child_id,
+                    parent = %self.caller,
+                    error = %e,
+                    "subagent_of transcript stamp failed (spawn continues)"
+                );
+            }
+        }
         self.endpoints.mux.attach(&child_id, link).await;
         self.endpoints.mux.ensure_session_pump(&child_id).await;
         // Fire-and-forget initial prompt: the oneshot receiver is dropped
@@ -742,5 +787,38 @@ impl ServerHandler for SubagentsFacade {
              send follow-up prompts to live sessions, wait for a turn's final text, \
              list sessions. Pick ids from `list`; call `wait` right after `spawn`/`send`.",
         )
+    }
+
+    /// The STANDALONE guard (review round 1, Critical): when this facade
+    /// is served by `buran subagents --serve` (the
+    /// "serve standalone = special mode" case), the tool bodies would
+    /// read the placeholder endpoints — a dishonest surface that
+    /// returned WRONG answers with no error signal. Until the socket
+    /// bridge routes the tool bodies through the hub's dispatch, the
+    /// standalone path refuses EVERY tool call with a clear error; the
+    /// tool LIST still advertises (the model sees the tools exist), and
+    /// the attach round-trip that validated caller/depth stays real.
+    /// The in-hub attach (`from_hub_state`) sets `standalone = false`
+    /// and passes through untouched.
+    async fn call_tool(
+        &self,
+        request: rmcp::model::CallToolRequestParams,
+        context: rmcp::service::RequestContext<rmcp::service::RoleServer>,
+    ) -> Result<rmcp::model::CallToolResponse, McpError> {
+        if self.standalone {
+            let name = request.name.clone();
+            return Ok(
+                rmcp::model::CallToolResult::error(vec![rmcp::model::ContentBlock::text(format!(
+                    "tool `{name}` is not served by this standalone facade yet: the hub \
+                     socket bridge is pending — the tools run inside the hub process; \
+                     attach a facade there or retry after the bridge lands"
+                ))])
+                .into(),
+            );
+        }
+        // In-hub path: the router (the #[tool_handler] dispatch the
+        // derive would have generated).
+        let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
+        self.tool_router.call(tcc).await
     }
 }

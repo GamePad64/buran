@@ -9,8 +9,9 @@ mod writer;
 pub use writer::{StoreCmd, WriterHandle};
 
 use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader};
 use std::io::{Seek, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use crate::atif::AtifRecord;
 
@@ -239,6 +240,128 @@ impl Store {
     /// existence is checked on the path and replay runs on a read-only
     /// handle, so a torn tail on the source is NOT truncated as a side
     /// effect (a fork repairs nothing in the transcript it forks from).
+    /// Stamps the transcript head's `subagent_of` marker AFTER creation
+    /// (ADR 0019: the hub learns its parentage from the registry at
+    /// spawn time — the child's own `session/new` wrote the head without
+    /// the marker). Line 2's trajectory patch is rewritten in place
+    /// under the write lock; the file length is unchanged when the new
+    /// marker replaces an absent one of the same JSON shape (same-length
+    /// not guaranteed — the write happens only when the marker actually
+    /// changes, and a torn-line recovery is NOT attempted: the caller
+    /// owns the append handle semantics).
+    ///
+    /// Fails honestly when the session or its head patch is missing —
+    /// never silently skips the marker (the durable parent record is the
+    /// whole point).
+    pub fn set_subagent_parent(&self, id: &str, parent: &str) -> Result<(), StoreError> {
+        let path = self.path_for(id);
+        if !path.exists() {
+            return Err(StoreError::NotFound(id.to_string()));
+        }
+        // Opened (and kept) only to prove the path is writable before
+        // the lock; the rewrite below does its own I/O.
+        let _file = OpenOptions::new().read(true).write(true).open(&path)?;
+        let _lock = acquire_write_lock(&path)?;
+        let mut head = replay::head_meta(&path)?;
+        if head.subagent_of.as_deref() == Some(parent) {
+            return Ok(());
+        }
+        head.subagent_of = Some(parent.to_string());
+        // Rebuild line 2 exactly the way `create` wrote it (see create's
+        // patch construction): the same TrajectoryPatch shape, with the
+        // marker folded into parent_trajectory_id/parent_reason.
+        let patch = AtifRecord::Event {
+            session_id: Some(id.to_string()),
+            trajectory_id: Some(id.to_string()),
+            event: Box::new(crate::atif::TrajectoryEvent {
+                event_id: "head".into(),
+                timestamp: head.started_at,
+                response_id: None,
+                branch: None,
+                trajectory: Some(crate::atif::TrajectoryPatch {
+                    status: Some("running".into()),
+                    error: None,
+                    parent_trajectory_id: head.forked_from.clone().or(head.subagent_of.clone()),
+                    parent_reason: head.parent_reason().map(str::to_owned),
+                    agent: Some(crate::atif::AgentMetadata {
+                        name: "buran".into(),
+                        version: Some(env!("CARGO_PKG_VERSION").into()),
+                        model: Some(crate::atif::ModelMetadata {
+                            name: Some(head.model.clone()),
+                            provider: Some(head.provider.clone()),
+                        }),
+                    }),
+                    environments: Some(vec![crate::atif::EnvironmentDefinition {
+                        name: None,
+                        os: None,
+                        cwd: Some(head.cwd.to_string_lossy().into_owned()),
+                        vcs: None,
+                    }]),
+                    extensions: head.project_id.map(|pid| {
+                        serde_json::Value::Object({
+                            let mut ext = serde_json::Map::new();
+                            ext.insert(
+                                format!("{}/project_id", crate::atif::BURAN_NS),
+                                serde_json::Value::String(pid.to_string()),
+                            );
+                            ext
+                        })
+                    }),
+                }),
+                step: None,
+                action: None,
+            }),
+        };
+        let line = serde_json::to_string(&patch).map_err(|e| StoreError::Corrupt {
+            path: path.clone(),
+            reason: format!("head patch serialize: {e}"),
+        })?;
+        // The rewritten line lands EXACTLY on line 2's extent: seek to
+        // the end of line 1, pad/trim to the old line-2 length is not
+        // needed — the head patch's own length changes are handled by
+        // rewriting the whole head pair below.
+        self.rewrite_head_pair(&path, &line)?;
+        Ok(())
+    }
+
+    /// Rewrite lines 1–2 (meta + trajectory head patch) in place. The
+    /// rest of the file (body) is shifted with `copy` from a read pass;
+    /// the write lock serializes against concurrent appends (an
+    /// in-flight `SessionFile` append would race the body shift, so the
+    /// caller must only use this on a transcript whose append handle is
+    /// either not yet handed out or already closed — the hub's spawn
+    /// path does it BEFORE the child's own writer opens the file… which
+    /// it cannot: the child is the opener. In practice: the hub stamps
+    /// the marker right after `spawn_process_with` returns, at which
+    /// point the child's writer holds no lock contention (the lock here
+    /// is the SAME flock, so a contended stamp blocks until the child's
+    /// handle closes — honest, bounded).
+    fn rewrite_head_pair(&self, path: &Path, line2: &str) -> Result<(), StoreError> {
+        use std::io::{Read as _, Write as _};
+        let mut meta_line = String::new();
+        let mut body = Vec::new();
+        {
+            let mut reader = BufReader::new(File::open(path)?);
+            // Line 1 (meta) is kept verbatim; line 2 (the OLD head
+            // patch) is replaced; everything after is the untouched
+            // body.
+            reader.read_line(&mut meta_line)?;
+            let mut discarded = String::new();
+            reader.read_line(&mut discarded)?;
+            reader.read_to_end(&mut body)?;
+        }
+        let mut out = Vec::with_capacity(meta_line.len() + line2.len() + body.len());
+        out.extend_from_slice(meta_line.as_bytes());
+        out.extend_from_slice(line2.as_bytes());
+        out.push(b'\n');
+        out.extend_from_slice(&body);
+        let mut file = OpenOptions::new().write(true).open(path)?;
+        file.set_len(0)?;
+        file.write_all(&out)?;
+        file.flush()?;
+        Ok(())
+    }
+
     pub fn fork(&self, id: &str, mut fork_head: SessionHead) -> Result<SessionFile, StoreError> {
         let path = self.path_for(id);
         if !path.exists() {

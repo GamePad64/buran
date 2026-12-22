@@ -572,3 +572,97 @@ async fn depth2_facade_hides_spawn_from_the_tool_list() {
     assert!(withheld_names.contains(&"send".to_string()));
     assert!(withheld_names.contains(&"wait".to_string()));
 }
+
+/// Standalone refusal (review round 1, Critical): a facade attached via
+/// `attach_standalone` (the `buran subagents --serve` shape) validates
+/// the caller but refuses EVERY tool call — its endpoints are
+/// placeholders, so a wrong-but-silent answer is the dishonest outcome
+/// this guard exists to prevent.
+#[tokio::test]
+async fn standalone_facade_refuses_tool_calls_honestly() {
+    let hub = hub().await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    let facade = SubagentsFacade::attach_standalone(hub, "parent".to_string(), true)
+        .await
+        .unwrap();
+    // rmcp's Peer is not constructible outside the crate; get one via
+    // serve_directly over an in-process duplex (the RunningService
+    // derefs to the Peer), then issue a client-side tools/call against
+    // the standalone facade — the FULL wire path, not a hand-built
+    // context.
+    let (client_io, server_io) = tokio::io::duplex(4096);
+    let (server_r, server_w) = tokio::io::split(server_io);
+    let _running = rmcp::service::serve_directly(facade, (server_r, server_w), None);
+    let (client_r, client_w) = tokio::io::split(client_io);
+
+    let client = rmcp::serve_client((), (client_r, client_w)).await.unwrap();
+    // The refusal must come through as an ERROR TOOL RESULT (the model
+    // reads it), not a protocol error.
+    let result = client
+        .peer()
+        .call_tool(rmcp::model::CallToolRequestParams::new("list"))
+        .await
+        .expect("the refusal is a tool result, not a transport failure");
+    assert_eq!(result.is_error, Some(true));
+    let text = result
+        .content
+        .iter()
+        .filter_map(|c| c.as_text().map(|t| t.text.as_str()))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        text.contains("socket bridge"),
+        "the refusal must name the pending bridge: {text}"
+    );
+}
+
+/// Transcript marking (review round 1, Important): a facade spawn stamps
+/// the child's transcript head with `subagent_of = <hub parent id>` —
+/// the durable parent record that survives hub restarts and shows in
+/// `buran sessions`. The fixture's fake agent answers `session/new` with
+/// a fixed id ("fake-child"), which becomes the child's store id, so the
+/// stamped transcript is findable by that name.
+#[tokio::test]
+async fn spawn_stamps_subagent_of_into_the_transcript_head() {
+    // `Store::default_root()` resolves XDG_STATE_HOME; point it at a
+    // fresh dir so the stamped head is read back from exactly the file
+    // the hub wrote. SAFETY: nextest runs each test in its own process
+    // (the file's existing precedent).
+    let state_dir = tempdir();
+    unsafe { std::env::set_var("XDG_STATE_HOME", &state_dir) };
+    // The fake agent never writes a real transcript, so seed one under
+    // the id its `session/new` answer yields ("fake-child") — the head
+    // the hub's stamp must rewrite. BEFORE the spawn: the stamp runs
+    // inside spawn, right after the child handshake.
+    let store_root = state_dir.join("buran/sessions");
+    let seeded = seed_transcript(&store_root, "seed");
+    std::fs::rename(
+        store_root.join(format!("{seeded}.atif-e.jsonl")),
+        store_root.join("fake-child.atif-e.jsonl"),
+    )
+    .expect("rename seeded transcript to the fake agent's id");
+
+    let hub = hub().await;
+    hub.registry
+        .upsert(entry("parent", SessionState::Live))
+        .await;
+    let facade = SubagentsFacade::attach(hub, "parent".to_string())
+        .await
+        .unwrap();
+    let _child = facade
+        .spawn("say the word".to_string(), None, None)
+        .await
+        .unwrap();
+
+    let store = buran_core::store::Store::new(buran_core::store::Store::default_root());
+    let head = store
+        .head("fake-child")
+        .expect("the child's transcript exists");
+    assert_eq!(
+        head.subagent_of.as_deref(),
+        Some("parent"),
+        "the head marker records the hub parent id"
+    );
+}

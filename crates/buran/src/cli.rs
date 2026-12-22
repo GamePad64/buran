@@ -35,7 +35,9 @@ pub enum Command {
     /// status, or `--serve` the delegation MCP facade on stdio (the
     /// process `.mcp.json` registers; the hub's engine, this CLI).
     /// Monolith-only: the thin agent carries no hub engine
-    /// (agent_purity.rs), so the surface answers there with a pointer.
+    /// (agent_purity.rs) — the variant itself is cfg'd out there, so
+    /// clap rejects the subcommand outright on a thin build (no pointer
+    /// arm exists; the feature gate is the answer).
     #[cfg(feature = "subagents")]
     Subagents {
         /// Serve the MCP-over-stdio facade instead of printing status.
