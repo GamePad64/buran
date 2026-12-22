@@ -1,0 +1,20 @@
+# Configuration file for `prek`, a git hook framework written in Rust.
+# See https://prek.j178.dev for more information.
+#:schema https://www.schemastore.org/prek.json
+
+[[repos]]
+repo = "builtin"
+hooks = [
+    { id = "trailing-whitespace" },
+    { id = "end-of-file-fixer" },
+    { id = "check-added-large-files" },
+]
+
+# cargo-deny as a local hook: prek's remote `language: rust` hook compiles
+# cargo-deny from source on every fresh clone (minutes) and fails in the
+# sandboxed env (libLLVM.so not found); the installed binary is the same version.
+[[repos]]
+repo = "local"
+hooks = [
+    { id = "cargo-deny", name = "check Cargo dependencies", entry = "cargo-deny check", language = "system", files = "Cargo\\.(toml|lock)", pass_filenames = false },
+]
