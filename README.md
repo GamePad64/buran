@@ -215,6 +215,8 @@ timeout_secs = 600
 
 `buran subagents` (without `--serve`) prints the status view: whether the hub is running, whether `[subagents].enabled` is set, the live child list when the hub is reachable, and the registration snippet when disabled.
 
+Known gap: a `--serve` facade process validates the caller and depth against the hub at attach, but its tool calls are refused with a clear error until the hub socket bridge routes them into the hub process — today the tools run only inside the hub.
+
 The model gets four tools: **spawn** (start a child agent on a subtask, returns its hub session id immediately), **send** (prompt an existing live session; busy is the backpressure signal), **wait** (block until the session's current turn ends, returns its final text — a dead child resolves from its transcript), and **list** (the session registry mirror, with parentage). Depth ≤ 2 is enforced hub-side; a child's tool list honestly omits `spawn`. Child transcripts are marked `subagent_of` and show as `[subagent]` in `buran sessions list`. Child permission requests route through the hub's broadcast to the parent's subscribers; `allow_all` remains the default policy — delegating over untrusted content (web pages, foreign repos) with subagents enabled is an accepted risk until the permission relay hardens.
 
 ## Sessions

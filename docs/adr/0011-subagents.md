@@ -1,5 +1,7 @@
 # ADR 0011: Subagents — bundled `buran subagents` MCP server
 
+> **Superseded:** the process model described here was superseded by ADR 0019 (implemented 2026-12-22).
+
 - Status: accepted
 - Date: 2026-11-18
 - Deciders: buran owner (Alexander), design chat + spec review
