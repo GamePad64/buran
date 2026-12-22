@@ -374,7 +374,7 @@ timeout_secs = 600
 ```
 
 ```json
-{ "buran-subagents": { "command": "buran", "args": ["subagents", "--serve"] } }
+{ "buran-subagents": { "command": "buran", "args": ["tool", "subagents", "--serve"] } }
 ```
 
   Then delete the old process model (`spawn_child`, `wait_child`, driver tasks, `AgentState`) — the file shrinks to: `--serve` mode (env claim → attach → rmcp serve on stdio) and `run()` status printing. Delete `tests/subagents_server.rs`; port any still-relevant assertions (cap message wording, transcript marker presence) into the hub tests from Tasks 2/4 if not already covered.

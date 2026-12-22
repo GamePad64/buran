@@ -50,7 +50,7 @@ fn status_reports_missing_hub_and_prints_registration_snippet() {
         "status prints the registration hint: {out}"
     );
     assert!(
-        out.contains("\"subagents\", \"--serve\""),
+        out.contains("\"tool\", \"subagents\", \"--serve\""),
         "the snippet names the facade command: {out}"
     );
 }

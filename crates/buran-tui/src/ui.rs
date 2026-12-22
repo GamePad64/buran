@@ -19,7 +19,7 @@ use ratcn::TextAreaState;
 use ratcn::Theme;
 use ratcn::runtime::{
     self, ChildId, DeclareCtx, EventResult, FocusState, MouseButton, MouseEvent, MouseKind,
-    PopupOptions, Ratcn, ScopeOptions, ScrollDirection,
+    PopupOptions, Ratcn, ScrollDirection,
 };
 use ratcn::text_edit::{CursorMove, WrapMode};
 
@@ -247,7 +247,7 @@ impl App {
     }
 
     /// Clears the input.
-    pub fn clear_input(&mut self, ) {
+    pub fn clear_input(&mut self) {
         self.input_state = TextAreaState::default();
     }
 

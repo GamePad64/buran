@@ -24,7 +24,16 @@ pub enum RowKind {
     Project { cwd: PathBuf, expanded: bool },
     /// A session row: `index` points into the manager's entries.
     Session { index: usize },
+    /// The stored-sessions section header (the hub catalog, ADR 0020).
+    CatalogSection { expanded: bool },
+    /// A stored-session row from the catalog: the hub session id.
+    Catalog { id: String },
 }
+
+/// The collapsed-set key for the catalog section. Not a real cwd: the
+/// section toggle shares the `Project` collapse machinery without
+/// colliding with a directory of the same name.
+pub const CATALOG_SECTION_KEY: &str = "\u{0}buran-catalog-section";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OverviewRow {
@@ -64,6 +73,22 @@ pub fn layout_overview(
     groups: &[(PathBuf, Vec<usize>)],
     collapsed: &HashSet<PathBuf>,
 ) -> Vec<OverviewRow> {
+    layout_overview_with_catalog(entries, groups, collapsed, &[])
+}
+
+/// One stored-session row of the hub catalog: (id, cwd, title, archived).
+pub type CatalogRow<'a> = (&'a str, &'a str, Option<&'a str>, bool);
+
+/// `layout_overview` plus the stored-sessions section appended below the
+/// live groups. Catalog rows group by cwd like live slots (the section
+/// header carries the total count; per-cwd headers are group headers).
+/// The whole section collapses via the [`CATALOG_SECTION_KEY`] pseudo-cwd.
+pub fn layout_overview_with_catalog(
+    entries: &[SessionEntry],
+    groups: &[(PathBuf, Vec<usize>)],
+    collapsed: &HashSet<PathBuf>,
+    catalog: &[CatalogRow<'_>],
+) -> Vec<OverviewRow> {
     let mut rows = Vec::new();
     for (cwd, indexes) in groups {
         let expanded = !collapsed.contains(cwd);
@@ -85,6 +110,52 @@ pub fn layout_overview(
                         .clone()
                         .unwrap_or_else(|| entry.id.clone().unwrap_or_else(|| "(starting)".into())),
                     badge: status_badge(&entry.status),
+                });
+            }
+        }
+    }
+    if catalog.is_empty() {
+        return rows;
+    }
+    let section = PathBuf::from(CATALOG_SECTION_KEY);
+    let expanded = !collapsed.contains(&section);
+    rows.push(OverviewRow {
+        kind: RowKind::CatalogSection { expanded },
+        label: format!("Stored sessions ({})", catalog.len()),
+        badge: None,
+    });
+    if expanded {
+        // Catalog rows group by cwd, mirroring the live-slot grouping
+        // (sorted groups, entry order within a group).
+        let mut catalog_groups: Vec<(PathBuf, Vec<usize>)> = Vec::new();
+        for (i, (id, cwd, _title, _archived)) in catalog.iter().enumerate() {
+            let _ = id;
+            match catalog_groups
+                .iter_mut()
+                .find(|(c, _)| c == &PathBuf::from(*cwd))
+            {
+                Some((_, idxs)) => idxs.push(i),
+                None => catalog_groups.push((PathBuf::from(*cwd), vec![i])),
+            }
+        }
+        catalog_groups.sort_by(|a, b| a.0.cmp(&b.0));
+        for (cwd, indexes) in catalog_groups {
+            rows.push(OverviewRow {
+                kind: RowKind::Project {
+                    cwd: cwd.clone(),
+                    expanded: true,
+                },
+                label: project_label(&cwd),
+                badge: None,
+            });
+            for &i in &indexes {
+                let (id, _cwd, title, _archived) = catalog[i];
+                rows.push(OverviewRow {
+                    kind: RowKind::Catalog { id: id.to_string() },
+                    // An untitled stored session falls back to its id:
+                    // a label the `--resume` target accepts directly.
+                    label: title.map(str::to_owned).unwrap_or_else(|| id.to_string()),
+                    badge: None,
                 });
             }
         }
@@ -122,6 +193,13 @@ pub fn render_overview(
                     Style::default().add_modifier(Modifier::BOLD),
                 ),
                 RowKind::Session { .. } => (row.label.clone(), Style::default()),
+                // Catalog rows: the section header renders bold like a
+                // project header, stored-session rows plain like slots.
+                RowKind::CatalogSection { .. } => (
+                    row.label.clone(),
+                    Style::default().add_modifier(Modifier::BOLD),
+                ),
+                RowKind::Catalog { .. } => (row.label.clone(), Style::default()),
             };
             let mut line = Line::styled(format!("{cursor_mark}{badge}{label}"), style);
             if i == cursor {

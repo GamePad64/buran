@@ -22,7 +22,8 @@ use tokio::sync::mpsc;
 use crate::hub::HubProcess;
 use crate::manager::SessionManager;
 use crate::overview::{
-    RowKind, TabBar, TabInfo, TabKind, layout_overview, render_overview, render_tab_bar,
+    OverviewRow, RowKind, TabBar, TabInfo, TabKind, layout_overview_with_catalog, render_overview,
+    render_tab_bar,
 };
 use crate::ui::{self, App, Msg};
 use ratcn::runtime::Ratcn;
@@ -58,6 +59,13 @@ struct MultiApp {
     rename_input: Option<RenameInput>,
     /// A confirmed kill deferred to the loop (async).
     pending_kill: Option<usize>,
+    /// The hub's stored-session catalog (ADR 0020), loaded at startup.
+    /// Rows of (id, cwd, title, archived); Overview appends them below
+    /// the live groups; Enter on one loads it into a new slot.
+    catalog: Vec<(String, String, Option<String>, bool)>,
+    /// A catalog id confirmed for loading, deferred to the loop (async
+    /// `load_session`).
+    pending_load: Option<String>,
 }
 
 /// The `n` overlay: project path + optional initial prompt.
@@ -151,9 +159,9 @@ pub async fn run_multi(
         confirm_kill: None,
         rename_input: None,
         pending_kill: None,
+        catalog: Vec::new(),
+        pending_load: None,
     };
-    // The ratcn component runtime is shared by the focused session's rich
-    // view (one interactive view at a time); the theme renders it.
     let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
     let (key_tx, mut key_rx) = mpsc::channel::<Event>(32);
     spawn_key_reader(key_tx);
@@ -211,10 +219,23 @@ pub async fn run_multi(
         }
     }
 
+    // Stored-session catalog (ADR 0020): loaded once at startup so
+    // Overview can list previously stored sessions (the "closed buran,
+    // reopened — no sessions" gap). Best-effort: an old hub without
+    // `_buran/hubListSessions`, or a failed dial, keeps an empty
+    // catalog — Overview just shows live sessions only.
+    app = load_catalog(app, options).await;
     loop {
         let entries = manager.entries();
         let groups = manager.groups_by_project();
-        let rows = layout_overview(&entries, &groups, &app.collapsed);
+        let catalog: Vec<crate::overview::CatalogRow> = app
+            .catalog
+            .iter()
+            .map(|(id, cwd, title, archived)| {
+                (id.as_str(), cwd.as_str(), title.as_deref(), *archived)
+            })
+            .collect();
+        let rows = layout_overview_with_catalog(&entries, &groups, &app.collapsed, &catalog);
         let tabs: Vec<TabInfo> = entries
             .iter()
             .map(|e| TabInfo {
@@ -273,6 +294,25 @@ pub async fn run_multi(
         // pattern — launch, then move on.
         if let Some((cwd, prompt)) = app.pending_start.take() {
             manager.start_session(cwd, prompt).await?;
+        }
+        // Enter on a stored-session row: load it into a new slot, then
+        // focus it (same flow as the startup `--resume` path minus the
+        // title lookup — the row's own title is already displayed).
+        if let Some(id) = app.pending_load.take() {
+            // Title from the catalog row (first user message), falling
+            // back to the id — same display rule as the resume path.
+            let title = app
+                .catalog
+                .iter()
+                .find(|(cid, ..)| cid == &id)
+                .and_then(|(.., t, _)| t.clone());
+            manager.load_session(&id, cwd.clone()).await?;
+            let i = manager.entries().len().saturating_sub(1);
+            if let Some(t) = title {
+                manager.rename(i, t);
+            }
+            manager.set_focused(Some(i));
+            app.screen = Screen::Session(i);
         }
         if let Some(i) = app.pending_kill.take() {
             manager.kill(i).await;
@@ -490,19 +530,27 @@ fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> Mu
 
 /// The session index if the cursor sits on a session row.
 fn cursor_session_index(app: &MultiApp, manager: &SessionManager) -> Option<usize> {
-    let entries = manager.entries();
-    let groups = manager.groups_by_project();
-    let rows = layout_overview(&entries, &groups, &app.collapsed);
+    let rows = overview_rows(app, manager);
     match rows.get(app.cursor).map(|r| &r.kind) {
         Some(RowKind::Session { index }) => Some(*index),
         _ => None,
     }
 }
 
-fn toggle_or_enter(app: &mut MultiApp, manager: &mut SessionManager) {
+/// Current Overview rows: live slots plus the stored-session catalog.
+fn overview_rows(app: &MultiApp, manager: &SessionManager) -> Vec<OverviewRow> {
     let entries = manager.entries();
     let groups = manager.groups_by_project();
-    let rows = layout_overview(&entries, &groups, &app.collapsed);
+    let catalog: Vec<crate::overview::CatalogRow> = app
+        .catalog
+        .iter()
+        .map(|(id, cwd, title, archived)| (id.as_str(), cwd.as_str(), title.as_deref(), *archived))
+        .collect();
+    layout_overview_with_catalog(&entries, &groups, &app.collapsed, &catalog)
+}
+
+fn toggle_or_enter(app: &mut MultiApp, manager: &mut SessionManager) {
+    let rows = overview_rows(app, manager);
     let Some(row) = rows.get(app.cursor) else {
         return;
     };
@@ -518,6 +566,21 @@ fn toggle_or_enter(app: &mut MultiApp, manager: &mut SessionManager) {
         RowKind::Session { index } => {
             manager.set_focused(Some(*index));
             app.screen = Screen::Session(*index);
+        }
+        // Catalog rows are display-only for now: the section header
+        // toggles via the shared collapse machinery (keyed on the
+        // pseudo-cwd), a stored-session row carries no live entry.
+        RowKind::CatalogSection { expanded } => {
+            let key = PathBuf::from(crate::overview::CATALOG_SECTION_KEY);
+            if *expanded {
+                app.collapsed.insert(key);
+            } else {
+                app.collapsed.remove(&key);
+            }
+        }
+        RowKind::Catalog { id } => {
+            // Deferred: `load_session` is async, key handling is sync.
+            app.pending_load = Some(id.clone());
         }
     }
 }
@@ -687,15 +750,35 @@ impl RenameInput {
 
 /// The highest valid cursor: the last visible row of the Overview.
 fn cursor_max(app: &MultiApp, manager: &SessionManager) -> usize {
-    let entries = manager.entries();
-    let groups = manager.groups_by_project();
-    let rows = layout_overview(&entries, &groups, &app.collapsed);
+    let rows = overview_rows(app, manager);
     rows.len().saturating_sub(1)
+}
+
+/// Loads the hub's stored-session catalog into the app state (ADR 0020).
+/// A missing/unreachable hub (or an old hub without the catalog method)
+/// degrades to an empty catalog: the Overview just renders no
+/// stored-sessions section, never an error.
+async fn load_catalog(mut app: MultiApp, options: &crate::cli::TuiOptions) -> MultiApp {
+    let socket: Option<&std::path::Path> = options.hub.as_deref();
+    let located = buran_hub_client::locator::locate(socket).await;
+    let rows = match located {
+        Ok((mut conn, _)) => crate::acp_client::catalog_rows(&mut conn).await.ok(),
+        Err(_) => None,
+    };
+    if let Some(rows) = rows {
+        app.catalog = rows
+            .into_iter()
+            .map(|r| (r.id, r.cwd, r.title, r.archived))
+            .collect();
+    }
+    app
 }
 
 #[cfg(test)]
 mod tests {
+    use crate::ui::{self, App, Msg};
     use ratatui::crossterm::event::{KeyCode, KeyModifiers};
+    use ratcn::runtime::Ratcn;
 
     /// Ctrl+C on a session tab must surface as `Action::Quit` from the
     /// view (the loop maps it to `MultiStep::Quit`, which runs the

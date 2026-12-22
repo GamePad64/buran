@@ -7,7 +7,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 
 use buran_tui::manager::{SessionEntry, SessionStatus};
-use buran_tui::overview::{OverviewRow, RowKind, layout_overview, render_overview};
+use buran_tui::overview::{
+    CATALOG_SECTION_KEY, OverviewRow, RowKind, layout_overview, layout_overview_with_catalog,
+    render_overview,
+};
 
 fn entry(id: &str, title: Option<&str>, cwd: &str, status: SessionStatus) -> SessionEntry {
     SessionEntry {
@@ -183,4 +186,113 @@ fn render_shows_rows_cursor_and_empty_hint() {
         .collect::<String>();
     assert!(empty.contains("no sessions"), "{empty}");
     assert!(empty.contains("press n"), "{empty}");
+}
+
+// --- Stored-session catalog (ADR 0016: switching lives on Overview) ---
+
+/// Hub catalog rows: (id, cwd, title, archived). Titles fall back to the
+/// id; the cwd tail names the project group.
+fn catalog_refs() -> Vec<buran_tui::overview::CatalogRow<'static>> {
+    vec![
+        ("01a29fbb-store", "/work/buran", Some("big refactor"), true),
+        ("01a29fc2-store", "/work/buran", None, true),
+        ("01a29001-live", "/work/pomnu", Some("live one"), false),
+    ]
+}
+
+#[test]
+fn layout_appends_catalog_section_with_project_groups() {
+    let es: Vec<SessionEntry> = vec![];
+    let rows = layout_overview_with_catalog(&es, &groups(&es), &HashSet::new(), &catalog_refs());
+    // 1 section header + 2 project headers + 3 session rows.
+    assert_eq!(rows.len(), 6);
+    assert_eq!(rows[0].kind, RowKind::CatalogSection { expanded: true });
+    assert_eq!(rows[0].label, "Stored sessions (3)");
+    // Groups inside the catalog: /work/buran header + its 2 rows.
+    assert_eq!(
+        rows[1].kind,
+        RowKind::Project {
+            cwd: PathBuf::from("/work/buran"),
+            expanded: true
+        }
+    );
+    assert_eq!(
+        rows[2].kind,
+        RowKind::Catalog {
+            id: "01a29fbb-store".into()
+        }
+    );
+    assert_eq!(rows[2].label, "big refactor");
+    // Untitled catalog row falls back to its id.
+    assert_eq!(
+        rows[3].kind,
+        RowKind::Catalog {
+            id: "01a29fc2-store".into()
+        }
+    );
+    assert_eq!(rows[3].label, "01a29fc2-store");
+    // Catalog rows never carry a live-status badge.
+    assert_eq!(rows[2].badge, None);
+    assert_eq!(rows[3].badge, None);
+    // Second project group follows.
+    assert_eq!(
+        rows[4].kind,
+        RowKind::Project {
+            cwd: PathBuf::from("/work/pomnu"),
+            expanded: true
+        }
+    );
+    assert_eq!(rows[5].label, "live one");
+}
+
+#[test]
+fn layout_catalog_empty_rows_shows_no_section() {
+    let es: Vec<SessionEntry> = vec![];
+    let rows = layout_overview_with_catalog(&es, &groups(&es), &HashSet::new(), &[]);
+    assert!(
+        rows.is_empty(),
+        "no live slots and no catalog rows: no rows at all"
+    );
+}
+
+#[test]
+fn layout_catalog_section_collapses() {
+    let es: Vec<SessionEntry> = vec![];
+    let mut collapsed = HashSet::new();
+    collapsed.insert(PathBuf::from(CATALOG_SECTION_KEY));
+    let rows = layout_overview_with_catalog(&es, &groups(&es), &collapsed, &catalog_refs());
+    // Only the section header survives; count stays accurate.
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].kind, RowKind::CatalogSection { expanded: false });
+    assert_eq!(rows[0].label, "Stored sessions (3)");
+}
+
+#[test]
+fn render_catalog_rows() {
+    let es: Vec<SessionEntry> = vec![];
+    let rows = layout_overview_with_catalog(&es, &groups(&es), &HashSet::new(), &catalog_refs());
+    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 12)).unwrap();
+    terminal
+        .draw(|f| render_overview(f, f.area(), &rows, 2, ""))
+        .unwrap();
+    let backend = terminal.backend();
+    let screen: String = (0..12)
+        .map(|y| {
+            (0..90)
+                .map(|x| {
+                    backend
+                        .buffer()
+                        .cell((x, y))
+                        .map(|c| c.symbol().to_string())
+                        .unwrap_or(" ".into())
+                })
+                .collect::<String>()
+        })
+        .collect::<String>();
+    assert!(screen.contains("Stored sessions (3)"), "{screen}");
+    assert!(screen.contains("big refactor"), "{screen}");
+    assert!(
+        screen.contains("▸ big refactor"),
+        "cursor lands on the catalog row: {screen}"
+    );
 }

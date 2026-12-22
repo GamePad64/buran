@@ -203,7 +203,9 @@ Contract: each hook is a shell command; the event JSON arrives on stdin, the hoo
 Delegate subtasks to parallel buran agents. The **session hub is the engine** (ADR 0019, superseding ADR 0011's process model): spawned subagents are ordinary hub sessions — visible live to TUI/webui subscribers and resurrectable from transcripts. The harness registers the facade as a plain MCP server; no harness code branch:
 
 ```json
-{ "mcpServers": { "buran-subagents": { "command": "buran", "args": ["subagents", "--serve"] } } }
+{ "mcpServers": { "buran-subagents": { "command": "buran", "args": ["tool", "subagents", "--serve"] } } }
+
+Bundled MCP servers are namespaced under `buran tool <name>`; the bare `buran subagents` form remains a hidden alias for existing configs.
 ```
 
 ```toml

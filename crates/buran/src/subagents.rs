@@ -60,7 +60,9 @@ fn status(config: &buran_core::config::Config) -> anyhow::Result<()> {
     }
     println!("register the facade in .mcp.json:");
     println!();
-    println!(r#"{{"buran-subagents": {{"command": "buran", "args": ["subagents", "--serve"]}}}}"#);
+    println!(
+        r#"{{"buran-subagents": {{"command": "buran", "args": ["tool", "subagents", "--serve"]}}}}"#
+    );
 
     if let Some(socket) = live_socket {
         match list_children(std::path::Path::new(&socket)) {

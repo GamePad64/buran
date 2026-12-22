@@ -530,6 +530,15 @@ pub(crate) async fn catalog_title(conn: &mut LocatedConnection, id: &str) -> Opt
         .and_then(|r| r.title)
 }
 
+/// The hub's catalog, for callers that hold only the locator connection
+/// (the multi-loop loads it once at startup, alongside `--resume`
+/// resolution — same connection, same dial).
+pub(crate) async fn catalog_rows(
+    conn: &mut LocatedConnection,
+) -> anyhow::Result<Vec<HubSessionRow>> {
+    list_sessions(conn).await
+}
+
 /// The hub's catalog.
 async fn list_sessions(conn: &mut LocatedConnection) -> anyhow::Result<Vec<HubSessionRow>> {
     let result = conn
