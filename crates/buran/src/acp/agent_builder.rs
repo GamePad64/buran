@@ -18,10 +18,10 @@ use agent_client_protocol::{
         AgentCapabilities, AvailableCommand, AvailableCommandsUpdate, CancelNotification,
         ContentBlock, ContentChunk, InitializeRequest, InitializeResponse, ListProvidersRequest,
         ListProvidersResponse, LoadSessionRequest, LoadSessionResponse, NewSessionRequest,
-        NewSessionResponse, PromptRequest, PromptResponse, SessionId, SessionMode, SessionModeId,
-        SessionModeState, SessionNotification, SessionUpdate, SetProviderRequest,
-        SetProviderResponse, SetSessionModeRequest, SetSessionModeResponse, StopReason,
-        TextContent,
+        NewSessionResponse, PromptRequest, PromptResponse, SessionCapabilities, SessionId,
+        SessionMode, SessionModeId, SessionModeState, SessionNotification,
+        SessionSystemPromptCapabilities, SessionUpdate, SetProviderRequest, SetProviderResponse,
+        SetSessionModeRequest, SetSessionModeResponse, StopReason, SystemPromptMode, TextContent,
     },
 };
 use tokio_util::sync::CancellationToken;
@@ -250,8 +250,19 @@ fn build_agent(
         .on_receive_request(
             async |req: InitializeRequest, responder, _cx| {
                 responder.respond(
-                    InitializeResponse::new(req.protocol_version)
-                        .agent_capabilities(AgentCapabilities::new().load_session(true)),
+                    InitializeResponse::new(req.protocol_version).agent_capabilities(
+                        AgentCapabilities::new()
+                            .load_session(true)
+                            // Client system prompts, `append` mode only
+                            // (ADR 0024): an empty mode capability means
+                            // append; `override` stays unadvertised so a
+                            // client that sends it gets an error, never a
+                            // silent merge.
+                            .session_capabilities(
+                                SessionCapabilities::default()
+                                    .system_prompt(SessionSystemPromptCapabilities::default()),
+                            ),
+                    ),
                 )
             },
             on_receive_request!(),
@@ -263,11 +274,20 @@ fn build_agent(
                     // (honest rejection, recorded in ADR 0003).
                     tracing::warn!("client-supplied MCP servers not supported yet");
                 }
-                let system_prompt = build_system_prompt(
+                let mut system_prompt = build_system_prompt(
                     &req.cwd,
                     &state_new_session.config.skills_dirs,
                     &state_new_session.config.agentsmd.files,
                 );
+                if let Err(e) = append_client_system_prompt(&mut system_prompt, req.system_prompt) {
+                    // The spec requires an error for an unsupported mode, and
+                    // no session must come out of it.
+                    let _ = responder.respond_with_error(agent_client_protocol::Error::new(
+                        agent_client_protocol::ErrorCode::INVALID_PARAMS,
+                        e,
+                    ));
+                    return Ok::<(), agent_client_protocol::Error>(());
+                }
                 let skills = buran_core::skills::scan(&state_new_session.config.skills_dirs);
                 let cancel_tx = CancellationToken::new();
                 // Transcript head: model/provider/cwd pin the session's
@@ -352,6 +372,21 @@ fn build_agent(
         )
         .on_receive_request(
             async move |req: LoadSessionRequest, responder, cx| {
+                let client_prompt = match req.system_prompt {
+                    Some(p) => match client_system_prompt_text(&p) {
+                        Ok(t) => Some(t),
+                        Err(e) => {
+                            // Unsupported mode: no session is loaded.
+                            let _ =
+                                responder.respond_with_error(agent_client_protocol::Error::new(
+                                    agent_client_protocol::ErrorCode::INVALID_PARAMS,
+                                    e,
+                                ));
+                            return Ok::<(), agent_client_protocol::Error>(());
+                        }
+                    },
+                    None => None,
+                };
                 let load_result = (|| -> anyhow::Result<SessionHandle> {
                     // Store read happens BEFORE the sessions lock: file I/O must
                     // not hold the lock; it guards only the map insert.
@@ -411,12 +446,16 @@ fn build_agent(
                         .map_err(|e| anyhow::anyhow!("{e}"))?;
                     let (history, compaction_points, compaction_summaries) =
                         buran_core::atif::fold::fold_history(&records);
+                    let mut system_prompt = build_system_prompt(
+                        &req.cwd,
+                        &state_load.config.skills_dirs,
+                        &state_load.config.agentsmd.files,
+                    );
+                    if let Some(text) = &client_prompt {
+                        append_client_block(&mut system_prompt, text);
+                    }
                     Ok(SessionHandle {
-                        system_prompt: build_system_prompt(
-                            &req.cwd,
-                            &state_load.config.skills_dirs,
-                            &state_load.config.agentsmd.files,
-                        ),
+                        system_prompt,
                         skills: buran_core::skills::scan(&state_load.config.skills_dirs),
                         cwd: req.cwd.clone(),
                         session: SessionState {
@@ -731,6 +770,69 @@ pub(super) fn build_system_prompt(
     prompt
 }
 
+/// Delimits the client-provided block of the system prompt (ADR 0024).
+const CLIENT_PROMPT_OPEN: &str = "<client-instructions>\n";
+const CLIENT_PROMPT_CLOSE: &str = "\n</client-instructions>\n";
+
+/// Validates a client `systemPrompt` and returns its text.
+///
+/// Only `append` is supported (the one mode the capability advertises); any
+/// other mode is an error, as the spec requires — never a silent merge.
+fn client_system_prompt_text(
+    prompt: &agent_client_protocol::v1::schema::SystemPrompt,
+) -> Result<String, String> {
+    if prompt.mode != SystemPromptMode::Append {
+        return Err(format!(
+            "unsupported systemPrompt mode {:?}: buran supports append only",
+            prompt.mode
+        ));
+    }
+    let text: Vec<&str> = prompt
+        .content
+        .iter()
+        .filter_map(|block| match block {
+            ContentBlock::Text(t) => Some(t.text.as_str()),
+            // The spec: an agent returns an error for block types it does
+            // not support rather than dropping them.
+            _ => None,
+        })
+        .collect();
+    if text.len() != prompt.content.len() {
+        return Err("systemPrompt supports text content blocks only".into());
+    }
+    Ok(text.join("\n\n"))
+}
+
+/// Appends the client block to the session's system prompt.
+fn append_client_block(prompt: &mut String, text: &str) {
+    if text.trim().is_empty() {
+        return;
+    }
+    // Idempotent: a client re-sending the same block on loadSession must
+    // not double it.
+    if prompt.contains(&format!("{CLIENT_PROMPT_OPEN}{text}{CLIENT_PROMPT_CLOSE}")) {
+        return;
+    }
+    if !prompt.trim().is_empty() {
+        prompt.push('\n');
+    }
+    prompt.push_str(CLIENT_PROMPT_OPEN);
+    prompt.push_str(text);
+    prompt.push_str(CLIENT_PROMPT_CLOSE);
+}
+
+fn append_client_system_prompt(
+    prompt: &mut String,
+    client: Option<agent_client_protocol::v1::schema::SystemPrompt>,
+) -> Result<(), String> {
+    let Some(client) = client else {
+        return Ok(());
+    };
+    let text = client_system_prompt_text(&client)?;
+    append_client_block(prompt, &text);
+    Ok(())
+}
+
 fn new_session_id() -> String {
     // UUIDv7: time-ordered, so lexicographic filename order equals
     // chronological order — `--resume latest` resolves by filename
@@ -781,7 +883,8 @@ pub fn new_session_id_for_test() -> String {
 
 #[cfg(test)]
 mod cwd_prompt_tests {
-    use super::build_system_prompt;
+    use super::{append_client_block, append_client_system_prompt, build_system_prompt};
+    use agent_client_protocol::v1::schema::{ContentBlock, SystemPromptMode};
 
     /// The cwd line is the FIRST line of the system prompt: the model must
     /// know where it is working before reading any project instructions.
@@ -811,5 +914,74 @@ mod cwd_prompt_tests {
             &["NONEXISTENT.md".to_string()], // no instruction files
         );
         assert!(prompt.starts_with("Working directory: /tmp/nowhere"));
+    }
+
+    fn append_prompt(text: Option<&str>) -> Result<String, String> {
+        let mut prompt = String::from("base\n");
+        let client = text.map(|t| {
+            agent_client_protocol::v1::schema::SystemPrompt::new(vec![ContentBlock::from(
+                t.to_string(),
+            )])
+        });
+        append_client_system_prompt(&mut prompt, client)?;
+        Ok(prompt)
+    }
+
+    #[test]
+    fn client_prompt_appends_in_marked_block() {
+        let prompt =
+            append_prompt(Some("Prefer concise answers.")).expect("append mode is supported");
+        assert!(prompt.starts_with("base\n"), "own prompt comes first");
+        assert!(
+            prompt
+                .contains("<client-instructions>\nPrefer concise answers.\n</client-instructions>"),
+            "client text must land in the delimited block, got: {prompt}"
+        );
+    }
+
+    #[test]
+    fn client_prompt_reapplying_same_text_is_idempotent() {
+        let prompt = append_prompt(Some("Be terse.")).expect("append works");
+        let mut again = prompt.clone();
+        append_client_block(&mut again, "Be terse.");
+        assert_eq!(
+            prompt, again,
+            "re-applying the same block must not double it"
+        );
+    }
+
+    #[test]
+    fn client_prompt_override_mode_is_rejected() {
+        let mut prompt = String::from("base\n");
+        let client =
+            agent_client_protocol::v1::schema::SystemPrompt::new(vec![ContentBlock::from(
+                "replace everything".to_string(),
+            )])
+            .mode(SystemPromptMode::Override);
+        let err = append_client_system_prompt(&mut prompt, Some(client))
+            .expect_err("override mode must be an error, not a silent merge");
+        assert!(
+            err.contains("append only"),
+            "error names the supported mode: {err}"
+        );
+        assert_eq!(
+            prompt, "base\n",
+            "rejected prompt leaves the base untouched"
+        );
+    }
+
+    #[test]
+    fn client_prompt_none_is_noop() {
+        let prompt = append_prompt(None).expect("no client prompt is fine");
+        assert_eq!(prompt, "base\n");
+    }
+
+    #[test]
+    fn client_prompt_empty_text_is_dropped() {
+        let prompt = append_prompt(Some("   ")).expect("whitespace-only is accepted");
+        assert!(
+            !prompt.contains("client-instructions"),
+            "empty block is not appended"
+        );
     }
 }
