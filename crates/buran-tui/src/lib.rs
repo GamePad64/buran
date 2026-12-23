@@ -13,6 +13,7 @@ pub mod hub;
 pub mod manager;
 pub mod markdown;
 pub mod multi;
+pub mod overlay;
 pub mod overview;
 pub mod session_actor;
 pub mod theme;

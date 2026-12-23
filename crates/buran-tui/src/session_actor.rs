@@ -408,8 +408,8 @@ async fn surface_question(
                 })
         };
         let option_id = match answer {
-            Answer::Allow => pick(true),
-            Answer::Reject | Answer::Cancel => pick(false),
+            Answer::Allow | Answer::AllowAlways => pick(true),
+            Answer::Reject | Answer::RejectAlways | Answer::Cancel => pick(false),
         }
         .unwrap_or_else(|| {
             payload

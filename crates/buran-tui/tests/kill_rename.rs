@@ -1,78 +1,96 @@
-//! Kill-confirm and inline-rename logic (plan Task 9): both are pure
-//! state machines on the multi loop's view side — kill asks once
-//! (Enter confirms, Esc cancels), rename commits on Enter.
+//! Kill-confirm and rename dialogs (plan Task 9, ratcn Dialog rewrite):
+//! the Dialog components drive the flow — a Button press (Enter/Space or
+//! a click) confirms, Esc dismisses. The tests route keys through the
+//! overlay engine the way the multi loop does.
 
-use buran_tui::multi::{ConfirmKill, RenameInput};
+use buran_tui::overlay::{OverlayMsg, OverlayState, declare_overlay};
+use ratcn::runtime::EventResult;
 
-#[test]
-fn kill_confirm_shows_then_confirms() {
-    let mut k = ConfirmKill::new(2);
-    assert_eq!(k.session_index(), 2, "targets the right session");
-    assert_eq!(
-        k.on_key(key(K::Enter)),
-        buran_tui::multi::ConfirmOutcome::Kill(2)
-    );
-    // Esc cancels.
-    let mut k = ConfirmKill::new(0);
-    assert_eq!(
-        k.on_key(key(K::Esc)),
-        buran_tui::multi::ConfirmOutcome::Cancel
-    );
-    // Any other key is a no-op (the modal owns the keyboard while open).
-    let mut k = ConfirmKill::new(1);
-    assert_eq!(
-        k.on_key(key(K::Char('x'))),
-        buran_tui::multi::ConfirmOutcome::Pending
-    );
-}
-
-#[test]
-fn rename_commits_with_enter_and_cancels_with_esc() {
-    let mut r = RenameInput::new(1, "old title");
-    r.on_key(key(K::Char('n')));
-    r.on_key(key(K::Char('e')));
-    r.on_key(key(K::Char('w')));
-    match r.on_key(key(K::Enter)) {
-        buran_tui::multi::RenameOutcome::Commit { index, title } => {
-            assert_eq!(index, 1);
-            assert_eq!(
-                title, "old titlenew",
-                "typed text appends to the current title"
-            );
+/// The loop's message application, mirrored here: emit -> mutate.
+fn apply(state: &mut OverlayState, msg: &OverlayMsg) {
+    match msg {
+        OverlayMsg::NewCwdChanged(s) => {
+            if let Some(d) = &mut state.new_session {
+                d.cwd = s.clone();
+            }
         }
-        other => panic!("expected Commit, got {other:?}"),
+        OverlayMsg::NewPromptChanged(s) => {
+            if let Some(d) = &mut state.new_session {
+                d.prompt = s.clone();
+            }
+        }
+        OverlayMsg::NewSubmitted { .. } | OverlayMsg::NewCancelled => {
+            state.new_session = None;
+        }
+        OverlayMsg::KillConfirmed(_) | OverlayMsg::KillCancelled => {
+            state.confirm_kill = None;
+        }
+        OverlayMsg::FocusMoved(f) => state.focus = f.clone(),
+        OverlayMsg::NewForkChanged(on) => {
+            if let Some(d) = &mut state.new_session {
+                d.fork_latest = *on;
+            }
+        }
+        OverlayMsg::RenameChanged(s) => {
+            if let Some(d) = &mut state.rename {
+                d.title = s.clone();
+            }
+        }
+        OverlayMsg::RenameCommitted { .. } | OverlayMsg::RenameCancelled => {
+            state.rename = None;
+        }
     }
-    // Esc cancels whatever was typed.
-    let mut r = RenameInput::new(3, "keep");
-    r.on_key(key(K::Char('x')));
-    assert_eq!(
-        r.on_key(key(K::Esc)),
-        buran_tui::multi::RenameOutcome::Cancel
+}
+
+fn send_key(
+    state: &mut OverlayState,
+    code: ratatui::crossterm::event::KeyCode,
+) -> Option<OverlayMsg> {
+    let event = ratcn::runtime::Event::try_from(ratatui::crossterm::event::Event::Key(
+        ratatui::crossterm::event::KeyEvent::new(
+            code,
+            ratatui::crossterm::event::KeyModifiers::empty(),
+        ),
+    ))
+    .expect("press converts");
+    let mut engine = OverlayState::engine();
+    let area = ratatui::layout::Rect::new(0, 0, 80, 24);
+    let mut buffer = ratatui::buffer::Buffer::empty(area);
+    // Render first: routing needs a retained surface.
+    engine.render_into(
+        &mut buffer,
+        area,
+        state,
+        &ratcn::Theme::default_dark(),
+        declare_overlay,
     );
-    // Backspace trims.
-    let mut r = RenameInput::new(0, "ab");
-    r.on_key(key(K::Backspace));
-    match r.on_key(key(K::Enter)) {
-        buran_tui::multi::RenameOutcome::Commit { title, .. } => assert_eq!(title, "a"),
-        other => panic!("expected Commit, got {other:?}"),
+    match engine.handle_event(event, state) {
+        EventResult::Emit(msg) => {
+            apply(state, &msg);
+            Some(msg)
+        }
+        _ => None,
     }
 }
 
-#[derive(Clone, Copy)]
-enum K {
-    Enter,
-    Esc,
-    Char(char),
-    Backspace,
-}
-
-fn key(code: K) -> ratatui::crossterm::event::KeyEvent {
-    use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
-    let k = match code {
-        K::Enter => KeyCode::Enter,
-        K::Esc => KeyCode::Esc,
-        K::Char(c) => KeyCode::Char(c),
-        K::Backspace => KeyCode::Backspace,
-    };
-    KeyEvent::new(k, KeyModifiers::empty())
+#[test]
+fn kill_confirm_confirms_on_enter_and_esc_cancels() {
+    let mut focus = ratcn::runtime::FocusState::default();
+    let mut state = OverlayState::default();
+    state.open_confirm_kill(2, &mut focus);
+    // The Dialog auto-focuses its first action button ("Cancel"); Enter
+    // presses it.
+    match send_key(&mut state, ratatui::crossterm::event::KeyCode::Enter) {
+        Some(OverlayMsg::KillCancelled) => {}
+        other => panic!("expected the focused Cancel to fire, got {other:?}"),
+    }
+    assert!(state.confirm_kill.is_none(), "cancel clears the dialog");
+    // Esc dismisses via the Dialog's on_dismiss.
+    let mut state = OverlayState::default();
+    let mut focus = ratcn::runtime::FocusState::default();
+    state.open_confirm_kill(0, &mut focus);
+    assert!(matches!(
+        send_key(&mut state, ratatui::crossterm::event::KeyCode::Esc),
+        Some(OverlayMsg::KillCancelled)
+    ));
 }

@@ -26,8 +26,13 @@ use tokio::sync::{broadcast, mpsc, oneshot};
 pub enum Answer {
     /// First allow option (AllowOnce preferred over AllowAlways).
     Allow,
+    /// The `allow_always` option; falls back to the first allow option
+    /// when the agent offered no always-kind (same resolve-by-kind rule).
+    AllowAlways,
     /// First reject option (RejectOnce preferred over RejectAlways).
     Reject,
+    /// The `reject_always` option, with the same fallback.
+    RejectAlways,
     /// Dismiss the question without choosing.
     Cancel,
 }
@@ -675,7 +680,11 @@ const OPTION_KINDS_REJECT: &[&str] = &["reject_once", "reject_always"];
 fn resolve_outcome(request: &serde_json::Value, choice: Answer) -> serde_json::Value {
     let kinds: &[&str] = match choice {
         Answer::Allow => OPTION_KINDS_ALLOW,
+        // Always leads: the explicit always choice must not silently
+        // resolve to a once option when both are on offer.
+        Answer::AllowAlways => &["allow_always", "allow_once"],
         Answer::Reject => OPTION_KINDS_REJECT,
+        Answer::RejectAlways => &["reject_always", "reject_once"],
         Answer::Cancel => &[],
     };
     let option = kinds.iter().find_map(|kind| {
@@ -788,6 +797,18 @@ mod tests {
         );
         assert_eq!(
             resolve_outcome(&options_fixture(), Answer::Reject),
+            serde_json::json!({"optionId": "no-9", "kind": "reject_once"})
+        );
+        // The explicit always choice resolves to the always option when
+        // both kinds are on offer (the Cycle's "always" scope upgrade).
+        assert_eq!(
+            resolve_outcome(&options_fixture(), Answer::AllowAlways),
+            serde_json::json!({"optionId": "always-7", "kind": "allow_always"})
+        );
+        // No reject_always in the fixture: RejectAlways falls back to the
+        // first reject option (same resolve-by-kind preference chain).
+        assert_eq!(
+            resolve_outcome(&options_fixture(), Answer::RejectAlways),
             serde_json::json!({"optionId": "no-9", "kind": "reject_once"})
         );
         // Only AllowAlways on offer: Allow still resolves (second kind).

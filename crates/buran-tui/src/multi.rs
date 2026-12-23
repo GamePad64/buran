@@ -11,7 +11,7 @@
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
@@ -22,8 +22,7 @@ use tokio::sync::mpsc;
 use crate::hub::HubProcess;
 use crate::manager::SessionManager;
 use crate::overview::{
-    OverviewRow, RowKind, TabBar, TabInfo, TabKind, layout_overview_with_catalog, render_overview,
-    render_tab_bar,
+    OverviewRow, RowKind, TabBar, TabInfo, TabKind, layout_overview_with_catalog,
 };
 use crate::ui::{self, App, Msg};
 use ratcn::runtime::Ratcn;
@@ -46,17 +45,18 @@ enum MultiStep {
 /// interactive at a time, so it borrows the runtime while focused.
 struct MultiApp {
     screen: Screen,
-    cursor: usize,
+    /// The Overview list's ratcn state: value-keyed cursor over rows.
+    /// Collapsing a group removes rows without sliding the cursor onto a
+    /// different session — the failure mode of the old positional index.
+    overview: crate::overview::OverviewListState,
     collapsed: HashSet<PathBuf>,
-    /// `n` overlay while open.
-    new_overlay: Option<NewOverlay>,
-    /// A submitted (cwd, prompt) waiting for the loop to start it —
-    /// key handling is sync, `start_session` is async.
-    pending_start: Option<(PathBuf, Option<String>)>,
-    /// Kill confirmation modal while open.
-    confirm_kill: Option<ConfirmKill>,
-    /// Inline rename input while open.
-    rename_input: Option<RenameInput>,
+    /// The ratcn Dialog overlay surface (new session / kill / rename):
+    /// drafts live here, the engine renders and routes, the loop turns
+    /// [`crate::overlay::OverlayMsg`]s into deferred async actions.
+    overlay: crate::overlay::OverlayState,
+    /// A submitted (cwd, prompt, fork-latest) waiting for the loop to
+    /// start it — overlay handling is sync, starting is async.
+    pending_start: Option<(PathBuf, Option<String>, bool)>,
     /// A confirmed kill deferred to the loop (async).
     pending_kill: Option<usize>,
     /// The hub's stored-session catalog (ADR 0020), loaded at startup.
@@ -66,70 +66,60 @@ struct MultiApp {
     /// A catalog id confirmed for loading, deferred to the loop (async
     /// `load_session`).
     pending_load: Option<String>,
+    /// The toast stack (ratcn): background-session deaths and hub
+    /// disconnects surface here even when the user is on another tab.
+    /// Display-only — painted last, no hit-testing.
+    toasts: ratcn::toast::ToasterState<'static>,
+    /// Per-slot statuses of the previous frame: toast emission keys off
+    /// the TRANSITION into Dead/Error, not the state itself, so one
+    /// dying session does not re-toast on every redraw.
+    prev_statuses: Vec<crate::manager::SessionStatus>,
+    /// The app's monotonic clock origin (`Instant` at loop start); push
+    /// and prune stamps are `elapsed()` readings — ratcn never reads a
+    /// clock itself.
+    clock_origin: Instant,
+    /// Whether the persistent "hub disconnected" toast is up (its id is
+    /// a singleton; re-arriving on an already-dead hub must not stack).
+    hub_dead_toast_up: bool,
 }
 
-/// The `n` overlay: project path + optional initial prompt.
-#[derive(Debug, Clone)]
-pub struct NewOverlay {
-    pub cwd: PathBuf,
-    pub prompt: String,
-    /// 0 = cwd, 1 = prompt.
-    pub field: usize,
+/// Which session died: (slot index, whether it errored vs. died).
+struct ToastEvent {
+    slot: usize,
+    failed: bool,
 }
 
-/// What one overlay key press means to the caller.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OverlayAction {
-    /// Enter: start this session (prompt None when empty).
-    Submit {
-        cwd: PathBuf,
-        prompt: Option<String>,
-    },
-    /// Esc: forget it.
-    Cancel,
-    /// Just an edit; keep going.
-    Edit,
-}
-
-impl NewOverlay {
-    pub fn new(cwd: PathBuf) -> Self {
-        Self {
-            cwd,
-            prompt: String::new(),
-            field: 0,
+/// Pure transition diff: compare the previous statuses against the
+/// current ones and report every slot that ENTERED Dead or Error(_)
+/// this frame. Slots that were already Dead/Error stay silent — a
+/// dead session's row persists on Overview and must not re-toast on
+/// every redraw. Slot count mismatches (kill/load in the same frame)
+/// are handled positionally up to the shorter side: a killed slot's
+/// successor inherits the identity for toast purposes only, which
+/// merely means a replacement session that instantly dies still toasts.
+fn toast_events(
+    prev: &[crate::manager::SessionStatus],
+    next: &[crate::manager::SessionStatus],
+) -> Vec<ToastEvent> {
+    let mut events = Vec::new();
+    for (i, status) in next.iter().enumerate() {
+        let entered = match status {
+            crate::manager::SessionStatus::Dead => {
+                prev.get(i) != Some(&crate::manager::SessionStatus::Dead)
+            }
+            crate::manager::SessionStatus::Error(_) => {
+                !matches!(prev.get(i), Some(crate::manager::SessionStatus::Error(_)))
+            }
+            _ => false,
+        };
+        if entered {
+            events.push(ToastEvent {
+                slot: i,
+                failed: matches!(status, crate::manager::SessionStatus::Error(_)),
+            });
         }
     }
-
-    /// Applies one key. Enter/Ctrl-char edits are cwd-field no-ops for
-    /// now (the path is prefilled; per-char path editing lands with the
-    /// line-editor wiring if a workflow asks for it).
-    pub fn on_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> OverlayAction {
-        use ratatui::crossterm::event::KeyCode;
-        match key.code {
-            KeyCode::Esc => OverlayAction::Cancel,
-            KeyCode::Enter => OverlayAction::Submit {
-                cwd: self.cwd.clone(),
-                prompt: (!self.prompt.is_empty()).then_some(self.prompt.clone()),
-            },
-            KeyCode::Tab => {
-                self.field = (self.field + 1) % 2;
-                OverlayAction::Edit
-            }
-            KeyCode::Char(c) => {
-                if self.field == 1 {
-                    self.prompt.push(c);
-                }
-                OverlayAction::Edit
-            }
-            KeyCode::Backspace => {
-                if self.field == 1 {
-                    self.prompt.pop();
-                }
-                OverlayAction::Edit
-            }
-            _ => OverlayAction::Edit,
-        }
-    }
+    events
 }
 
 pub async fn run_multi(
@@ -152,17 +142,30 @@ pub async fn run_multi(
     };
     let mut app = MultiApp {
         screen: Screen::Overview,
-        cursor: 0,
+        overview: crate::overview::OverviewListState {
+            items: Vec::new(),
+            focused: None,
+        },
         collapsed: HashSet::new(),
-        new_overlay: None,
+        overlay: crate::overlay::OverlayState::default(),
         pending_start: None,
-        confirm_kill: None,
-        rename_input: None,
         pending_kill: None,
         catalog: Vec::new(),
         pending_load: None,
+        toasts: ratcn::toast::ToasterState::new(),
+        prev_statuses: Vec::new(),
+        clock_origin: Instant::now(),
+        hub_dead_toast_up: false,
     };
     let mut ratcn: Ratcn<App, Msg> = Ratcn::new();
+    // The tab bar is its own tiny Ratcn surface (one row, Tabs component).
+    let mut bar_engine: ratcn::runtime::Ratcn<crate::overview::BarState, crate::overview::BarMsg> =
+        ratcn::runtime::Ratcn::new();
+    let mut overlay_engine = crate::overlay::OverlayState::engine();
+    let mut list_engine: ratcn::runtime::Ratcn<
+        crate::overview::OverviewListState,
+        crate::overview::OverviewListMsg,
+    > = ratcn::runtime::Ratcn::new();
     let (key_tx, mut key_rx) = mpsc::channel::<Event>(32);
     spawn_key_reader(key_tx);
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
@@ -223,6 +226,58 @@ pub async fn run_multi(
     app = load_catalog(app, options).await;
     loop {
         let entries = manager.entries();
+        // Toast transitions: diff the current statuses against the last
+        // frame's. A hub death fans out as per-slot Errors — each slot
+        // gets its own transient toast, and the first such frame also
+        // raises the persistent "hub disconnected" toast (dismissed by
+        // replacement if the hub ever returns, which today it does not).
+        let now = app.clock_origin.elapsed();
+        let statuses: Vec<crate::manager::SessionStatus> =
+            entries.iter().map(|e| e.status.clone()).collect();
+        let any_dead = statuses.iter().any(|s| {
+            matches!(
+                s,
+                crate::manager::SessionStatus::Error(_) | crate::manager::SessionStatus::Dead
+            )
+        });
+        let all_gone_bad = !statuses.is_empty()
+            && any_dead
+            && statuses.iter().all(|s| {
+                matches!(
+                    s,
+                    crate::manager::SessionStatus::Error(_) | crate::manager::SessionStatus::Dead
+                )
+            });
+        for event in toast_events(&app.prev_statuses, &statuses) {
+            let label = entries
+                .get(event.slot)
+                .and_then(|e| e.title.clone().or_else(|| e.id.clone()))
+                .unwrap_or_else(|| format!("session {}", event.slot));
+            let toast = if event.failed {
+                ratcn::toast::Toast::error("session died")
+                    .with_description(label)
+                    .with_id(format!("slot-{}-failed", event.slot))
+            } else {
+                ratcn::toast::Toast::error("session died")
+                    .with_description(label)
+                    .with_id(format!("slot-{}-dead", event.slot))
+            };
+            app.toasts.push(toast, now);
+        }
+        if all_gone_bad && !app.hub_dead_toast_up {
+            app.hub_dead_toast_up = true;
+            app.toasts.push(
+                ratcn::toast::Toast::error("hub disconnected")
+                    .persistent()
+                    .with_id("hub-dead"),
+                now,
+            );
+        }
+        app.prev_statuses = statuses;
+        // Prune once per iteration: an expired toast vanishes from the
+        // stack before the draw below renders it. The loop redraws on
+        // every event anyway, so no extra wake-up is needed.
+        app.toasts.prune_expired(now);
         let groups = manager.groups_by_project();
         let catalog: Vec<crate::overview::CatalogRow> = app
             .catalog
@@ -257,30 +312,78 @@ pub async fn run_multi(
             active,
             project: cwd.to_string_lossy().into_owned(),
         };
+        let bar_state = crate::overview::BarState {
+            bar: tab_bar.clone(),
+            selected: active,
+        };
+        // Mirror the frame's rows into the ratcn list state: values are
+        // stable (cwd / session index / catalog id), so the value-keyed
+        // cursor survives collapsing, kills, and catalog reloads.
+        app.overview.items = rows
+            .iter()
+            .map(|row| (row_value(&row.kind, row.label.clone()), row.label.clone()))
+            .collect();
 
         let mut layout = ui::DrawLayout::default();
+        // The Overview body rect, reported by the LAST draw — the mouse
+        // handler maps screen rows through it (DrawLayout's role, for
+        // the Overview screen).
+        let mut overview_body = ratatui::layout::Rect::default();
+        // The tab bar's own rect — the Ratcn bar surface's event seam.
+        let mut tab_bar_rect = ratatui::layout::Rect::default();
         terminal
             .draw(|frame| {
                 let [bar, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(1)])
                     .areas(frame.area());
-                render_tab_bar(frame, bar, &tab_bar);
+                overview_body = body;
+                tab_bar_rect = bar;
+                // The ratcn bar: render_into the same buffer over the bar
+                // strip; the engine's retained surface is what click events
+                // route through. Project label paints around it.
+                crate::overview::render_bar_into(
+                    &mut bar_engine,
+                    frame.buffer_mut(),
+                    bar,
+                    &bar_state,
+                    theme,
+                );
                 match app.screen {
                     Screen::Overview => {
-                        render_overview(frame, body, &rows, app.cursor, &cwd.to_string_lossy())
+                        crate::overview::render_overview_list_into(
+                            &mut list_engine,
+                            frame.buffer_mut(),
+                            body,
+                            &app.overview,
+                            theme,
+                        );
                     }
                     Screen::Session(i) => {
                         layout =
                             render_session_view(frame, body, &mut manager, i, &mut ratcn, theme)
                     }
                 }
-                if let Some(draft) = &app.new_overlay {
-                    render_new_overlay(frame, frame.area(), draft);
-                }
-                if let Some(kill) = &app.confirm_kill {
-                    render_confirm_kill(frame, frame.area(), kill);
-                }
-                if let Some(rename) = &app.rename_input {
-                    render_rename_input(frame, frame.area(), rename);
+                // The Dialog overlays render through their own Ratcn
+                // engine into the same buffer (the dialogs dim and paint
+                // above the base widgets).
+                overlay_engine.render(
+                    frame,
+                    frame.area(),
+                    &app.overlay,
+                    theme,
+                    crate::overlay::declare_overlay,
+                );
+                // Toasts paint last, display-only: they overlay the
+                // buffer but never participate in hit-testing (the
+                // engines' retained surfaces are untouched), and the
+                // widget draws only its stack area, not the whole
+                // frame's interaction.
+                if !app.toasts.is_empty() {
+                    ratatui::widgets::Widget::render(
+                        ratcn::ToasterWidget::new(&app.toasts, app.clock_origin.elapsed())
+                            .themed(theme),
+                        frame.area(),
+                        frame.buffer_mut(),
+                    );
                 }
             })
             .ok();
@@ -288,7 +391,26 @@ pub async fn run_multi(
         // A submitted overlay: start the session (async work the sync key
         // handler deferred here). Stays on Overview: the FleetView
         // pattern — launch, then move on.
-        if let Some((cwd, prompt)) = app.pending_start.take() {
+        if let Some((cwd, prompt, fork)) = app.pending_start.take() {
+            if fork {
+                // Fork the project's latest stored session: resolve
+                // "latest" through the same locator precedence the
+                // startup `--fork` path uses, then fork it. Resolution
+                // failing (no stored sessions, dead hub) falls back to a
+                // fresh session rather than erroring the loop.
+                let resolved = async {
+                    let socket: Option<&std::path::Path> = None;
+                    let (mut conn, _) = buran_hub_client::locator::locate(socket).await?;
+                    crate::acp_client::resolve_target(&mut conn, "latest").await
+                }
+                .await;
+                if let Ok(id) = resolved {
+                    manager.fork_session(&id, cwd.clone()).await?;
+                    manager.set_focused(Some(manager.entries().len().saturating_sub(1)));
+                    app.screen = Screen::Session(manager.entries().len() - 1);
+                    continue;
+                }
+            }
             manager.start_session(cwd, prompt).await?;
         }
         // Enter on a stored-session row: load it into a new slot, then
@@ -314,23 +436,22 @@ pub async fn run_multi(
             manager.kill(i).await;
             // The killed slot's view dies with it (views live in the
             // slots); stale events for the killed index are dropped by
-            // the manager's skip loop.
-            // The cursor may point past the (shorter) list now.
-            app.cursor = app.cursor.saturating_sub(1);
+            // the manager's skip loop. The value-keyed cursor needs no
+            // shifting: a Session(i> k) value keeps naming its session.
         }
 
         let step = tokio::select! {
             event = key_rx.recv() => match event {
                 Some(Event::Key(key)) => {
-                    // The overlay owns the keyboard while open.
-                    if let Some(draft) = &mut app.new_overlay {
-                        match draft.on_key(key) {
-                            OverlayAction::Submit { cwd, prompt } => {
-                                app.new_overlay = None;
-                                app.pending_start = Some((cwd, prompt));
-                            }
-                            OverlayAction::Cancel => app.new_overlay = None,
-                            OverlayAction::Edit => {}
+                    // A Dialog overlay owns the keyboard while open:
+                    // route through the overlay engine, apply its message.
+                    if overlay_open(&app.overlay) {
+                        let event = ratcn::runtime::Event::try_from(Event::Key(key));
+                        if let Ok(event) = event
+                            && let ratcn::runtime::EventResult::Emit(msg) =
+                                overlay_engine.handle_event(event, &app.overlay)
+                        {
+                            apply_overlay(&mut app, &mut manager, msg);
                         }
                         MultiStep::Continue
                     } else if let Screen::Session(i) = app.screen {
@@ -389,7 +510,7 @@ pub async fn run_multi(
                             step
                         }
                     } else {
-                        on_key(&mut app, &mut manager, key)
+                        on_key(&mut app, &mut manager, &mut list_engine, key)
                     }
                 }
                 // Mouse: wheel scroll and scrollbar drag on the focused
@@ -399,8 +520,94 @@ pub async fn run_multi(
                 Some(Event::Mouse(mouse)) => {
                     if let Screen::Session(i) = app.screen {
                         let mouse = ratcn::runtime::MouseEvent::from(mouse);
-                        if let Some(view) = manager.slot_view_mut(i) {
+                        // A click on the status row asks the hit-test which
+                        // block it landed on: Cwd copies the full path (a
+                        // toast, since a narrow bar truncates it); the rest
+                        // of the row falls through to the view's scroll
+                        // handling.
+                        if mouse.row == layout.status.y
+                            && let Some(view) = manager.slot_view(i)
+                            && let Some(block) = ui::status_block_at(
+                                view,
+                                &view.session_info,
+                                layout.status,
+                                mouse.column,
+                                mouse.row,
+                            )
+                            && matches!(block, ui::StatusBlock::Cwd)
+                            && matches!(mouse.kind, ratcn::runtime::MouseKind::Down(_))
+                            && let Some(info) = &view.session_info
+                        {
+                            use ratcn::toast::Toast;
+                            let title = info.cwd.to_string_lossy().into_owned();
+                            app.toasts.push(
+                                Toast::info("session cwd").with_description(title).with_id(format!("cwd-{i}")),
+                                app.clock_origin.elapsed(),
+                            );
+                        } else if let Some(view) = manager.slot_view_mut(i) {
                             view.on_mouse(mouse, layout.transcript);
+                        }
+                    } else if !overlay_open(&app.overlay) {
+                        // Overview mouse: hover moves the cursor onto the
+                        // hovered row; click activates it (same paths as
+                        // the keymap's Enter). Geometry comes from the
+                        // LAST draw's body rect.
+                        // A click on the tab bar jumps to the tab:
+                        // 0 = Overview anchor, i>0 = session i-1. Routing
+                        // goes through the bar's Ratcn engine (Down + Up
+                        // pair — the click commits on release); the
+                        // project-label zone stays outside the engine's
+                        // tabs and yields no message.
+                        let hit_bar = mouse.row == tab_bar_rect.y
+                            && mouse.column < tab_bar_rect.width.saturating_sub(14);
+                        if hit_bar {
+                            let rt_event = ratcn::runtime::Event::from(
+                                ratcn::runtime::MouseEvent::from(mouse),
+                            );
+                            let result =
+                                bar_engine.handle_event(rt_event, &bar_state);
+                            if let ratcn::runtime::EventResult::Emit(
+                                crate::overview::BarMsg::Selected(v),
+                            ) = result
+                            {
+                                if v == 0 {
+                                    app.screen = Screen::Overview;
+                                } else {
+                                    manager.set_focused(Some(v - 1));
+                                    app.screen = Screen::Session(v - 1);
+                                }
+                            }
+                        } else {
+                        // Hover and clicks route through the list's Ratcn
+                        // engine: the runtime hit-tests against the same
+                        // tree it painted, so no hand-rolled geometry.
+                        let rt_event =
+                            ratcn::runtime::Event::from(ratcn::runtime::MouseEvent::from(mouse));
+                        let result = list_engine.handle_event(rt_event, &app.overview);
+                        match result {
+                            ratcn::runtime::EventResult::Emit(
+                                crate::overview::OverviewListMsg::Activated(_),
+                            )
+                            | ratcn::runtime::EventResult::Emit(
+                                crate::overview::OverviewListMsg::Focused(Some(_)),
+                            ) => {
+                                if let ratcn::runtime::EventResult::Emit(
+                                    crate::overview::OverviewListMsg::Activated(_),
+                                ) = result
+                                {
+                                    toggle_or_enter(&mut app, &mut manager);
+                                } else if let ratcn::runtime::EventResult::Emit(
+                                    crate::overview::OverviewListMsg::Focused(v),
+                                ) = result
+                                {
+                                    app.overview.focused = v;
+                                }
+                            }
+                            ratcn::runtime::EventResult::Emit(
+                                crate::overview::OverviewListMsg::Focused(None),
+                            ) => {}
+                            _ => {}
+                        }
                         }
                     }
                     MultiStep::Continue
@@ -444,39 +651,79 @@ fn render_session_view(
     }
 }
 
+/// Whether a Dialog overlay is open (owns keyboard + mouse).
+fn overlay_open(state: &crate::overlay::OverlayState) -> bool {
+    state.new_session.is_some() || state.confirm_kill.is_some() || state.rename.is_some()
+}
+
+/// Applies one overlay message: sync state changes here, async actions
+/// (start / kill) deferred to the loop.
+fn apply_overlay(
+    app: &mut MultiApp,
+    manager: &mut SessionManager,
+    msg: crate::overlay::OverlayMsg,
+) {
+    use crate::overlay::OverlayMsg as M;
+    match msg {
+        M::NewCwdChanged(state) => {
+            if let Some(d) = &mut app.overlay.new_session {
+                d.cwd = state;
+            }
+        }
+        M::NewPromptChanged(state) => {
+            if let Some(d) = &mut app.overlay.new_session {
+                d.prompt = state;
+            }
+        }
+        M::NewForkChanged(on) => {
+            if let Some(d) = &mut app.overlay.new_session {
+                d.fork_latest = on;
+            }
+        }
+        M::NewSubmitted { cwd, prompt } => {
+            let fork = app
+                .overlay
+                .new_session
+                .as_ref()
+                .map(|d| d.fork_latest)
+                .unwrap_or(false);
+            app.overlay.new_session = None;
+            app.pending_start = Some((PathBuf::from(cwd), prompt, fork));
+        }
+        M::NewCancelled => app.overlay.new_session = None,
+        M::KillConfirmed(i) => {
+            app.overlay.confirm_kill = None;
+            app.pending_kill = Some(i);
+        }
+        M::KillCancelled => app.overlay.confirm_kill = None,
+        M::RenameChanged(state) => {
+            if let Some(d) = &mut app.overlay.rename {
+                d.title = state;
+            }
+        }
+        M::RenameCommitted { index, title } => {
+            app.overlay.rename = None;
+            manager.rename(index, title);
+        }
+        M::RenameCancelled => app.overlay.rename = None,
+        M::FocusMoved(f) => app.overlay.focus = f,
+    }
+}
+
 /// Keymap: Overview navigation; Enter into a session; Esc/F2 back;
 /// q/F10 quit; n/r/k manage the cursor's session.
-fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> MultiStep {
-    // Kill-confirm and rename own the keyboard while open.
-    if let Some(kill) = &mut app.confirm_kill {
-        match kill.on_key(key) {
-            ConfirmOutcome::Kill(i) => {
-                app.confirm_kill = None;
-                // The async kill is deferred to the loop, same as start.
-                app.pending_kill = Some(i);
-                return MultiStep::Continue;
-            }
-            ConfirmOutcome::Cancel => {
-                app.confirm_kill = None;
-                return MultiStep::Continue;
-            }
-            ConfirmOutcome::Pending => return MultiStep::Continue,
-        }
-    }
-    if let Some(rename) = &mut app.rename_input {
-        match rename.on_key(key) {
-            RenameOutcome::Commit { index, title } => {
-                app.rename_input = None;
-                manager.rename(index, title);
-                return MultiStep::Continue;
-            }
-            RenameOutcome::Cancel => {
-                app.rename_input = None;
-                return MultiStep::Continue;
-            }
-            RenameOutcome::Pending => return MultiStep::Continue,
-        }
-    }
+#[allow(clippy::too_many_arguments)]
+fn on_key(
+    app: &mut MultiApp,
+    manager: &mut SessionManager,
+    list_engine: &mut ratcn::runtime::Ratcn<
+        crate::overview::OverviewListState,
+        crate::overview::OverviewListMsg,
+    >,
+    key: KeyEvent,
+) -> MultiStep {
+    // Dialog overlays never reach this arm: the loop routes their keys
+    // through the overlay engine (see the key-event branch above).
     match app.screen {
         Screen::Overview => {
             // Ctrl+C / Ctrl+D / Esc quit from Overview too: muscle memory
@@ -491,9 +738,14 @@ fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> Mu
             }
             match key.code {
                 KeyCode::Char('n') => {
-                    app.new_overlay = Some(NewOverlay::new(
+                    // The engine's FocusState lives app-side; open parks
+                    // focus and the dialog restores it on close.
+                    let mut focus = std::mem::take(&mut app.overlay.focus);
+                    app.overlay.open_new_session(
                         std::env::current_dir().unwrap_or_else(|_| ".".into()),
-                    ));
+                        &mut focus,
+                    );
+                    app.overlay.focus = focus;
                     MultiStep::Continue
                 }
                 KeyCode::Char('r') => {
@@ -503,22 +755,31 @@ fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> Mu
                             .get(i)
                             .and_then(|e| e.title.clone())
                             .unwrap_or_else(String::new);
-                        app.rename_input = Some(RenameInput::new(i, &title));
+                        let mut focus = std::mem::take(&mut app.overlay.focus);
+                        app.overlay.open_rename(i, &title, &mut focus);
+                        app.overlay.focus = focus;
                     }
                     MultiStep::Continue
                 }
                 KeyCode::Char('d') | KeyCode::Delete => {
                     if let Some(i) = cursor_session_index(app, manager) {
-                        app.confirm_kill = Some(ConfirmKill::new(i));
+                        let mut focus = std::mem::take(&mut app.overlay.focus);
+                        app.overlay.open_confirm_kill(i, &mut focus);
+                        app.overlay.focus = focus;
                     }
                     MultiStep::Continue
                 }
-                KeyCode::Down | KeyCode::Char('j') => {
-                    app.cursor = (app.cursor + 1).min(cursor_max(app, manager));
-                    MultiStep::Continue
-                }
-                KeyCode::Up | KeyCode::Char('k') => {
-                    app.cursor = app.cursor.saturating_sub(1);
+                KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
+                    // The ratcn list owns cursor arithmetic: route the key
+                    // through its engine, apply the emitted focus move.
+                    let event = ratcn::runtime::Event::try_from(Event::Key(key));
+                    if let Ok(event) = event
+                        && let ratcn::runtime::EventResult::Emit(msg) =
+                            list_engine.handle_event(event, &app.overview)
+                        && let crate::overview::OverviewListMsg::Focused(v) = msg
+                    {
+                        app.overview.focused = v;
+                    }
                     MultiStep::Continue
                 }
                 KeyCode::Char(' ') | KeyCode::Enter => {
@@ -535,11 +796,24 @@ fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> Mu
     }
 }
 
+/// The list value identifying this row, mirroring [`RowKind`]. The
+/// catalog section header carries the pseudo-cwd key so collapse state
+/// stays keyed the same way the old machinery did.
+fn row_value(kind: &RowKind, _label: String) -> crate::overview::RowValue {
+    match kind {
+        RowKind::Project { cwd, .. } => crate::overview::RowValue::Project(cwd.clone()),
+        RowKind::Session { index } => crate::overview::RowValue::Session(*index),
+        RowKind::CatalogSection { .. } => {
+            crate::overview::RowValue::Project(PathBuf::from(crate::overview::CATALOG_SECTION_KEY))
+        }
+        RowKind::Catalog { id } => crate::overview::RowValue::Catalog(id.clone()),
+    }
+}
+
 /// The session index if the cursor sits on a session row.
-fn cursor_session_index(app: &MultiApp, manager: &SessionManager) -> Option<usize> {
-    let rows = overview_rows(app, manager);
-    match rows.get(app.cursor).map(|r| &r.kind) {
-        Some(RowKind::Session { index }) => Some(*index),
+fn cursor_session_index(app: &MultiApp, _manager: &SessionManager) -> Option<usize> {
+    match &app.overview.focused {
+        Some(crate::overview::RowValue::Session(index)) => Some(*index),
         _ => None,
     }
 }
@@ -557,37 +831,32 @@ fn overview_rows(app: &MultiApp, manager: &SessionManager) -> Vec<OverviewRow> {
 }
 
 fn toggle_or_enter(app: &mut MultiApp, manager: &mut SessionManager) {
-    let rows = overview_rows(app, manager);
-    let Some(row) = rows.get(app.cursor) else {
+    // Which kind of row the focused value names: look it up in the
+    // frame's rows (they carry the expanded flags the values do not).
+    let Some(focused) = app.overview.focused.clone() else {
         return;
     };
-    match &row.kind {
-        RowKind::Project { cwd, expanded } => {
-            let cwd: PathBuf = cwd.clone();
-            if *expanded {
-                app.collapsed.insert(cwd);
-            } else {
-                app.collapsed.remove(&cwd);
-            }
-        }
-        RowKind::Session { index } => {
-            manager.set_focused(Some(*index));
-            app.screen = Screen::Session(*index);
-        }
-        // Catalog rows are display-only for now: the section header
-        // toggles via the shared collapse machinery (keyed on the
-        // pseudo-cwd), a stored-session row carries no live entry.
-        RowKind::CatalogSection { expanded } => {
-            let key = PathBuf::from(crate::overview::CATALOG_SECTION_KEY);
-            if *expanded {
-                app.collapsed.insert(key);
-            } else {
+    let rows = overview_rows(app, manager);
+    let row = rows
+        .iter()
+        .find(|row| row_value(&row.kind, String::new()) == focused);
+    match (focused, row.map(|r| &r.kind)) {
+        (crate::overview::RowValue::Project(key), _) => {
+            // A header toggles: collapsed-set membership is the toggle
+            // state itself (the row's expanded flag may lag a frame).
+            if app.collapsed.contains(&key) {
                 app.collapsed.remove(&key);
+            } else {
+                app.collapsed.insert(key);
             }
         }
-        RowKind::Catalog { id } => {
+        (crate::overview::RowValue::Session(index), _) => {
+            manager.set_focused(Some(index));
+            app.screen = Screen::Session(index);
+        }
+        (crate::overview::RowValue::Catalog(id), _) => {
             // Deferred: `load_session` is async, key handling is sync.
-            app.pending_load = Some(id.clone());
+            app.pending_load = Some(id);
         }
     }
 }
@@ -603,162 +872,6 @@ fn spawn_key_reader(tx: tokio::sync::mpsc::Sender<Event>) {
             }
         }
     });
-}
-
-/// Kill confirmation: centered one-line modal.
-fn render_confirm_kill(
-    frame: &mut ratatui::Frame,
-    area: ratatui::layout::Rect,
-    _kill: &ConfirmKill,
-) {
-    let w = 50.min(area.width);
-    let box_area = ratatui::layout::Rect {
-        x: (area.width - w) / 2,
-        y: area.height / 3,
-        width: w,
-        height: 5,
-    };
-    let block = ratatui::widgets::Block::default()
-        .borders(ratatui::widgets::Borders::ALL)
-        .title(" kill session ");
-    let inner = block.inner(box_area);
-    frame.render_widget(block, box_area);
-    frame.render_widget(
-        ratatui::widgets::Paragraph::new("Enter: kill   Esc: cancel"),
-        inner,
-    );
-}
-
-/// Inline rename: centered input echoing the buffer.
-fn render_rename_input(
-    frame: &mut ratatui::Frame,
-    area: ratatui::layout::Rect,
-    rename: &RenameInput,
-) {
-    let w = 60.min(area.width);
-    let box_area = ratatui::layout::Rect {
-        x: (area.width - w) / 2,
-        y: area.height / 3,
-        width: w,
-        height: 5,
-    };
-    let block = ratatui::widgets::Block::default()
-        .borders(ratatui::widgets::Borders::ALL)
-        .title(" rename (Enter: commit, Esc: cancel) ");
-    let inner = block.inner(box_area);
-    frame.render_widget(block, box_area);
-    frame.render_widget(
-        ratatui::widgets::Paragraph::new(rename.buffer.clone()),
-        inner,
-    );
-}
-
-/// The New-session overlay: centered box, cwd (prefilled) + prompt
-/// fields, focus mark on the active one.
-fn render_new_overlay(frame: &mut ratatui::Frame, area: ratatui::layout::Rect, draft: &NewOverlay) {
-    let w = 60.min(area.width);
-    let h = 7.min(area.height);
-    let box_area = ratatui::layout::Rect {
-        x: (area.width - w) / 2,
-        y: (area.height - h) / 2,
-        width: w,
-        height: h,
-    };
-    let block = ratatui::widgets::Block::default()
-        .borders(ratatui::widgets::Borders::ALL)
-        .title(" new session (Tab: field, Enter: start, Esc: cancel) ");
-    let inner = block.inner(box_area);
-    frame.render_widget(block, box_area);
-    let mark = |f: usize| if draft.field == f { "▸ " } else { "  " };
-    let lines = vec![
-        ratatui::text::Line::from(format!("{}project: {}", mark(0), draft.cwd.display())),
-        ratatui::text::Line::from(format!("{}prompt:  {}", mark(1), draft.prompt)),
-    ];
-    frame.render_widget(ratatui::widgets::Paragraph::new(lines), inner);
-}
-
-/// Kill confirmation: one modal, one decision.
-#[derive(Debug, Clone)]
-pub struct ConfirmKill {
-    session_index: usize,
-}
-
-/// What a key press on the kill modal means.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ConfirmOutcome {
-    Kill(usize),
-    Cancel,
-    Pending,
-}
-
-impl ConfirmKill {
-    pub fn new(session_index: usize) -> Self {
-        Self { session_index }
-    }
-
-    pub fn session_index(&self) -> usize {
-        self.session_index
-    }
-
-    pub fn on_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> ConfirmOutcome {
-        use ratatui::crossterm::event::KeyCode;
-        match key.code {
-            KeyCode::Enter => ConfirmOutcome::Kill(self.session_index),
-            KeyCode::Esc => ConfirmOutcome::Cancel,
-            _ => ConfirmOutcome::Pending,
-        }
-    }
-}
-
-/// Inline rename: typed text appends to the current title; Enter
-/// commits, Esc discards.
-#[derive(Debug, Clone)]
-pub struct RenameInput {
-    session_index: usize,
-    pub buffer: String,
-}
-
-/// What a key press on the rename input means.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RenameOutcome {
-    Commit { index: usize, title: String },
-    Cancel,
-    Pending,
-}
-
-impl RenameInput {
-    pub fn new(session_index: usize, current: &str) -> Self {
-        Self {
-            session_index,
-            buffer: current.to_string(),
-        }
-    }
-
-    pub fn on_key(&mut self, key: ratatui::crossterm::event::KeyEvent) -> RenameOutcome {
-        use ratatui::crossterm::event::KeyCode;
-        match key.code {
-            KeyCode::Enter => RenameOutcome::Commit {
-                index: self.session_index,
-                title: self.buffer.clone(),
-            },
-            KeyCode::Esc => RenameOutcome::Cancel,
-            KeyCode::Backspace => {
-                self.buffer.pop();
-                RenameOutcome::Pending
-            }
-            KeyCode::Char(c) => {
-                self.buffer.push(c);
-                RenameOutcome::Pending
-            }
-            _ => RenameOutcome::Pending,
-        }
-    }
-}
-
-/// The highest valid cursor: the last visible row of the Overview.
-fn cursor_max(app: &MultiApp, manager: &SessionManager) -> usize {
-    let rows = overview_rows(app, manager);
-    rows.len().saturating_sub(1)
 }
 
 /// Loads the hub's stored-session catalog into the app state (ADR 0020).
@@ -803,5 +916,73 @@ mod tests {
             ratatui::crossterm::event::KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
         );
         assert!(matches!(action, ui::Action::Quit));
+    }
+
+    use crate::manager::SessionStatus;
+
+    use super::toast_events;
+
+    /// The transition diff fires only on ENTRY into Dead/Error: a
+    /// session that was already dead stays silent across redraws.
+    #[test]
+    fn toast_events_fire_only_on_transition() {
+        let prev = vec![SessionStatus::Idle, SessionStatus::Idle];
+        let next = vec![SessionStatus::Error("hub gone".into()), SessionStatus::Idle];
+        let events = toast_events(&prev, &next);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].slot, 0);
+        assert!(events[0].failed);
+
+        // Same state next frame: no re-toast.
+        assert!(toast_events(&next, &next).is_empty());
+
+        // Idle -> Dead is a fresh transition (different id, still fires).
+        let dead = vec![SessionStatus::Error("hub gone".into()), SessionStatus::Dead];
+        let events = toast_events(&next, &dead);
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].slot, 1);
+        assert!(!events[0].failed);
+    }
+
+    /// A pushed toast renders into the buffer and disappears once the
+    /// clock advances past its TTL (ratcn's app-supplied-time rule).
+    #[test]
+    fn pushed_toast_renders_and_expires() {
+        use std::time::Duration;
+
+        use ratcn::toast::{Toast, ToasterState};
+
+        let mut toasts = ToasterState::new();
+        toasts.push(Toast::error("session died"), Duration::ZERO);
+        let area = ratatui::layout::Rect::new(0, 0, 60, 20);
+        let mut buffer = ratatui::buffer::Buffer::empty(area);
+        let theme = ratcn::Theme::default_dark();
+        ratatui::widgets::Widget::render(
+            ratcn::ToasterWidget::new(&toasts, Duration::from_millis(100)).themed(&theme),
+            area,
+            &mut buffer,
+        );
+        let text: String = buffer
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .concat();
+        assert!(text.contains("session died"), "toast visible: {text:?}");
+
+        // Past the 4-second TTL the widget paints nothing.
+        let mut buffer2 = ratatui::buffer::Buffer::empty(area);
+        ratatui::widgets::Widget::render(
+            ratcn::ToasterWidget::new(&toasts, Duration::from_secs(10)).themed(&theme),
+            area,
+            &mut buffer2,
+        );
+        let text2: String = buffer2
+            .content()
+            .iter()
+            .map(|c| c.symbol())
+            .collect::<Vec<_>>()
+            .concat();
+        assert!(!text2.contains("session died"), "toast expired: {text2:?}");
     }
 }

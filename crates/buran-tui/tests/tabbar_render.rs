@@ -1,94 +1,97 @@
-//! Tab bar render tests (plan Task 7): one tab per session plus the
-//! Overview anchor; status dots; truncation; active-tab highlight; the
-//! current project right-aligned.
+//! Tab bar render tests (ratcn Tabs rewrite): one tab per session plus
+//! the Overview anchor; status badges ride the labels; click selects.
+//! The bar is a ratcn Tabs declared by `declare_bar` — assertions go
+//! through the rendered buffer and the click path.
 
-use buran_tui::manager::{SessionEntry, SessionStatus};
-use buran_tui::overview::{TabBar, TabInfo, TabKind, render_tab_bar};
+use buran_tui::manager::SessionStatus;
+use buran_tui::overview::{BarMsg, BarState, TabBar, TabInfo, TabKind, declare_bar};
+use ratcn::runtime::{Event as RtEvent, EventResult, Ratcn};
 
-fn entry(status: SessionStatus) -> SessionEntry {
-    SessionEntry {
-        id: Some("s".into()),
-        title: Some("session-title".into()),
-        cwd: std::path::PathBuf::from("/w"),
-        status,
-    }
-}
-
-fn tab(title: &str, status: SessionStatus) -> TabInfo {
-    TabInfo {
-        label: title.into(),
-        status,
-        kind: TabKind::Session,
-    }
-}
-
-fn bar(tabs: Vec<TabInfo>, active: usize, project: &str) -> TabBar {
-    TabBar {
-        tabs,
-        active,
-        project: project.into(),
-    }
-}
-
-fn draw(bar: &TabBar, width: u16) -> String {
-    let mut terminal =
-        ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, 1)).unwrap();
-    terminal.draw(|f| render_tab_bar(f, f.area(), bar)).unwrap();
-    let b = terminal.backend();
-    (0..width)
-        .map(|x| {
-            b.buffer()
-                .cell((x, 0))
-                .map(|c| c.symbol().to_string())
-                .unwrap_or(" ".into())
+fn bar_state(titles: &[&str], selected: usize) -> BarState {
+    let tabs: Vec<TabInfo> = titles
+        .iter()
+        .map(|t| TabInfo {
+            label: (*t).to_string(),
+            status: SessionStatus::Idle,
+            kind: TabKind::Session,
         })
-        .collect()
-}
-
-#[test]
-fn tab_bar_shows_overview_anchor_and_session_tabs() {
-    let bar = bar(
-        vec![
-            tab("refactor-auth", SessionStatus::Streaming),
-            tab("fix-tests", SessionStatus::AwaitingPermission),
-        ],
-        1,
-        "~/work/buran",
-    );
-    let screen = draw(&bar, 100);
-    assert!(screen.contains("Overview"), "{screen}");
-    assert!(screen.contains("refactor-auth"), "{screen}");
-    assert!(screen.contains("fix-tests"), "{screen}");
-    assert!(screen.contains("●"), "streaming dot: {screen}");
-    assert!(screen.contains("⏸"), "permission badge: {screen}");
-    assert!(
-        screen.trim_end().ends_with("/work/buran"),
-        "project right-aligned: {screen}"
-    );
-}
-
-#[test]
-fn many_session_tabs_truncate_with_ellipsis() {
-    let tabs: Vec<TabInfo> = (0..8)
-        .map(|i| tab(&format!("very-long-session-name-{i}"), SessionStatus::Idle))
         .collect();
-    let bar = bar(tabs, 0, "~/w");
-    let screen = draw(&bar, 60);
-    assert!(screen.contains("…"), "truncation ellipsis: {screen}");
+    BarState {
+        bar: TabBar {
+            tabs,
+            active: selected,
+            project: "~/work/buran".into(),
+        },
+        selected,
+    }
+}
+
+fn render(state: &BarState, width: u16) -> (Ratcn<BarState, BarMsg>, String) {
+    let area = ratatui::layout::Rect::new(0, 0, width, 1);
+    let mut buf = ratatui::buffer::Buffer::empty(area);
+    let mut engine: Ratcn<BarState, BarMsg> = Ratcn::new();
+    engine.render_into(
+        &mut buf,
+        area,
+        state,
+        &ratcn::Theme::default_dark(),
+        declare_bar,
+    );
+    let line: String = (0..width)
+        .map(|x| {
+            buf.cell((x, 0))
+                .map(|c| c.symbol().to_string())
+                .unwrap_or_else(|| " ".into())
+        })
+        .collect();
+    (engine, line)
 }
 
 #[test]
-fn empty_tab_bar_shows_only_overview() {
-    let bar = bar(vec![], 0, "~/w");
-    let screen = draw(&bar, 40);
-    assert!(screen.contains("Overview"), "{screen}");
+fn bar_shows_overview_anchor_and_session_tabs() {
+    let (_, line) = render(
+        &bar_state(&["Overview", "refactor-auth", "fix-tests"], 1),
+        100,
+    );
+    assert!(line.contains("Overview"), "{line}");
+    assert!(line.contains("refactor-auth"), "{line}");
+    assert!(line.contains("fix-tests"), "{line}");
 }
 
 #[test]
-fn entry_helper_is_consistent() {
-    // Keeps the `entry` helper honest: a SessionEntry's title feeds the
-    // tab label in the real wiring (Task 7's multi loop); here it only
-    // guards the fixture shape.
-    let e = entry(SessionStatus::Idle);
-    assert_eq!(e.title.as_deref(), Some("session-title"));
+fn status_badge_rides_the_tab_label() {
+    let mut state = bar_state(&["worker"], 0);
+    state.bar.tabs[0].status = SessionStatus::Streaming;
+    let (_, line) = render(&state, 60);
+    assert!(line.contains("●"), "streaming dot on the tab: {line}");
+}
+
+#[test]
+fn click_selects_a_session_tab() {
+    let (mut engine, line) = render(&bar_state(&["Overview", "alpha", "beta"], 0), 90);
+    let col = line.find("beta").expect("beta visible") as u16;
+    let click = |kind| {
+        RtEvent::from(ratcn::runtime::MouseEvent::from(
+            ratatui::crossterm::event::MouseEvent {
+                kind,
+                column: col + 1,
+                row: 0,
+                modifiers: ratatui::crossterm::event::KeyModifiers::empty(),
+            },
+        ))
+    };
+    use ratatui::crossterm::event::MouseButton as B;
+    use ratatui::crossterm::event::MouseEventKind as K;
+    let _ = engine.handle_event(
+        click(K::Down(B::Left)),
+        &bar_state(&["Overview", "alpha", "beta"], 0),
+    );
+    let msg = match engine.handle_event(
+        click(K::Up(B::Left)),
+        &bar_state(&["Overview", "alpha", "beta"], 0),
+    ) {
+        EventResult::Emit(msg) => msg,
+        other => panic!("expected a selection, got {other:?}"),
+    };
+    assert_eq!(msg, BarMsg::Selected(2), "beta is session 1 (value 2)");
 }

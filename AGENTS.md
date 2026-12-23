@@ -92,6 +92,7 @@ Explicitly **not** in MVP: subagents (v2, below), A2A (v3), WASM plugins (reject
 - Comments and doc-comments in American English; commits follow conventional commits (`feat:`, `fix:`, `docs:`, `chore:`).
 - Logs: stderr/file only. **Never write to stdout under `serve`** — stdout is the ACP JSON-RPC channel.
 - Match the hclient workspace's bar for comments: explain *why*, with the measurement or commit that backs it, rather than restating *what*.
+- TUI: prefer first-class ratatui widgets (`impl Widget`) over free render functions — each screen piece (tab bar, overview list, overlays) draws on its own rect, and its mouse hit-test takes the same rect the render used, instead of re-deriving geometry by hand.
 
 ## Open questions (decide yourself, record as ADRs in `docs/adr/`)
 

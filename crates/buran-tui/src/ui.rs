@@ -3,10 +3,12 @@
 //! event loop in `main.rs` owns terminal setup/teardown and the client.
 
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
+use ratatui::widgets::Widget;
 use ratatui::widgets::{
     Block, BorderType, Borders, Clear, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
 };
@@ -148,6 +150,9 @@ pub struct App {
     /// so the thumb follows the pointer without jumping to it. `None` =
     /// not dragging.
     pub thumb_drag_row: Option<u16>,
+    /// The permission modal's scope selector: 0 = this time, 1 = always
+    /// for the session. The Cycle control edits it; Allow applies it.
+    pub permission_scope: usize,
     /// What the status bar's right blocks show (cwd, model, context
     /// usage). Filled by the event loop from config + `UsageUpdate`s;
     /// `None` = show state blocks only.
@@ -355,9 +360,19 @@ impl App {
         let Some(mut question) = self.question.take() else {
             return;
         };
+        // The scope Cycle rides on allow/reject: "always" upgrades a
+        // plain choice when the agent offered an always-kind option.
+        let answer = match (answer, self.permission_scope) {
+            (Answer::Allow, 1) => Answer::AllowAlways,
+            (Answer::Reject, 1) => Answer::RejectAlways,
+            (other, _) => other,
+        };
+        self.permission_scope = 0;
         let outcome = match answer {
             Answer::Allow => "allowed",
+            Answer::AllowAlways => "allowed (always)",
             Answer::Reject => "rejected",
+            Answer::RejectAlways => "rejected (always)",
             Answer::Cancel => "cancelled",
         };
         question.answer(answer);
@@ -597,6 +612,7 @@ impl App {
         match msg {
             Msg::InputChanged(state) => self.input_state = state,
             Msg::PermissionAnswered(answer) => self.answer_question(answer),
+            Msg::PermissionScopeChanged(i) => self.permission_scope = i % 2,
             Msg::FocusMoved(focus) => self.focus = focus,
             Msg::MenuFocused(name, offset) => {
                 self.menu_focus = Some(name);
@@ -642,6 +658,8 @@ pub enum Msg {
     /// Routed into [`App::answer_question`], which is idempotent against
     /// an already-answered question.
     PermissionAnswered(Answer),
+    /// The permission modal's scope Cycle moved (0 = once, 1 = always).
+    PermissionScopeChanged(usize),
 }
 
 /// Declares the input field on the bottom row, right of the prompt cells.
@@ -725,7 +743,7 @@ pub fn draw(
     for row in [border_top, border_bottom] {
         frame.render_widget(&border, Rect { height: 1, ..row });
     }
-    render_status(frame, app, app.session_info.as_ref(), status);
+    StatusBar::new(app, &app.session_info).render(status, frame.buffer_mut());
     // With the permission modal up, the field is not declared, so the
     // frozen prompt in `render_input` paints over the unchallenged row.
     render_input(frame, app, input);
@@ -989,6 +1007,20 @@ struct StatusSegment {
     /// `true` = right-aligned (trailing segments pack from the right
     /// edge, left ones from the left edge, priority to the left ones).
     right: bool,
+    /// Which clickable region this segment belongs to; both the widget
+    /// and the hit-test derive their geometry from this tag.
+    block: StatusBlock,
+}
+
+/// The clickable regions of the status bar, in render order: the turn
+/// state occupies the left run, cwd/model/context pack from the right
+/// edge in that order (rightmost span = context, like the layout).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StatusBlock {
+    Turn,
+    Cwd,
+    Model,
+    Context,
 }
 
 /// Builds the status bar from independent blocks — the extension point
@@ -1005,6 +1037,7 @@ fn status_segments(app: &App, info: Option<&SessionInfo>) -> Vec<StatusSegment> 
             text: " permission? ".into(),
             style: Style::default().bg(Color::Yellow).fg(Color::Black),
             right: false,
+            block: StatusBlock::Turn,
         });
     } else if app.streaming {
         segments.push(StatusSegment {
@@ -1014,17 +1047,20 @@ fn status_segments(app: &App, info: Option<&SessionInfo>) -> Vec<StatusSegment> 
             ),
             style: Style::default().bg(Color::Blue).fg(Color::White),
             right: false,
+            block: StatusBlock::Turn,
         });
         segments.push(StatusSegment {
             text: " streaming… (Esc: cancel the turn) ".into(),
             style: dim,
             right: false,
+            block: StatusBlock::Turn,
         });
     } else {
         segments.push(StatusSegment {
             text: " ready (Esc: overview) ".into(),
             style: dim,
             right: false,
+            block: StatusBlock::Turn,
         });
     }
 
@@ -1034,12 +1070,14 @@ fn status_segments(app: &App, info: Option<&SessionInfo>) -> Vec<StatusSegment> 
             text: format!("{} ", info.cwd.display()),
             style: dim,
             right: true,
+            block: StatusBlock::Cwd,
         });
         if let Some(model) = &info.model {
             segments.push(StatusSegment {
                 text: format!("{model} "),
                 style: dim,
                 right: true,
+                block: StatusBlock::Model,
             });
         }
         if let Some(used) = info.context_used {
@@ -1055,60 +1093,141 @@ fn status_segments(app: &App, info: Option<&SessionInfo>) -> Vec<StatusSegment> 
                 text: format!("{:.1}%/{}k", pct.0, pct.1 / 1000),
                 style: dim,
                 right: true,
+                block: StatusBlock::Context,
             });
         }
     }
     segments
 }
 
-/// Lays the segments onto one row: left ones from the left edge, right
-/// ones from the right edge, measured in CELLS (chars), not bytes — a
-/// byte-based padding pushed the right blocks off the row's right edge
-/// and ratatui truncated them (the model/usage blocks vanished).
-/// Overflow truncates the middle: left (state) blocks and the right
-/// blocks stay pinned to their edges, whatever is between gives way.
-fn render_status(frame: &mut Frame, app: &App, info: Option<&SessionInfo>, area: Rect) {
+/// The column ranges each [`StatusBlock`] occupies on the row, in cells
+/// relative to `area.x`. This is the single source of geometry: both the
+/// widget's paint and [`status_block_at`]'s hit-test run through it, so
+/// a click target can never drift from what was drawn.
+fn status_block_rects(
+    app: &App,
+    info: &Option<SessionInfo>,
+    area: Rect,
+) -> Vec<(StatusBlock, (usize, usize))> {
     let width = area.width as usize;
     let cell_len = |s: &str| s.chars().count();
-    let mut left: Vec<Span> = Vec::new();
-    let mut right: Vec<Span> = Vec::new();
-    for seg in status_segments(app, info) {
-        let span = Span::styled(seg.text, seg.style);
+    let segments = status_segments(app, info.as_ref());
+    let mut left: Vec<(StatusBlock, usize)> = Vec::new();
+    let mut right: Vec<(StatusBlock, usize)> = Vec::new();
+    for seg in segments {
+        let len = cell_len(&seg.text);
         if seg.right {
-            right.push(span);
+            right.push((seg.block, len));
         } else {
-            left.push(span);
+            left.push((seg.block, len));
         }
     }
-    // Truncate the left run to the space left of the right run: whole
-    // spans drop first; the last fitting span is cut char-wise so a
-    // one-cell overflow does not blank the whole state block.
-    let right_cells: usize = right.iter().map(|s| cell_len(&s.content)).sum();
+    // Mirror the render's truncation math exactly: the right run is
+    // pinned to the right edge, the left run is truncated (whole spans
+    // drop, the last fitting one is cut char-wise) to the remaining
+    // budget.
+    let right_cells: usize = right.iter().map(|(_, len)| *len).sum();
+    let mut x = 0usize;
+    let mut rects: Vec<(StatusBlock, (usize, usize))> = Vec::new();
     let mut budget = width.saturating_sub(right_cells);
-    left = left
+    for (block, len) in left {
+        if budget == 0 {
+            break;
+        }
+        let shown = len.min(budget);
+        rects.push((block, (x, x + shown)));
+        x += shown;
+        budget -= shown;
+    }
+    let right_start = width.saturating_sub(right_cells);
+    let mut x = right_start;
+    for (block, len) in right {
+        // Right spans may themselves overflow a very narrow row; clamp
+        // so a hit-test never reports columns past the edge.
+        let end = (x + len).min(width);
+        rects.push((block, (x, end)));
+        x += len;
+    }
+    rects
+}
+
+/// Maps a point to the status-bar block rendered at it, using the same
+/// layout math as the widget's draw. `None` off the row or in the gap
+/// between the left and right runs.
+pub fn status_block_at(
+    app: &App,
+    info: &Option<SessionInfo>,
+    area: Rect,
+    x: u16,
+    y: u16,
+) -> Option<StatusBlock> {
+    if y != area.y {
+        return None;
+    }
+    let col = (x as usize).checked_sub(area.x as usize)?;
+    status_block_rects(app, info, area)
         .into_iter()
-        .filter_map(|span| {
-            if budget == 0 {
-                return None;
-            }
-            let len = cell_len(&span.content);
-            if len <= budget {
-                budget -= len;
-                Some(span)
+        .find(|(_, (start, end))| col >= *start && col < *end)
+        .map(|(block, _)| block)
+}
+
+/// The status bar as a first-class widget: draws on its own rect, and
+/// [`status_block_at`] hit-tests with the same geometry.
+pub struct StatusBar<'a> {
+    app: &'a App,
+    info: &'a Option<SessionInfo>,
+}
+
+impl<'a> StatusBar<'a> {
+    pub fn new(app: &'a App, info: &'a Option<SessionInfo>) -> Self {
+        Self { app, info }
+    }
+}
+
+impl Widget for &StatusBar<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let width = area.width as usize;
+        let cell_len = |s: &str| s.chars().count();
+        let mut left: Vec<Span> = Vec::new();
+        let mut right: Vec<Span> = Vec::new();
+        for seg in status_segments(self.app, self.info.as_ref()) {
+            let span = Span::styled(seg.text, seg.style);
+            if seg.right {
+                right.push(span);
             } else {
-                let cut: String = span.content.chars().take(budget).collect();
-                budget = 0;
-                Some(Span::styled(cut, span.style))
+                left.push(span);
             }
-        })
-        .collect();
-    let used = width.saturating_sub(right_cells) - budget;
-    let mut spans = left;
-    spans.push(Span::raw(
-        " ".repeat(width.saturating_sub(used + right_cells)),
-    ));
-    spans.extend(right);
-    frame.render_widget(Paragraph::new(Line::from(spans)), area);
+        }
+        // Truncate the left run to the space left of the right run: whole
+        // spans drop first; the last fitting span is cut char-wise so a
+        // one-cell overflow does not blank the whole state block.
+        let right_cells: usize = right.iter().map(|s| cell_len(&s.content)).sum();
+        let mut budget = width.saturating_sub(right_cells);
+        left = left
+            .into_iter()
+            .filter_map(|span| {
+                if budget == 0 {
+                    return None;
+                }
+                let len = cell_len(&span.content);
+                if len <= budget {
+                    budget -= len;
+                    Some(span)
+                } else {
+                    let cut: String = span.content.chars().take(budget).collect();
+                    budget = 0;
+                    Some(Span::styled(cut, span.style))
+                }
+            })
+            .collect();
+        let used = width.saturating_sub(right_cells) - budget;
+        let mut spans = left;
+        spans.push(Span::raw(
+            " ".repeat(width.saturating_sub(used + right_cells)),
+        ));
+        spans.extend(right);
+        Paragraph::new(Line::from(spans)).render(area, buf);
+    }
 }
 
 fn render_input(frame: &mut Frame, app: &App, area: Rect) {
@@ -1151,6 +1270,15 @@ fn declare_modal(ctx: &mut DeclareCtx<'_, App, Msg>) {
         .description(format!(
             "{title}\n\ny allow   n reject   (Enter on a button, or Esc)"
         ))
+        // The scope selector: click or arrows cycle once <-> always for
+        // this tool kind. Applies to whichever of Allow/Reject fires.
+        .action(
+            ChildId::Static("scope"),
+            ratcn::Cycle::new(["this time", "always for this tool"]).selection(
+                |app: &App| app.permission_scope,
+                Msg::PermissionScopeChanged,
+            ),
+        )
         .on_dismiss(|| Msg::PermissionAnswered(Answer::Cancel))
         .action(
             ChildId::Static("allow"),
