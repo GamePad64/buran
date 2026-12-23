@@ -235,6 +235,14 @@ impl SessionManager {
             .await
     }
 
+    /// Fork a stored session (copy-on-start): the hub spawns the child
+    /// with `--fork <source transcript id>`; the slot's session id is
+    /// the fork's own (the hub mints it), the source stays untouched.
+    pub async fn fork_session(&mut self, store_id: &str, cwd: PathBuf) -> anyhow::Result<()> {
+        self.start_slot(cwd, None, StartMode::Fork(store_id.to_string()))
+            .await
+    }
+
     /// Shared slot machinery for `start_session`/`load_session`: dial a
     /// transport, spawn the actor with the given first-request mode, and
     /// register the slot (`Error` row on an immediate rejection).

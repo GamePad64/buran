@@ -166,7 +166,22 @@ pub type BoxedAgentFuture<T> = Pin<Box<dyn Future<Output = T> + Send>>;
 /// `session/load` resurrection path: a new `buran serve --resume <id>`
 /// child whose fresh connection replays the transcript on load).
 /// Production wires `crate::agent::spawn_process`; tests install doubles.
-pub type SessionLoader = Arc<dyn Fn(String) -> BoxedAgentFuture<Result<(), String>> + Send + Sync>;
+pub type SessionLoader =
+    Arc<dyn Fn(String, LoadMode) -> BoxedAgentFuture<Result<(), String>> + Send + Sync>;
+
+/// How a `session/load` attaches: plain resume of the stored transcript,
+/// or a fork (copy-on-start — the loader spawns the child with
+/// `--fork <source store id>` on a NEW hub session id; the dispatcher
+/// returns that new id to the client as the load response's `sessionId`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadMode {
+    Resume,
+    /// Fork `source` (a hub id or transcript id, already resolved by the
+    /// dispatcher's normal target resolution).
+    Fork {
+        source: String,
+    },
+}
 
 /// The surface the mux needs from an agent connection. `agent::spawn_agent`
 /// produces a [`ProcessLink`]; tests use [`MockAgent`].
@@ -411,6 +426,15 @@ impl SessionMux {
     /// rides the PENDING_LINKS take-once slot plus the attach, which
     /// replaces the link idempotently.
     pub async fn load(&self, session_id: &str) -> Result<(), MuxError> {
+        self.load_with_mode(session_id, LoadMode::Resume).await
+    }
+
+    /// `load` with an explicit mode (the fork path). The mux keys the
+    /// session by the id the client sent; for [`LoadMode::Fork`] the
+    /// loader spawns a child on a NEW hub session id — the mux key here
+    /// IS that new id (the dispatcher mints it before calling), so the
+    /// response just echoes `session_id`.
+    pub async fn load_with_mode(&self, session_id: &str, mode: LoadMode) -> Result<(), MuxError> {
         let loader = self
             .loader
             .clone()
@@ -424,7 +448,7 @@ impl SessionMux {
         // Registry-backed sessions never had a mux core until now; the
         // loader is the authority on whether the id exists at all (the
         // hub's loader reads the registry entry and fails on a miss).
-        loader(session_id.to_string())
+        loader(session_id.to_string(), mode)
             .await
             .map_err(MuxError::Agent)?;
         // Spawn → attach: the new agent's update stream feeds the SAME
@@ -1128,10 +1152,12 @@ mod tests {
 
     /// The loader double: records the id (the resurrection assertion).
     fn loader_of(agent: Arc<LoadAgent>) -> SessionLoader {
-        Arc::new(move |session_id: String| {
-            agent.loaded.lock().unwrap().push(session_id.clone());
-            Box::pin(async move { Ok(()) })
-        })
+        Arc::new(
+            move |session_id: String, _mode: crate::session_mux::LoadMode| {
+                agent.loaded.lock().unwrap().push(session_id.clone());
+                Box::pin(async move { Ok(()) })
+            },
+        )
     }
     fn text_block(text: &str) -> ContentBlock {
         ContentBlock::Text(TextContent::new(text))

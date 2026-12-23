@@ -16,8 +16,9 @@ pub struct TuiOptions {
     /// means "latest". Opens as the focused tab.
     pub resume: Option<String>,
     /// Fork a stored session (copy-on-start) and resume the fork.
-    /// Conflicts with `--resume`. NOT supported over the hub v1 dialect
-    /// (documented loss: resumes the source, note in the transcript).
+    /// Conflicts with `--resume`. Rides `session/load { fork: true }`:
+    /// the hub spawns the child on a fresh transcript (the source stays
+    /// untouched) and the tab's session id is the fork's own.
     pub fork: Option<String>,
     /// Agent command to spawn (multi mode spawns the hub with it).
     pub agent: String,

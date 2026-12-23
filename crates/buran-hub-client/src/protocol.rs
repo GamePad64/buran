@@ -22,6 +22,10 @@ pub enum HubRequest {
     NewSession(SessionNewParams),
     LoadSession {
         session_id: String,
+        /// Fork (copy-on-start) instead of resume: the hub spawns the
+        /// child with `--fork <store_id>`, a NEW transcript id is minted
+        /// and returned as `sessionId`. `false` = plain resume.
+        fork: bool,
     },
     Prompt {
         session_id: String,
@@ -75,8 +79,8 @@ impl HubRequest {
                 "clientCapabilities": client_capabilities,
             }),
             HubRequest::NewSession(p) => serde_json::to_value(p).expect("params serialize"),
-            HubRequest::LoadSession { session_id } => {
-                serde_json::json!({ "sessionId": session_id })
+            HubRequest::LoadSession { session_id, fork } => {
+                serde_json::json!({ "sessionId": session_id, "fork": fork })
             }
             HubRequest::Prompt { session_id, blocks } => {
                 serde_json::json!({ "sessionId": session_id, "blocks": blocks })

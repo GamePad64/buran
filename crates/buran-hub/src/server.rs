@@ -64,11 +64,37 @@ fn set_mux_loader_slot(mux: Arc<crate::session_mux::SessionMux>) {
 fn take_mux_loader_slot() -> crate::session_mux::SessionMux {
     let arc = MUX_LOADER_SLOT
         .lock()
-        .expect("mux slot lock")
-        .as_ref()
         .expect("mux loader slot set at HubState::new")
-        .clone();
+        .clone()
+        .expect("mux loader slot set at HubState::new");
     (*arc).clone()
+}
+
+/// Resolves a fork SOURCE to a registry entry: a hub id reads the
+/// registry directly; a bare transcript id synthesizes the entry from
+/// the store head (the same store-fallback rule the resume loader
+/// follows, ADR 0020 — any session on disk is forkable).
+async fn resolve_fork_source(
+    registry: &RegistryHandle,
+    store_root: &std::path::Path,
+    source: &str,
+) -> Result<crate::registry::SessionEntry, String> {
+    if let Some(entry) = registry.get(source).await {
+        return Ok(entry);
+    }
+    let head = buran_core::store::Store::new(store_root)
+        .head(source)
+        .map_err(|_| format!("no registry entry or transcript for fork source '{source}'"))?;
+    Ok(crate::registry::SessionEntry {
+        id: source.to_string(),
+        store_id: Some(source.to_string()),
+        subagent_of: None,
+        cwd: head.cwd.to_string_lossy().into_owned(),
+        agent_bin: crate::server::default_agent_bin(),
+        state: crate::registry::SessionState::Dead {
+            reason: "fork source (store row)".to_string(),
+        },
+    })
 }
 
 /// Server state shared across connection tasks.
@@ -164,12 +190,62 @@ impl HubState {
         // to the mux itself), so the B1 inbound-request handlers get the
         // mux through this take-once slot, set right after `mux_arc`
         // exists below.
-        mux.set_loader(Arc::new(move |session_id: String| {
+        mux.set_loader(Arc::new(move |session_id: String, mode: crate::session_mux::LoadMode| {
             let registry = registry_for_load.clone();
             let delegator = Arc::clone(&delegator_for_load);
             let death_channel = death_channel.clone();
             let store_root = store_root_for_load.clone();
             Box::pin(async move {
+                // Fork: resolve the SOURCE (a hub id, or a bare transcript
+                // id from the store) to a registry entry first — the entry
+                // carries the source's cwd/agent_bin/store_id that the
+                // fork child inherits. The fork gets the `session_id`
+                // argument (the dispatcher-minted new hub id); the source
+                // entry itself is never opened for writing.
+                if let crate::session_mux::LoadMode::Fork { ref source } = mode {
+                    let source_entry = resolve_fork_source(&registry, &store_root, source).await?;
+                    let source_store_id = source_entry.store_id.clone().ok_or_else(|| {
+                        format!("fork source '{source}' has no recorded transcript id")
+                    })?;
+                    let mut fork_entry = source_entry;
+                    fork_entry.id = session_id.clone();
+                    fork_entry.state = crate::registry::SessionState::Dead {
+                        reason: "fork pending first spawn".to_string(),
+                    };
+                    // New child: `--fork <source store id>` mints a fresh
+                    // transcript with lineage on its head. The hub stamps
+                    // the child's `store_id` from the link below (the same
+                    // match as the resume path), and the registry entry
+                    // (`forked_from` rides the transcript head, the catalog
+                    // reads it from there) is recorded only on success.
+                    let spawned = crate::agent::spawn_process_fork(
+                        &fork_entry,
+                        Arc::clone(&delegator),
+                        fallback_for_load,
+                        None,
+                        Some(&source_store_id),
+                        take_mux_loader_slot(),
+                        Some(death_channel.clone()),
+                        None,
+                    )
+                    .await;
+                    match spawned {
+                        Ok(link) => {
+                            let mut stamped = fork_entry;
+                            stamped.store_id = Some(link.agent_session_id().to_string());
+                            registry.upsert(stamped).await;
+                            // Same PENDING_LINKS hand-off as the resume
+                            // path: `SessionMux::load_with_mode` attaches
+                            // after this closure returns.
+                            PENDING_LINKS
+                                .lock()
+                                .expect("pending links lock")
+                                .insert(session_id.clone(), link);
+                            Ok(())
+                        }
+                        Err(error) => Err(error.to_string()),
+                    }
+                } else {
                 // Any session on disk is loadable (ADR 0020): a transcript
                 // id with no registry entry synthesizes one from the store
                 // head and takes the normal resurrect path. Hub ids still
@@ -271,6 +347,7 @@ impl HubState {
                         Ok(())
                     }
                     Err(error) => Err(error.to_string()),
+                }
                 }
             })
         }));
@@ -1141,24 +1218,44 @@ async fn dispatch(
                 .and_then(|s| s.as_str())
                 .unwrap_or_default()
                 .to_string();
+            let fork = params
+                .get("fork")
+                .and_then(|f| f.as_bool())
+                .unwrap_or(false);
             let client_label = conn.lock().await.client_label.clone();
+            // Fork: the load targets a NEW hub session id (the child
+            // mints a fresh transcript via `--fork`); the client-sent id
+            // is only the fork SOURCE. The mux keys the live link under
+            // the new id, and that id is what the response returns —
+            // subsequent prompts/cancels must address the fork, not the
+            // source (which stays untouched, resumable as before).
+            let (load_id, mode) = if fork {
+                (
+                    mint_session_id(&conn).await,
+                    crate::session_mux::LoadMode::Fork {
+                        source: session_id.clone(),
+                    },
+                )
+            } else {
+                (session_id.clone(), crate::session_mux::LoadMode::Resume)
+            };
             // The mux answers; the hub's own registry copy mirrors the
             // outcome (Dead → Live) for `_buran/hubListSessions`.
-            match state.mux.load(&session_id).await {
+            match state.mux.load_with_mode(&load_id, mode).await {
                 Ok(()) => {
                     // The loader's connection owns the load response and
                     // must receive the agent's replayed `session/update`
                     // notifications (Task 13): the replay fan-out rides
                     // the same subscription every live turn uses.
                     if let Some(client) = state.mux.client(&client_label).await {
-                        state.mux.subscribe(&session_id, client).await;
+                        state.mux.subscribe(&load_id, client).await;
                     }
-                    if let Some(entry) = state.registry.get(&session_id).await {
+                    if let Some(entry) = state.registry.get(&load_id).await {
                         let mut entry = entry;
                         entry.state = SessionState::Live;
                         state.registry.upsert(entry).await;
                     }
-                    Ok(serde_json::json!({ "sessionId": session_id, "restored": true }))
+                    Ok(serde_json::json!({ "sessionId": load_id, "restored": true }))
                 }
                 Err(crate::session_mux::MuxError::Busy) => {
                     Err("session is busy with another turn".to_string())

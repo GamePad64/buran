@@ -143,6 +143,9 @@ pub enum ClientEvent {
     /// Context window usage after a completed turn (the agent's
     /// `UsageUpdate`): tokens in context and window size.
     Usage { used: u64, size: u64 },
+    /// The agent's slash-command registry (an `available_commands_update`
+    /// announcement): replaces the menu's rows wholesale.
+    Commands(Vec<crate::ui::CommandRow>),
 }
 
 /// One row of the hub's session catalog (a `_buran/hubListSessions` entry).
@@ -213,9 +216,28 @@ fn update_to_events(update: &HubUpdate, reply_tx: &ReplySink) -> Vec<ClientEvent
                     }
                 }
                 Some("available_commands_update") => {
-                    // The hub dialect carries no typed command registry;
-                    // the slash menu simply stays empty (an older-agent
-                    // no-menu outcome, unchanged UX).
+                    // The agent's command registry (ADR 0006): rows feed the
+                    // slash menu. Rows without a name are skipped — the menu
+                    // filters by name prefix.
+                    if let Some(commands) = inner.get("commands").and_then(|c| c.as_array()) {
+                        let rows: Vec<crate::ui::CommandRow> = commands
+                            .iter()
+                            .filter_map(|c| {
+                                let name = c.get("name")?.as_str()?;
+                                Some(crate::ui::CommandRow {
+                                    name: name.to_string(),
+                                    description: c
+                                        .get("description")
+                                        .and_then(|d| d.as_str())
+                                        .unwrap_or_default()
+                                        .to_string(),
+                                })
+                            })
+                            .collect();
+                        if !rows.is_empty() {
+                            out.push(ClientEvent::Commands(rows));
+                        }
+                    }
                 }
                 Some("tool_call") => {
                     let title = inner
@@ -318,20 +340,16 @@ impl AcpClient {
     /// locator precedence (explicit > `BURAN_HUB_SOCKET` > state record >
     /// systemd > private spawn).
     ///
-    /// FORK IS NOT SUPPORTED over the hub v1 dialect: `HubRequest` has no
-    /// fork parameter on `session/load` (the wire shape is
-    /// `{sessionId}` only), and inventing a hub extension here would be a
-    /// unilateral protocol change. A `fork` request therefore falls back
-    /// to resuming the source id, and `spawn` returns that loss in the
-    /// error-channel note the caller can surface.
+    /// FORK rides the hub protocol's `session/load { sessionId, fork }`:
+    /// the hub spawns the child with `--fork <source transcript id>`, the
+    /// child mints a NEW transcript, and the load response's `sessionId`
+    /// is the fork's hub id — this client switches to it for every
+    /// subsequent request. The returned note is `None` (no loss anymore).
     pub async fn spawn(
         hub: Option<&std::path::Path>,
         resume: Option<String>,
         fork: Option<String>,
     ) -> anyhow::Result<(Self, Option<String>)> {
-        if fork.is_some() {
-            // Documented loss (see doc comment): resume instead of fork.
-        }
         let (mut conn, provenance) = locator::locate(hub)
             .await
             .map_err(|e| anyhow::anyhow!("hub locate failed: {e}"))?;
@@ -366,8 +384,24 @@ impl AcpClient {
             }
             (_, Some(target)) => {
                 let resolved = resolve_target(&mut *conn_arc.lock().await, target).await?;
-                attach(&mut *conn_arc.lock().await, &resolved).await?;
-                resolved
+                // Fork: the hub mints a NEW hub session id for the child;
+                // the response's `sessionId` is the id this client talks
+                // to from now on (the source stays untouched/resumable).
+                let response = conn_arc
+                    .lock()
+                    .await
+                    .send(HubRequest::LoadSession {
+                        session_id: resolved.clone(),
+                        fork: true,
+                    })
+                    .await
+                    .map_err(|e| {
+                        anyhow::anyhow!("session/load (fork) failed for '{resolved}': {e}")
+                    })?;
+                response["sessionId"]
+                    .as_str()
+                    .ok_or_else(|| anyhow::anyhow!("fork response missing sessionId"))?
+                    .to_string()
             }
             (None, None) => {
                 let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
@@ -394,7 +428,7 @@ impl AcpClient {
                 events: tokio::sync::Mutex::new(event_rx),
                 _provenance: Some(provenance),
             },
-            fork.map(|_| "hub protocol v1 has no fork parameter; resumed instead".to_string()),
+            None,
         ))
     }
 
@@ -484,11 +518,11 @@ impl AcpClient {
     }
 }
 
-/// `session/load` on the hub connection. `HubRequest::LoadSession` takes
-/// a bare session id (no fork parameter exists in v1 — see `spawn`).
+/// `session/load` (plain resume) on the hub connection.
 async fn attach(conn: &mut LocatedConnection, id: &str) -> anyhow::Result<()> {
     conn.send(HubRequest::LoadSession {
         session_id: id.to_string(),
+        fork: false,
     })
     .await
     .map_err(|e| anyhow::anyhow!("session/load failed for '{id}': {e}"))?;
@@ -773,6 +807,34 @@ mod tests {
             resolve_outcome(&serde_json::json!({ "options": [] }), Answer::Allow),
             serde_json::json!({"kind": "cancel"})
         );
+    }
+
+    #[test]
+    fn available_commands_update_becomes_a_commands_event() {
+        // The agent announces its command registry on newSession (ADR 0006);
+        // the client must surface it or the slash menu never opens.
+        let (reply_tx, _reply_rx) = reply_sink();
+        let update = HubUpdate {
+            session_id: "s1".into(),
+            payload: serde_json::json!({
+                "method": "session/update",
+                "params": {"sessionId": "s1", "update": {
+                    "sessionUpdate": "available_commands_update",
+                    "commands": [
+                        {"name": "compact", "description": "Summarize the session"},
+                        {"name": "skills", "description": "List skills"}
+                    ]
+                }}
+            }),
+        };
+        let events = update_to_events(&update, &reply_tx);
+        assert_eq!(events.len(), 1);
+        let ClientEvent::Commands(rows) = &events[0] else {
+            panic!("expected Commands");
+        };
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].name, "compact");
+        assert_eq!(rows[0].description, "Summarize the session");
     }
 
     #[test]

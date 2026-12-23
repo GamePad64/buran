@@ -63,11 +63,15 @@ pub enum ActorEvent {
 /// What the actor's FIRST request is: `session/new { cwd }` for a fresh
 /// session, `session/load { sessionId }` for a resume (the hub then
 /// replays prior turns as `UserMessageChunk` notifications on the same
-/// stream — `emit_client_event` already maps those to `UserText`).
+/// stream — `emit_client_event` already maps those to `UserText`), or
+/// `session/load { sessionId, fork: true }` for a fork: the hub spawns
+/// the child on a new transcript and the response's `sessionId` is the
+/// fork's id (the replay arrives as assistant text, same stream).
 #[derive(Debug, Clone)]
 pub enum StartMode {
     New,
     Load(String),
+    Fork(String),
 }
 
 /// A handle to one running session actor.
@@ -117,6 +121,24 @@ impl SessionHandle {
                     // echo: the requested id IS the session id then.
                     .unwrap_or(id)
                     .to_string()
+            }
+            StartMode::Fork(id) => {
+                let response = transport
+                    .request(
+                        "session/load",
+                        serde_json::json!({ "sessionId": id, "fork": true }),
+                    )
+                    .await?;
+                // The fork's id is NOT the requested id: the hub minted a
+                // new hub session for the child, and a missing echo here
+                // is a protocol violation (an older hub would have
+                // resumed the source) — fail loudly rather than prompt
+                // the source under a fork heading.
+                response
+                    .get("sessionId")
+                    .and_then(|v| v.as_str())
+                    .map(String::from)
+                    .ok_or_else(|| anyhow::anyhow!("fork response missing sessionId"))?
             }
         };
         events

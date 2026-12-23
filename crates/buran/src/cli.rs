@@ -236,8 +236,9 @@ pub struct TuiArgs {
     )]
     pub resume: Option<String>,
     /// Fork a stored session (copy-on-start) and resume the fork.
-    /// Conflicts with `--resume`. NOT supported over the hub v1 dialect
-    /// (documented loss: resumes the source, note in the transcript).
+    /// Conflicts with `--resume`. Under the hub (the TUI path) rides
+    /// `session/load { fork: true }`; in stdio mode the fork is created
+    /// pre-flight and the ACP client loads the new id via `session/load`.
     #[arg(long, conflicts_with = "resume")]
     pub fork: Option<String>,
     /// Agent command to spawn (multi mode spawns the hub with it).

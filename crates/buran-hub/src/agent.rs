@@ -118,9 +118,24 @@ pub fn agent_args(
     resume: Option<&str>,
     subagent_of: Option<&str>,
 ) -> Vec<String> {
+    agent_args_with_fork(_cwd, resume, None, subagent_of)
+}
+
+/// `agent_args` with a fork target (`--fork <source id>`; conflicts with
+/// `--resume` at the CLI level, so the pair is never both-`Some`).
+pub fn agent_args_with_fork(
+    _cwd: &std::path::Path,
+    resume: Option<&str>,
+    fork: Option<&str>,
+    subagent_of: Option<&str>,
+) -> Vec<String> {
     let mut args = Vec::new();
     if let Some(id) = resume {
         args.push("--resume".into());
+        args.push(id.to_string());
+    }
+    if let Some(id) = fork {
+        args.push("--fork".into());
         args.push(id.to_string());
     }
     // Subagent lineage (final-fix C1): the CHILD writes its own
@@ -157,11 +172,41 @@ pub async fn spawn_agent(
     hub_session_id: Option<String>,
     subagent_of: Option<&str>,
 ) -> Result<AgentProcess, AgentError> {
+    spawn_agent_with_fork(
+        cwd,
+        resume,
+        None,
+        agent_bin,
+        delegator,
+        bundled_fs_fallback,
+        mux,
+        hub_session_id,
+        subagent_of,
+    )
+    .await
+}
+
+/// `spawn_agent` with a fork target: the child runs `--fork <source id>`
+/// and mints a fresh transcript with lineage (the source file is never
+/// opened for writing).
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_agent_with_fork(
+    cwd: &std::path::Path,
+    resume: Option<&str>,
+    fork: Option<&str>,
+    agent_bin: &str,
+    delegator: Arc<crate::capabilities::Delegator>,
+    bundled_fs_fallback: bool,
+    mux: Option<SessionMux>,
+    hub_session_id: Option<String>,
+    subagent_of: Option<&str>,
+) -> Result<AgentProcess, AgentError> {
     // Own everything the parked connection task captures: the task
     // outlives this call's borrows (`'static` spawn requirement).
     let cwd = cwd.to_path_buf();
     let agent_bin = agent_bin.to_string();
     let resume = resume.map(str::to_string);
+    let fork = fork.map(str::to_string);
     // Snapshot the advertisement decisions before spawning: the spawned
     // task is 'static and cannot borrow the caller's delegator.
     let advertised = if bundled_fs_fallback && !delegator.has_fs_delegate() {
@@ -211,7 +256,12 @@ pub async fn spawn_agent(
             source: Box::new(source),
         })?
         .into_config()
-        .args(agent_args(&cwd, resume.as_deref(), subagent_of));
+        .args(agent_args_with_fork(
+            &cwd,
+            resume.as_deref(),
+            fork.as_deref(),
+            subagent_of,
+        ));
     if let Some(hub_id) = &hub_session_env {
         agent_config = agent_config.env("BURAN_SESSION_ID", hub_id);
     }
@@ -445,10 +495,39 @@ pub async fn spawn_process_with(
     // filters the subagents entry from its config (depth <= 2).
     subagent_of: Option<&str>,
 ) -> Result<std::sync::Arc<ProcessLink>, AgentError> {
+    spawn_process_fork(
+        entry,
+        delegator,
+        bundled_fs_fallback,
+        resume,
+        None,
+        mux,
+        death,
+        subagent_of,
+    )
+    .await
+}
+
+/// `spawn_process_with` with a fork target: the child runs
+/// `--fork <source id>` and mints a fresh transcript (the `entry.id`
+/// must already be the fork's OWN hub session id; `fork` is the source
+/// transcript id).
+#[allow(clippy::too_many_arguments)]
+pub async fn spawn_process_fork(
+    entry: &crate::registry::SessionEntry,
+    delegator: Arc<crate::capabilities::Delegator>,
+    bundled_fs_fallback: bool,
+    resume: Option<&str>,
+    fork: Option<&str>,
+    mux: SessionMux,
+    death: Option<tokio::sync::broadcast::Sender<String>>,
+    subagent_of: Option<&str>,
+) -> Result<std::sync::Arc<ProcessLink>, AgentError> {
     let cwd = std::path::PathBuf::from(&entry.cwd);
-    let process = spawn_agent(
+    let process = spawn_agent_with_fork(
         &cwd,
         resume,
+        fork,
         &entry.agent_bin,
         Arc::clone(&delegator),
         bundled_fs_fallback,

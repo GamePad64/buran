@@ -106,6 +106,10 @@ fn hub_request(method: &str, params: Value) -> buran_hub_client::protocol::HubRe
                 .and_then(|s| s.as_str())
                 .unwrap_or_default()
                 .to_string(),
+            fork: params
+                .get("fork")
+                .and_then(|f| f.as_bool())
+                .unwrap_or(false),
         },
         "session/prompt" => HubRequest::Prompt {
             session_id: params

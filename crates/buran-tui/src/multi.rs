@@ -178,10 +178,10 @@ pub async fn run_multi(
     // Startup resume (Task 4): `--resume`/`--fork` open the stored
     // conversation as the focused tab. Resolve over a throwaway locator
     // connection (an explicit `--hub` socket, else the locator
-    // precedence); the slot's own actor then does the real `session/load`
-    // on its per-session connection. Fork is a documented loss over the
-    // hub v1 dialect (no fork parameter on `session/load`): resume the
-    // source, note it in the transcript.
+    // precedence); the slot's own actor then does the real
+    // `session/load` (fork = `{ sessionId, fork: true }` — the hub
+    // spawns the child on a fresh transcript and the slot's session id
+    // is the fork's own) on its per-session connection.
     if options.resume.is_some() || options.fork.is_some() {
         let target = options
             .resume
@@ -197,25 +197,21 @@ pub async fn run_multi(
             .await
             .unwrap_or_else(|| id.clone());
         drop(conn);
-        manager.load_session(&id, cwd.clone()).await?;
+        if options.fork.is_some() {
+            manager.fork_session(&id, cwd.clone()).await?;
+        } else {
+            manager.load_session(&id, cwd.clone()).await?;
+        }
         manager.set_focused(Some(0));
         manager.rename(0, title);
-        // Drain the load replay BEFORE the fork note, so the loss note
-        // reads after the history, not interleaved above it. Bounded:
-        // the replay is a handful of notifications on the slot's stream.
+        // Drain the load replay BEFORE the first draw, so the history
+        // reads whole rather than trickling in. Bounded: the replay is a
+        // handful of notifications on the slot's stream.
         for _ in 0..50 {
             match tokio::time::timeout(Duration::from_millis(100), manager.poll_event()).await {
                 Ok(Some(_)) => continue,
                 _ => break,
             }
-        }
-        if options.fork.is_some()
-            && let Some(view) = manager.slot_view_mut(0)
-        {
-            view.append_assistant(
-                "\n[fork unavailable: fork is not supported over the hub v1 dialect; \
-                 resumed the source]",
-            );
         }
     }
 
@@ -482,45 +478,56 @@ fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> Mu
         }
     }
     match app.screen {
-        Screen::Overview => match key.code {
-            KeyCode::Char('q') | KeyCode::F(10) => MultiStep::Quit,
-            KeyCode::Char('n') => {
-                app.new_overlay = Some(NewOverlay::new(
-                    std::env::current_dir().unwrap_or_else(|_| ".".into()),
-                ));
-                MultiStep::Continue
+        Screen::Overview => {
+            // Ctrl+C / Ctrl+D / Esc quit from Overview too: muscle memory
+            // from every other TUI expects an easy exit; `q`/F10 stay.
+            let ctrl = key
+                .modifiers
+                .contains(ratatui::crossterm::event::KeyModifiers::CONTROL);
+            if (ctrl && (key.code == KeyCode::Char('c') || key.code == KeyCode::Char('d')))
+                || key.code == KeyCode::Esc
+            {
+                return MultiStep::Quit;
             }
-            KeyCode::Char('r') => {
-                if let Some(i) = cursor_session_index(app, manager) {
-                    let title = manager
-                        .entries()
-                        .get(i)
-                        .and_then(|e| e.title.clone())
-                        .unwrap_or_else(String::new);
-                    app.rename_input = Some(RenameInput::new(i, &title));
+            match key.code {
+                KeyCode::Char('n') => {
+                    app.new_overlay = Some(NewOverlay::new(
+                        std::env::current_dir().unwrap_or_else(|_| ".".into()),
+                    ));
+                    MultiStep::Continue
                 }
-                MultiStep::Continue
-            }
-            KeyCode::Char('d') | KeyCode::Delete => {
-                if let Some(i) = cursor_session_index(app, manager) {
-                    app.confirm_kill = Some(ConfirmKill::new(i));
+                KeyCode::Char('r') => {
+                    if let Some(i) = cursor_session_index(app, manager) {
+                        let title = manager
+                            .entries()
+                            .get(i)
+                            .and_then(|e| e.title.clone())
+                            .unwrap_or_else(String::new);
+                        app.rename_input = Some(RenameInput::new(i, &title));
+                    }
+                    MultiStep::Continue
                 }
-                MultiStep::Continue
+                KeyCode::Char('d') | KeyCode::Delete => {
+                    if let Some(i) = cursor_session_index(app, manager) {
+                        app.confirm_kill = Some(ConfirmKill::new(i));
+                    }
+                    MultiStep::Continue
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.cursor = (app.cursor + 1).min(cursor_max(app, manager));
+                    MultiStep::Continue
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.cursor = app.cursor.saturating_sub(1);
+                    MultiStep::Continue
+                }
+                KeyCode::Char(' ') | KeyCode::Enter => {
+                    toggle_or_enter(app, manager);
+                    MultiStep::Continue
+                }
+                _ => MultiStep::Continue,
             }
-            KeyCode::Down | KeyCode::Char('j') => {
-                app.cursor = (app.cursor + 1).min(cursor_max(app, manager));
-                MultiStep::Continue
-            }
-            KeyCode::Up | KeyCode::Char('k') => {
-                app.cursor = app.cursor.saturating_sub(1);
-                MultiStep::Continue
-            }
-            KeyCode::Char(' ') | KeyCode::Enter => {
-                toggle_or_enter(app, manager);
-                MultiStep::Continue
-            }
-            _ => MultiStep::Continue,
-        },
+        }
         // Session keys never reach here: the loop handles Screen::Session
         // inline (the rich view owns that keyboard). This arm is
         // Overview-only.

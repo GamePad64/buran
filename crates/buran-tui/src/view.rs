@@ -38,6 +38,13 @@ pub fn apply_client_event(app: &mut App, evt: ClientEvent) {
             info.context_used = Some(used);
             info.context_size = size;
         }
+        // The command registry: replaces the menu rows wholesale. An open
+        // menu closes — its rows may no longer exist.
+        ClientEvent::Commands(rows) => {
+            app.commands = rows;
+            app.menu_selected = None;
+            app.menu_focus = None;
+        }
     }
 }
 
