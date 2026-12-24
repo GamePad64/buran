@@ -79,6 +79,17 @@ pub fn layout_overview(
 /// One stored-session row of the hub catalog: (id, cwd, title, archived).
 pub type CatalogRow<'a> = (&'a str, &'a str, Option<&'a str>, bool);
 
+/// Namespaces a catalog group's cwd into a collapsed-set/list value that
+/// can never collide with a live-slot project header: the section key is
+/// a `\u{0}`-prefixed pseudo-cwd, so prefixing keeps the same guarantee
+/// for group headers (a `\u{0}` second byte cannot appear in a real
+/// absolute path).
+pub fn catalog_group_key(cwd: &std::path::Path) -> PathBuf {
+    let mut key = std::ffi::OsString::from(CATALOG_SECTION_KEY);
+    key.push(cwd.as_os_str());
+    PathBuf::from(key)
+}
+
 /// `layout_overview` plus the stored-sessions section appended below the
 /// live groups. Catalog rows group by cwd like live slots (the section
 /// header carries the total count; per-cwd headers are group headers).
@@ -142,7 +153,15 @@ pub fn layout_overview_with_catalog(
         for (cwd, indexes) in catalog_groups {
             rows.push(OverviewRow {
                 kind: RowKind::Project {
-                    cwd: cwd.clone(),
+                    // Namespace the value under the catalog section: a
+                    // catalog group and a live-slot group sharing one cwd
+                    // must not collide — ratcn asserts list values unique
+                    // and a duplicate Project(cwd) PANICS the render loop
+                    // (the "stuck on Starting" crash of Dec 2026). The
+                    // collapsed-set key is namespaced the same way, so the
+                    // catalog section collapses independently of the live
+                    // group with the same cwd.
+                    cwd: catalog_group_key(&cwd),
                     expanded: true,
                 },
                 label: project_label(&cwd),
@@ -419,190 +438,5 @@ mod bar_tests {
                 other => panic!("expected an emitted selection, got {other:?}"),
             };
         assert_eq!(msg, BarMsg::Selected(1));
-    }
-}
-
-// --- ratcn overview list ----------------------------------------------------
-//
-// The Overview list is a ratcn `List` in its own tiny Ratcn surface: the
-// runtime owns the cursor (value-keyed, so collapsing a group never
-// slides the selection onto a different row), the scroll window, and the
-// hover/click semantics. The hand-rolled `OverviewList` widget above and
-// `row_index_at` stay only for the plain render path the tests use.
-
-/// One row's identity in the ratcn list, mirroring [`RowKind`]. Values
-/// must be unique and stable across redraws — collapsing a group removes
-/// rows, and a value-keyed cursor stays on the session rather than
-/// sliding onto whatever took its position.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum RowValue {
-    /// A project header (cwd group or the catalog section pseudo-cwd).
-    Project(PathBuf),
-    /// A live session slot: the manager's entry index.
-    Session(usize),
-    /// A stored-session row from the hub catalog: its session id.
-    Catalog(String),
-}
-
-/// App state for the list's Ratcn engine.
-#[derive(Debug, Clone)]
-pub struct OverviewListState {
-    /// The rows currently visible (already collapse-filtered).
-    pub items: Vec<(RowValue, String)>,
-    /// The cursor row.
-    pub focused: Option<RowValue>,
-}
-
-/// Messages the list emits.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum OverviewListMsg {
-    /// The cursor moved (keys, wheel, runtime auto-resolution).
-    Focused(Option<RowValue>),
-    /// A row was committed (Enter/Space/click).
-    Activated(RowValue),
-}
-
-/// Declares the list into a Ratcn engine. Public for the tests.
-pub fn declare_overview_list(
-    ctx: &mut ratcn::runtime::DeclareCtx<'_, OverviewListState, OverviewListMsg>,
-) {
-    let items: Vec<ratcn::ListItem<RowValue>> = ctx
-        .state()
-        .items
-        .iter()
-        .map(|(v, label)| ratcn::ListItem::new(v.clone(), label.clone()))
-        .collect();
-    let focused = ctx.state().focused.clone();
-    let focused_for_selection = focused.clone();
-    ctx.component(
-        ratcn::runtime::ChildId::Static("sessions"),
-        ratcn::List::new(items)
-            .item_focus(
-                move |_| focused.clone(),
-                |v, _| OverviewListMsg::Focused(Some(v)),
-            )
-            .selection(
-                move |_| focused_for_selection.clone(),
-                OverviewListMsg::Activated,
-            ),
-        ctx.area(),
-    );
-}
-
-/// Declares and paints the list into `buf` over `area`.
-pub fn render_overview_list_into(
-    engine: &mut ratcn::runtime::Ratcn<OverviewListState, OverviewListMsg>,
-    buf: &mut ratatui::buffer::Buffer,
-    area: Rect,
-    state: &OverviewListState,
-    theme: &ratcn::Theme,
-) {
-    engine.render_into(buf, area, state, theme, declare_overview_list);
-}
-
-#[cfg(test)]
-mod overview_list_tests {
-    use super::*;
-    use ratcn::runtime::EventResult;
-
-    fn state() -> OverviewListState {
-        OverviewListState {
-            items: vec![
-                (RowValue::Project("/w".into()), "w  (/w)".into()),
-                (RowValue::Session(0), "alpha".into()),
-                (RowValue::Session(1), "beta".into()),
-            ],
-            focused: Some(RowValue::Session(0)),
-        }
-    }
-
-    fn render(
-        state: &OverviewListState,
-        w: u16,
-        h: u16,
-    ) -> (
-        ratcn::runtime::Ratcn<OverviewListState, OverviewListMsg>,
-        String,
-    ) {
-        let area = Rect::new(0, 0, w, h);
-        let mut buf = ratatui::buffer::Buffer::empty(area);
-        let mut engine = ratcn::runtime::Ratcn::new();
-        render_overview_list_into(
-            &mut engine,
-            &mut buf,
-            area,
-            state,
-            &ratcn::Theme::default_dark(),
-        );
-        let text: String = (0..h)
-            .map(|y| {
-                (0..w)
-                    .map(|x| {
-                        buf.cell((x, y))
-                            .map(|c| c.symbol().to_string())
-                            .unwrap_or_else(|| " ".into())
-                    })
-                    .collect::<String>()
-                    + "\n"
-            })
-            .collect();
-        (engine, text)
-    }
-
-    #[test]
-    fn list_renders_rows() {
-        let (_, text) = render(&state(), 60, 8);
-        assert!(text.contains("alpha"), "{text}");
-        assert!(text.contains("beta"), "{text}");
-        assert!(text.contains("w"), "{text}");
-    }
-
-    #[test]
-    fn click_on_a_row_activates_it() {
-        let (mut engine, text) = render(&state(), 60, 8);
-        // Find the beta row (third line) and click it.
-        let beta_line = text
-            .lines()
-            .position(|l| l.contains("beta"))
-            .expect("beta row") as u16;
-        let click = |kind| {
-            ratcn::runtime::Event::from(ratcn::runtime::MouseEvent::from(
-                ratatui::crossterm::event::MouseEvent {
-                    kind,
-                    column: 10,
-                    row: beta_line,
-                    modifiers: ratatui::crossterm::event::KeyModifiers::empty(),
-                },
-            ))
-        };
-        use ratatui::crossterm::event::MouseButton as B;
-        use ratatui::crossterm::event::MouseEventKind as K;
-        let st = state();
-        let _ = engine.handle_event(click(K::Down(B::Left)), &st);
-        let msg = match engine.handle_event(click(K::Up(B::Left)), &st) {
-            EventResult::Emit(m) => m,
-            other => panic!("expected activation, got {other:?}"),
-        };
-        assert_eq!(msg, OverviewListMsg::Activated(RowValue::Session(1)));
-    }
-
-    #[test]
-    fn down_arrow_moves_the_cursor() {
-        let (mut engine, _) = render(&state(), 60, 8);
-        let key = |code| {
-            ratcn::runtime::Event::try_from(ratatui::crossterm::event::Event::Key(
-                ratatui::crossterm::event::KeyEvent::new(
-                    code,
-                    ratatui::crossterm::event::KeyModifiers::empty(),
-                ),
-            ))
-            .expect("press converts")
-        };
-        let msg = match engine.handle_event(key(ratatui::crossterm::event::KeyCode::Down), &state())
-        {
-            EventResult::Emit(m) => m,
-            other => panic!("expected a focus move, got {other:?}"),
-        };
-        assert_eq!(msg, OverviewListMsg::Focused(Some(RowValue::Session(1))));
     }
 }

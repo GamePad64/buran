@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 use crate::hub::HubProcess;
 use crate::manager::SessionManager;
 use crate::overview::{
-    OverviewRow, RowKind, TabBar, TabInfo, TabKind, layout_overview_with_catalog,
+    OverviewRow, RowKind, TabBar, TabInfo, TabKind, layout_overview_with_catalog, render_overview,
 };
 use crate::ui::{self, App, Msg};
 use ratcn::runtime::Ratcn;
@@ -45,10 +45,8 @@ enum MultiStep {
 /// interactive at a time, so it borrows the runtime while focused.
 struct MultiApp {
     screen: Screen,
-    /// The Overview list's ratcn state: value-keyed cursor over rows.
-    /// Collapsing a group removes rows without sliding the cursor onto a
-    /// different session — the failure mode of the old positional index.
-    overview: crate::overview::OverviewListState,
+    /// The Overview list cursor: an index into the frame's rows.
+    cursor: usize,
     collapsed: HashSet<PathBuf>,
     /// The ratcn Dialog overlay surface (new session / kill / rename):
     /// drafts live here, the engine renders and routes, the loop turns
@@ -142,10 +140,7 @@ pub async fn run_multi(
     };
     let mut app = MultiApp {
         screen: Screen::Overview,
-        overview: crate::overview::OverviewListState {
-            items: Vec::new(),
-            focused: None,
-        },
+        cursor: 0,
         collapsed: HashSet::new(),
         overlay: crate::overlay::OverlayState::default(),
         pending_start: None,
@@ -162,10 +157,6 @@ pub async fn run_multi(
     let mut bar_engine: ratcn::runtime::Ratcn<crate::overview::BarState, crate::overview::BarMsg> =
         ratcn::runtime::Ratcn::new();
     let mut overlay_engine = crate::overlay::OverlayState::engine();
-    let mut list_engine: ratcn::runtime::Ratcn<
-        crate::overview::OverviewListState,
-        crate::overview::OverviewListMsg,
-    > = ratcn::runtime::Ratcn::new();
     let (key_tx, mut key_rx) = mpsc::channel::<Event>(32);
     spawn_key_reader(key_tx);
     let cwd = std::env::current_dir().unwrap_or_else(|_| ".".into());
@@ -316,14 +307,6 @@ pub async fn run_multi(
             bar: tab_bar.clone(),
             selected: active,
         };
-        // Mirror the frame's rows into the ratcn list state: values are
-        // stable (cwd / session index / catalog id), so the value-keyed
-        // cursor survives collapsing, kills, and catalog reloads.
-        app.overview.items = rows
-            .iter()
-            .map(|row| (row_value(&row.kind, row.label.clone()), row.label.clone()))
-            .collect();
-
         let mut layout = ui::DrawLayout::default();
         // The Overview body rect, reported by the LAST draw — the mouse
         // handler maps screen rows through it (DrawLayout's role, for
@@ -349,13 +332,7 @@ pub async fn run_multi(
                 );
                 match app.screen {
                     Screen::Overview => {
-                        crate::overview::render_overview_list_into(
-                            &mut list_engine,
-                            frame.buffer_mut(),
-                            body,
-                            &app.overview,
-                            theme,
-                        );
+                        render_overview(frame, body, &rows, app.cursor, &cwd.to_string_lossy())
                     }
                     Screen::Session(i) => {
                         layout =
@@ -510,7 +487,7 @@ pub async fn run_multi(
                             step
                         }
                     } else {
-                        on_key(&mut app, &mut manager, &mut list_engine, key)
+                        on_key(&mut app, &mut manager, key)
                     }
                 }
                 // Mouse: wheel scroll and scrollbar drag on the focused
@@ -578,35 +555,26 @@ pub async fn run_multi(
                                 }
                             }
                         } else {
-                        // Hover and clicks route through the list's Ratcn
-                        // engine: the runtime hit-tests against the same
-                        // tree it painted, so no hand-rolled geometry.
-                        let rt_event =
-                            ratcn::runtime::Event::from(ratcn::runtime::MouseEvent::from(mouse));
-                        let result = list_engine.handle_event(rt_event, &app.overview);
-                        match result {
-                            ratcn::runtime::EventResult::Emit(
-                                crate::overview::OverviewListMsg::Activated(_),
-                            )
-                            | ratcn::runtime::EventResult::Emit(
-                                crate::overview::OverviewListMsg::Focused(Some(_)),
-                            ) => {
-                                if let ratcn::runtime::EventResult::Emit(
-                                    crate::overview::OverviewListMsg::Activated(_),
-                                ) = result
-                                {
-                                    toggle_or_enter(&mut app, &mut manager);
-                                } else if let ratcn::runtime::EventResult::Emit(
-                                    crate::overview::OverviewListMsg::Focused(v),
-                                ) = result
-                                {
-                                    app.overview.focused = v;
+                        // Hover moves the cursor onto the hovered row; a
+                        // click activates it (the keymap's Enter). The row
+                        // index comes from the body rect the LAST draw
+                        // reported — never re-derived geometry.
+                        if let Some(i) = crate::overview::row_index_at(
+                            overview_body,
+                            &rows,
+                            app.cursor,
+                            mouse.row,
+                        ) {
+                            match mouse.kind {
+                                ratatui::crossterm::event::MouseEventKind::Moved => {
+                                    app.cursor = i
                                 }
+                                ratatui::crossterm::event::MouseEventKind::Down(_) => {
+                                    app.cursor = i;
+                                    toggle_or_enter(&mut app, &mut manager);
+                                }
+                                _ => {}
                             }
-                            ratcn::runtime::EventResult::Emit(
-                                crate::overview::OverviewListMsg::Focused(None),
-                            ) => {}
-                            _ => {}
                         }
                         }
                     }
@@ -712,16 +680,7 @@ fn apply_overlay(
 
 /// Keymap: Overview navigation; Enter into a session; Esc/F2 back;
 /// q/F10 quit; n/r/k manage the cursor's session.
-#[allow(clippy::too_many_arguments)]
-fn on_key(
-    app: &mut MultiApp,
-    manager: &mut SessionManager,
-    list_engine: &mut ratcn::runtime::Ratcn<
-        crate::overview::OverviewListState,
-        crate::overview::OverviewListMsg,
-    >,
-    key: KeyEvent,
-) -> MultiStep {
+fn on_key(app: &mut MultiApp, manager: &mut SessionManager, key: KeyEvent) -> MultiStep {
     // Dialog overlays never reach this arm: the loop routes their keys
     // through the overlay engine (see the key-event branch above).
     match app.screen {
@@ -769,17 +728,12 @@ fn on_key(
                     }
                     MultiStep::Continue
                 }
-                KeyCode::Down | KeyCode::Char('j') | KeyCode::Up | KeyCode::Char('k') => {
-                    // The ratcn list owns cursor arithmetic: route the key
-                    // through its engine, apply the emitted focus move.
-                    let event = ratcn::runtime::Event::try_from(Event::Key(key));
-                    if let Ok(event) = event
-                        && let ratcn::runtime::EventResult::Emit(msg) =
-                            list_engine.handle_event(event, &app.overview)
-                        && let crate::overview::OverviewListMsg::Focused(v) = msg
-                    {
-                        app.overview.focused = v;
-                    }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.cursor = (app.cursor + 1).min(cursor_max(app, manager));
+                    MultiStep::Continue
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.cursor = app.cursor.saturating_sub(1);
                     MultiStep::Continue
                 }
                 KeyCode::Char(' ') | KeyCode::Enter => {
@@ -796,24 +750,11 @@ fn on_key(
     }
 }
 
-/// The list value identifying this row, mirroring [`RowKind`]. The
-/// catalog section header carries the pseudo-cwd key so collapse state
-/// stays keyed the same way the old machinery did.
-fn row_value(kind: &RowKind, _label: String) -> crate::overview::RowValue {
-    match kind {
-        RowKind::Project { cwd, .. } => crate::overview::RowValue::Project(cwd.clone()),
-        RowKind::Session { index } => crate::overview::RowValue::Session(*index),
-        RowKind::CatalogSection { .. } => {
-            crate::overview::RowValue::Project(PathBuf::from(crate::overview::CATALOG_SECTION_KEY))
-        }
-        RowKind::Catalog { id } => crate::overview::RowValue::Catalog(id.clone()),
-    }
-}
-
 /// The session index if the cursor sits on a session row.
-fn cursor_session_index(app: &MultiApp, _manager: &SessionManager) -> Option<usize> {
-    match &app.overview.focused {
-        Some(crate::overview::RowValue::Session(index)) => Some(*index),
+fn cursor_session_index(app: &MultiApp, manager: &SessionManager) -> Option<usize> {
+    let rows = overview_rows(app, manager);
+    match rows.get(app.cursor).map(|r| &r.kind) {
+        Some(RowKind::Session { index }) => Some(*index),
         _ => None,
     }
 }
@@ -831,34 +772,43 @@ fn overview_rows(app: &MultiApp, manager: &SessionManager) -> Vec<OverviewRow> {
 }
 
 fn toggle_or_enter(app: &mut MultiApp, manager: &mut SessionManager) {
-    // Which kind of row the focused value names: look it up in the
-    // frame's rows (they carry the expanded flags the values do not).
-    let Some(focused) = app.overview.focused.clone() else {
+    let rows = overview_rows(app, manager);
+    let Some(row) = rows.get(app.cursor) else {
         return;
     };
-    let rows = overview_rows(app, manager);
-    let row = rows
-        .iter()
-        .find(|row| row_value(&row.kind, String::new()) == focused);
-    match (focused, row.map(|r| &r.kind)) {
-        (crate::overview::RowValue::Project(key), _) => {
-            // A header toggles: collapsed-set membership is the toggle
-            // state itself (the row's expanded flag may lag a frame).
-            if app.collapsed.contains(&key) {
-                app.collapsed.remove(&key);
+    match &row.kind {
+        RowKind::Project { cwd, expanded } => {
+            let cwd: PathBuf = cwd.clone();
+            if *expanded {
+                app.collapsed.insert(cwd);
             } else {
-                app.collapsed.insert(key);
+                app.collapsed.remove(&cwd);
             }
         }
-        (crate::overview::RowValue::Session(index), _) => {
-            manager.set_focused(Some(index));
-            app.screen = Screen::Session(index);
+        RowKind::Session { index } => {
+            manager.set_focused(Some(*index));
+            app.screen = Screen::Session(*index);
         }
-        (crate::overview::RowValue::Catalog(id), _) => {
-            // Deferred: `load_session` is async, key handling is sync.
-            app.pending_load = Some(id);
+        // Catalog rows: the section header toggles via the shared
+        // collapse machinery (keyed on the pseudo-cwd); a stored-session
+        // row defers its async load to the loop.
+        RowKind::CatalogSection { expanded } => {
+            let key = PathBuf::from(crate::overview::CATALOG_SECTION_KEY);
+            if *expanded {
+                app.collapsed.insert(key);
+            } else {
+                app.collapsed.remove(&key);
+            }
+        }
+        RowKind::Catalog { id } => {
+            app.pending_load = Some(id.clone());
         }
     }
+}
+
+/// The highest valid cursor: the last visible row of the Overview.
+fn cursor_max(app: &MultiApp, manager: &SessionManager) -> usize {
+    overview_rows(app, manager).len().saturating_sub(1)
 }
 
 /// Reads crossterm events on a dedicated blocking thread (same ruling

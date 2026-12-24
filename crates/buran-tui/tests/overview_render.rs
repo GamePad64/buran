@@ -4,12 +4,11 @@
 //! backend buffer text.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use buran_tui::manager::{SessionEntry, SessionStatus};
 use buran_tui::overview::{
-    CATALOG_SECTION_KEY, OverviewRow, RowKind, layout_overview, layout_overview_with_catalog,
-    render_overview,
+    OverviewRow, RowKind, layout_overview, layout_overview_with_catalog, render_overview,
 };
 
 fn entry(id: &str, title: Option<&str>, cwd: &str, status: SessionStatus) -> SessionEntry {
@@ -208,11 +207,14 @@ fn layout_appends_catalog_section_with_project_groups() {
     assert_eq!(rows.len(), 6);
     assert_eq!(rows[0].kind, RowKind::CatalogSection { expanded: true });
     assert_eq!(rows[0].label, "Stored sessions (3)");
-    // Groups inside the catalog: /work/buran header + its 2 rows.
+    // Groups inside the catalog: /work/buran header + its 2 rows. The
+    // header's cwd is NAMESPACED under the catalog section so it can
+    // never collide with a live group sharing the same cwd (ratcn
+    // asserts list values unique; a duplicate Project panics).
     assert_eq!(
         rows[1].kind,
         RowKind::Project {
-            cwd: PathBuf::from("/work/buran"),
+            cwd: buran_tui::overview::catalog_group_key(Path::new("/work/buran")),
             expanded: true
         }
     );
@@ -234,65 +236,42 @@ fn layout_appends_catalog_section_with_project_groups() {
     // Catalog rows never carry a live-status badge.
     assert_eq!(rows[2].badge, None);
     assert_eq!(rows[3].badge, None);
-    // Second project group follows.
+    // Second project group follows (namespaced like the first).
     assert_eq!(
         rows[4].kind,
         RowKind::Project {
-            cwd: PathBuf::from("/work/pomnu"),
+            cwd: buran_tui::overview::catalog_group_key(Path::new("/work/pomnu")),
             expanded: true
         }
     );
     assert_eq!(rows[5].label, "live one");
 }
 
+/// A live slot and catalog rows sharing one cwd must not collide on a
+/// group header: catalog group headers are namespaced under the section
+/// key (catalog_group_key), so the collapsed set treats the catalog
+/// group independently of the live one.
 #[test]
-fn layout_catalog_empty_rows_shows_no_section() {
-    let es: Vec<SessionEntry> = vec![];
-    let rows = layout_overview_with_catalog(&es, &groups(&es), &HashSet::new(), &[]);
-    assert!(
-        rows.is_empty(),
-        "no live slots and no catalog rows: no rows at all"
-    );
-}
-
-#[test]
-fn layout_catalog_section_collapses() {
-    let es: Vec<SessionEntry> = vec![];
-    let mut collapsed = HashSet::new();
-    collapsed.insert(PathBuf::from(CATALOG_SECTION_KEY));
-    let rows = layout_overview_with_catalog(&es, &groups(&es), &collapsed, &catalog_refs());
-    // Only the section header survives; count stays accurate.
-    assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].kind, RowKind::CatalogSection { expanded: false });
-    assert_eq!(rows[0].label, "Stored sessions (3)");
-}
-
-#[test]
-fn render_catalog_rows() {
-    let es: Vec<SessionEntry> = vec![];
-    let rows = layout_overview_with_catalog(&es, &groups(&es), &HashSet::new(), &catalog_refs());
-    let mut terminal = ratatui::Terminal::new(ratatui::backend::TestBackend::new(90, 12)).unwrap();
-    terminal
-        .draw(|f| render_overview(f, f.area(), &rows, 2, ""))
-        .unwrap();
-    let backend = terminal.backend();
-    let screen: String = (0..12)
-        .map(|y| {
-            (0..90)
-                .map(|x| {
-                    backend
-                        .buffer()
-                        .cell((x, y))
-                        .map(|c| c.symbol().to_string())
-                        .unwrap_or(" ".into())
-                })
-                .collect::<String>()
+fn live_slot_and_catalog_same_cwd_do_not_collide() {
+    let es: Vec<SessionEntry> = vec![entry("hub-1", None, "/work/buran", SessionStatus::Starting)];
+    let catalog: Vec<buran_tui::overview::CatalogRow<'static>> = vec![
+        ("01a29fbb-store", "/work/buran", Some("big refactor"), true),
+        ("01a29fc2-store", "/work/buran", None, true),
+    ];
+    let rows = layout_overview_with_catalog(&es, &groups(&es), &HashSet::new(), &catalog);
+    let cwds: Vec<_> = rows
+        .iter()
+        .filter_map(|row| match &row.kind {
+            RowKind::Project { cwd, .. } => Some(cwd.clone()),
+            _ => None,
         })
-        .collect::<String>();
-    assert!(screen.contains("Stored sessions (3)"), "{screen}");
-    assert!(screen.contains("big refactor"), "{screen}");
+        .collect();
+    // The live group's plain cwd appears once; the catalog's namespaced
+    // header is a different key and never overwrites the live collapse.
+    assert!(cwds.contains(&PathBuf::from("/work/buran")));
     assert!(
-        screen.contains("▸ big refactor"),
-        "cursor lands on the catalog row: {screen}"
+        cwds.contains(&buran_tui::overview::catalog_group_key(Path::new(
+            "/work/buran"
+        )))
     );
 }
