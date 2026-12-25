@@ -350,8 +350,9 @@ impl SessionManager {
     }
 
     pub async fn kill(&mut self, index: usize) {
-        if index < self.slots.len() {
-            let slot = self.slots.remove(index);
+        // Rust 1.101: `try_remove` folds the bounds check into the
+        // removal, so an out-of-range index is `None`, not a panic.
+        if let Some(slot) = self.slots.try_remove(index) {
             if let Some(h) = slot.handle {
                 h.kill().await;
             }

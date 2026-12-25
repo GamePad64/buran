@@ -78,10 +78,8 @@ impl HubProcess {
             agent_command.to_string()
         };
         let mut args = shell_split(&agent_command);
-        if args.is_empty() {
-            bail!("empty agent command");
-        }
-        let program = args.remove(0);
+        // Rust 1.101: the emptiness check and the head removal are one step.
+        let program = args.try_remove(0).context("empty agent command")?;
         args.push("--listen".into());
         args.push(format!("127.0.0.1:{port}"));
         let child = Command::new(program)
