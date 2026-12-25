@@ -1231,7 +1231,7 @@ async fn dispatch(
             // source (which stays untouched, resumable as before).
             let (load_id, mode) = if fork {
                 (
-                    mint_session_id(&conn).await,
+                    mint_session_id(conn).await,
                     crate::session_mux::LoadMode::Fork {
                         source: session_id.clone(),
                     },
