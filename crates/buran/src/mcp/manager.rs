@@ -132,12 +132,24 @@ impl McpManager {
     /// as `(name, reason)`.
     pub async fn start(configs: &[McpServerConfig], timeout: Duration) -> Result<Self, McpError> {
         let progress = ProgressDispatcher::new();
+        // Parallel spawns (matching the doc comment): startup cost is the
+        // max of the handshakes, not their sum — a slow `npx` server must
+        // not serialize the startup of the rest. This runs on every fresh
+        // agent build, including each `session/load` resurrection.
+        let results = futures::future::join_all(configs.iter().map(|config| {
+            let config = config.clone();
+            let progress = progress.clone();
+            async move {
+                let name = config.name.clone();
+                (name, start_one(&config, timeout, &progress).await)
+            }
+        }))
+        .await;
+
         let mut clients = BTreeMap::new();
         let mut failures = Vec::new();
-
-        for config in configs {
-            let name = config.name.clone();
-            match start_one(config, timeout, &progress).await {
+        for (name, result) in results {
+            match result {
                 Ok(client) => {
                     clients.insert(name, client);
                 }
